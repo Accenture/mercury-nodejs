@@ -39,7 +39,7 @@ import { getTrace } from '../src/trace.js';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const VECTORS_FILE = path.resolve(here, '../../test/vectors/rest-automation-vectors.json');
 // the Python twin pins the same digest: change the file in both packs or in neither
-const VECTORS_SHA256 = 'a9b7ef8b1b065dc3b9a0b3cd92e0d518ac1027406624445fa82c4d965f39082e';
+const VECTORS_SHA256 = '02fb140f780a9b781dc6cfc7a1c48b1b8094a089cae350dbf5e813754517a51d';
 const MY_CID = 'my_correlation_id';
 
 type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -61,7 +61,7 @@ function routeView(route: RouteInfo): Json {
 test('the vector file is the one the python twin runs', () => {
   const digest = createHash('sha256').update(fs.readFileSync(VECTORS_FILE)).digest('hex');
   assert.equal(digest, VECTORS_SHA256, "update both packs' pins when the shared file changes");
-  assert.equal(vectors.version, 2);
+  assert.equal(vectors.version, 3);
 });
 
 test('vectors: load cases', () => {
@@ -995,7 +995,98 @@ describe('the edge over HTTP', () => {
     assert.equal(data.kind, 'bytes');
     assert.ok(String(data.content).includes('report.pdf'));
   });
+
+  test('an upload refuses a nested multipart part', async () => {
+    // an upload's parts are text fields and files: a part that is multipart itself is refused by name -
+    // wherever it stands in the body, with or without a filename
+    const nested: Part = [['Content-Disposition: form-data; name="files"', 'Content-Type: multipart/mixed; boundary=inner'], INNER];
+    const named: Part = [['Content-Disposition: form-data; name="files"; filename="bundle"',
+      'Content-Type: Multipart/Mixed; boundary=inner'], INNER];
+    const bare: Part = [['Content-Disposition: form-data; name="files"', 'Content-Type: multipart/related'], Buffer.from('x')];
+    const note = textField('note', 'hello');
+    const refused: Record<string, Part[]> = {
+      'ahead of a field': [nested, note],
+      'ahead of a file': [nested, filePart('doc', 'a.bin', Buffer.from([1, 2]))],
+      'after a field': [note, nested],
+      alone: [nested],
+      'with a filename, ahead of a field': [named, note],
+      'with a filename, after a field': [note, named],
+      'without a boundary of its own': [bare, note]
+    };
+    for (const [name, parts] of Object.entries(refused)) {
+      const form = multipartBody(...parts);
+      const { status, lines, body } = await exchange(`${base}/api/upload`, 'POST', form.headers, form.body);
+      assert.equal(status, 400, name);
+      assert.equal(header(lines, 'content-type'), 'application/json', name);
+      assert.deepEqual(json(body), { status: 400, message: NESTED_PART, type: 'error' }, name);
+    }
+    // the same form without the nested part is delivered
+    const form = multipartBody(note, filePart('doc', 'a.bin', Buffer.from([1, 2])));
+    const { status, body } = await exchange(`${base}/api/upload`, 'POST', form.headers, form.body);
+    assert.equal(status, 200);
+    assert.deepEqual(json(body).query, { note: 'hello' });
+    assert.deepEqual(json(body).files.map((f: Json) => f.name), ['a.bin']);
+  });
+
+  test('an upload whose parts do not follow the declared boundary is 400', async () => {
+    // the content type declares the boundary a,b and the parts are delimited by a: no reading of the
+    // header may deliver them
+    const body = '--a\r\nContent-Disposition: form-data; name="note"\r\n\r\nhello\r\n--a--\r\n';
+    const headers = { 'Content-Type': 'multipart/form-data; boundary=a,b', Accept: 'application/json' };
+    const reply = await exchange(`${base}/api/upload`, 'POST', headers, body);
+    assert.equal(reply.status, 400);
+    assert.ok(String(json(reply.body).message).startsWith('Invalid multipart body - '), reply.body.toString());
+  });
+
+  // ---- the host's limit on a body it reads into memory ----
+
+  test("a body over the host's limit is the engines' 413", async () => {
+    // a body over 16 MiB is refused in the engines' error body - behind an entry, and behind the default
+    // entry of the Event API - where the host used to read whatever arrived
+    const octets = { 'Content-Type': 'application/octet-stream', Accept: 'application/json' };
+    for (const path of ['/api/upload', '/api/event']) {
+      const { status, lines, body } = await exchange(`${base}${path}`, 'POST', octets, Buffer.alloc(BODY_LIMIT + 1));
+      assert.equal(status, 413, path);
+      assert.equal(header(lines, 'content-type'), 'application/json', path);
+      assert.equal(body.toString('utf-8'), BODY_TOO_LARGE, path);
+    }
+    // a body of exactly the limit is read and delivered
+    const { status, body } = await exchange(`${base}/api/upload`, 'POST', octets, Buffer.alloc(BODY_LIMIT));
+    assert.equal(status, 200);
+    assert.equal(json(body).body_present, true);
+  });
 });
+
+const BOUNDARY = 'mercury-test-boundary';
+type Part = [string[], Buffer];
+
+/**
+ * A multipart/form-data request written out part by part - each part its header lines and its
+ * content - so both packs post the same bytes.
+ */
+function multipartBody(...parts: Part[]): { headers: Record<string, string>; body: Buffer } {
+  const chunks: Buffer[] = [];
+  for (const [lines, content] of parts) {
+    chunks.push(Buffer.from(`--${BOUNDARY}\r\n${lines.join('\r\n')}\r\n\r\n`, 'utf-8'), content, Buffer.from('\r\n'));
+  }
+  chunks.push(Buffer.from(`--${BOUNDARY}--\r\n`));
+  return {
+    headers: { 'Content-Type': `multipart/form-data; boundary=${BOUNDARY}`, Accept: 'application/json' },
+    body: Buffer.concat(chunks)
+  };
+}
+
+const textField = (name: string, text: string): Part =>
+  [[`Content-Disposition: form-data; name="${name}"`], Buffer.from(text, 'utf-8')];
+const filePart = (name: string, filename: string, content: Buffer): Part =>
+  [[`Content-Disposition: form-data; name="${name}"; filename="${filename}"`, 'Content-Type: application/octet-stream'], content];
+
+const NESTED_PART = 'Upload takes text fields and files, not a nested multipart part';
+const INNER = Buffer.from('--inner\r\nContent-Disposition: attachment; filename="a.txt"\r\nContent-Type: text/plain\r\n\r\nAAA\r\n'
+  + '--inner\r\nContent-Disposition: attachment; filename="b.txt"\r\nContent-Type: text/plain\r\n\r\nBBB\r\n'
+  + '--inner--');
+const BODY_LIMIT = 16 * 1024 * 1024;
+const BODY_TOO_LARGE = '{\n  "status": 413,\n  "message": "Request body exceeds 16777216 bytes",\n  "type": "error"\n}';
 
 const PDF_BYTES = Buffer.from('%PDF-1.4 a small document');
 const PNG_BYTES = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from(' a small image')]);
@@ -1218,6 +1309,75 @@ test('cors lines resolve configuration references', () => {
   }
 });
 
+const FLAGS_YAML = `rest:
+  - service: "plain.text"
+    methods: ['POST']
+    url: "/api/flags/environment"
+    tracing: \${REST_TEST_TRACING:true}
+    stream: \${REST_TEST_STREAM:false}
+    upload: \${REST_TEST_UPLOAD}
+  - service: "plain.text"
+    methods: ['POST']
+    url: "/api/flags/configuration"
+    tracing: \${rest.test.flag}
+    stream: \${REST_TEST_UNSET:false}
+    upload: \${REST_TEST_UNSET:}
+`;
+
+/** The flags' application folder: the rest.yaml beside an application.yml that holds a boolean. */
+function flagsConfigured(): void {
+  const folder = configured(FLAGS_YAML);
+  write(path.join(folder, 'resources', 'application.yml'), 'rest.test.flag: true\n');
+  loadConfig(undefined, folder);
+  appConfig().set('rest.automation', true);
+}
+
+function flagsOf(table: RoutingTable, url: string): Json {
+  const entry = table.find('POST', url);
+  assert.ok(entry, url);
+  return { tracing: entry.info.tracing, stream: entry.info.stream, upload: entry.info.upload };
+}
+
+test("an entry's flags resolve configuration references", () => {
+  // a reference resolves to text - its default, an environment variable - or to the value of a
+  // configuration key; a flag reads each of them as the Java engine does
+  delete process.env.REST_TEST_TRACING;
+  delete process.env.REST_TEST_UNSET;
+  process.env.REST_TEST_STREAM = 'TRUE';
+  process.env.REST_TEST_UPLOAD = 'true';
+  try {
+    flagsConfigured();
+    const api = new EventApiServer(buildRegistry(new Probe()));
+    assert.ok(api.rest);
+    // the default after the colon, an environment variable over its default, one without a default
+    assert.deepEqual(flagsOf(api.rest.table, '/api/flags/environment'), { tracing: true, stream: true, upload: true });
+    // a configuration key that holds a boolean, a default of false, an empty default
+    assert.deepEqual(flagsOf(api.rest.table, '/api/flags/configuration'), { tracing: true, stream: false, upload: false });
+  } finally {
+    delete process.env.REST_TEST_STREAM;
+    delete process.env.REST_TEST_UPLOAD;
+    loadConfig();
+  }
+});
+
+test('a flag reference that is neither true nor false fails the start', () => {
+  process.env.REST_TEST_TRACING = 'on';
+  process.env.REST_TEST_UPLOAD = 'true';
+  try {
+    flagsConfigured();
+    assert.throws(() => new EventApiServer(buildRegistry(new Probe())), (e: unknown) => {
+      assert.ok(e instanceof AppException);
+      assert.equal(e.status, 400);
+      assert.equal(e.message, "rest[0] 'tracing' must be true or false");
+      return true;
+    });
+  } finally {
+    delete process.env.REST_TEST_TRACING;
+    delete process.env.REST_TEST_UPLOAD;
+    loadConfig();
+  }
+});
+
 test('an upload over the bound is 413', async () => {
   configured(REST_YAML, { 'rest.upload.max.bytes': 40 });
   const served = await start(buildRegistry(new Probe()));
@@ -1225,6 +1385,139 @@ test('an upload over the bound is 413', async () => {
     const { status, body } = await postForm(`${served.base}/api/upload`, form());
     assert.equal(status, 413);
     assert.deepEqual(json(body), { status: 413, message: 'Upload exceeds 40 bytes', type: 'error' });
+  } finally {
+    await served.stop();
+    loadConfig();
+  }
+});
+
+test('the upload bound counts a text field in bytes', async () => {
+  // the bound is a number of bytes: a field counts as the bytes that arrived, not as the length of its
+  // text - 600 two-byte characters are 1,200 bytes
+  const tooLarge = { status: 413, message: 'Upload exceeds 1000 bytes', type: 'error' };
+  const over: Record<string, Part[]> = {
+    '600 two-byte characters': [textField('note', 'é'.repeat(600))],
+    '334 three-byte characters': [textField('note', '€'.repeat(334))],
+    '260 four-byte characters': [textField('note', '😀'.repeat(260))],
+    'a 600-byte file and 300 two-byte characters': [filePart('doc', 'a.bin', Buffer.alloc(600, 1)), textField('note', 'é'.repeat(300))]
+  };
+  const within: Record<string, Part[]> = {
+    '500 two-byte characters': [textField('note', 'é'.repeat(500))],
+    'a 400-byte file and 300 two-byte characters': [filePart('doc', 'a.bin', Buffer.alloc(400, 1)), textField('note', 'é'.repeat(300))]
+  };
+  configured(REST_YAML, { 'rest.upload.max.bytes': 1000 });
+  const served = await start(buildRegistry(new Probe()));
+  try {
+    for (const [name, parts] of Object.entries(over)) {
+      const form = multipartBody(...parts);
+      const { status, body } = await exchange(`${served.base}/api/upload`, 'POST', form.headers, form.body);
+      assert.equal(status, 413, name);
+      assert.deepEqual(json(body), tooLarge, name);
+    }
+    for (const [name, parts] of Object.entries(within)) {
+      const form = multipartBody(...parts);
+      const { status, body } = await exchange(`${served.base}/api/upload`, 'POST', form.headers, form.body);
+      assert.equal(status, 200, name);
+      assert.deepEqual(json(body).query, { note: parts.at(-1)![1].toString('utf-8') }, name);
+    }
+  } finally {
+    await served.stop();
+    loadConfig();
+  }
+});
+
+// ---- a reply that cannot be rendered ----
+
+const UNRENDERABLE_YAML = `rest:
+  - service: "unrenderable.reply"
+    methods: ['GET']
+    url: "/api/unrenderable"
+    tracing: true
+  - service: "unrenderable.events"
+    methods: ['GET']
+    url: "/api/unrenderable/events"
+    stream: true
+    tracing: true
+  - service: "unrenderable.lines"
+    methods: ['GET']
+    url: "/api/unrenderable/lines"
+    stream: true
+    tracing: true
+`;
+const UNRENDERABLE = '{\n  "status": 500,\n  "message": "Reply cannot be rendered",\n  "type": "error"\n}';
+const UNRENDERABLE_FRAME = 'event: error\ndata: {"status":500,"message":"Reply cannot be rendered","type":"error"}\n\n';
+
+/** Functions whose reply the serializer refuses: a BigInt is not JSON. */
+function unrenderableRegistry(probe: Probe): FunctionRegistry {
+  const registry = buildRegistry(probe);
+  registry.register('unrenderable.reply', async () => ({ when: 10n }));
+  registry.register('unrenderable.events', async (_headers, event) => {
+    const out = EventStreamWriter.fromRequest(event as EventEnvelope, registry);
+    out.first(200, 'text/event-stream');
+    out.write('one');
+    out.write({ when: 10n });
+    out.write('three');
+    out.close();
+  }, { interceptor: true });
+  registry.register('unrenderable.lines', async (_headers, event) => {
+    const out = EventStreamWriter.fromRequest(event as EventEnvelope, registry);
+    out.first(200, 'application/json');
+    out.write('one');
+    out.write({ when: 10n });
+    out.write('three');
+    out.close();
+  }, { interceptor: true });
+  return registry;
+}
+
+/** The edge's `http.request` record of the request for `path`. */
+async function edgeRecord(probe: Probe, path: string): Promise<Json> {
+  const found = (): Json[] => probe.datasets.map((d) => d.trace)
+    .filter((trace) => trace.service === 'http.request' && trace.path === `GET ${path}`);
+  await waitFor(() => found().length > 0);
+  return found()[0];
+}
+
+test("a reply that cannot be rendered is the engines' 500 and is traced", async () => {
+  const probe = new Probe();
+  configured(UNRENDERABLE_YAML);
+  const served = await start(unrenderableRegistry(probe));
+  try {
+    const { status, lines, body } = await exchange(`${served.base}/api/unrenderable`, 'GET', { Accept: 'application/json' });
+    assert.equal(status, 500);
+    assert.equal(header(lines, 'content-type'), 'application/json');
+    assert.equal(body.toString('utf-8'), UNRENDERABLE);
+    const edge = await edgeRecord(probe, '/api/unrenderable');
+    assert.equal(edge.status, 500);
+    assert.equal(edge.success, false);
+    assert.equal(edge.exception, 'Reply cannot be rendered');
+  } finally {
+    await served.stop();
+    loadConfig();
+  }
+});
+
+test('a segment that cannot be rendered fails the stream in band and is traced', async () => {
+  const probe = new Probe();
+  configured(UNRENDERABLE_YAML);
+  const served = await start(unrenderableRegistry(probe));
+  try {
+    // Server-Sent Events: the segments before it, then the error frame - nothing after it
+    const events = await exchange(`${served.base}/api/unrenderable/events`, 'GET', { Accept: 'text/event-stream' });
+    assert.equal(events.status, 200);
+    assert.equal(header(events.lines, 'content-type'), 'text/event-stream');
+    assert.equal(events.body.toString('utf-8'), `data: one\n\n${UNRENDERABLE_FRAME}`);
+    const eventsEdge = await edgeRecord(probe, '/api/unrenderable/events');
+    assert.equal(eventsEdge.status, 500);
+    assert.equal(eventsEdge.exception, 'Reply cannot be rendered');
+    // a chunked stream has no error frame: it ends, and the record tells
+    const chunked = await exchange(`${served.base}/api/unrenderable/lines`, 'GET', { Accept: '*/*' });
+    assert.equal(chunked.status, 200);
+    assert.equal(header(chunked.lines, 'content-type'), 'application/json');
+    assert.equal(chunked.body.toString('utf-8'), 'one');
+    const chunkedEdge = await edgeRecord(probe, '/api/unrenderable/lines');
+    assert.equal(chunkedEdge.status, 500);
+    assert.equal(chunkedEdge.exception, 'Reply cannot be rendered');
   } finally {
     await served.stop();
     loadConfig();

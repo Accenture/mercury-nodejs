@@ -196,9 +196,10 @@ export const CLIENT_GONE: unique symbol = Symbol('client-gone');
 /**
  * Wait for the next segment of a streaming reply within the idle allowance, emitting SSE
  * keep-alive comments while the producer is quiet (best-effort; pings never extend the idle
- * allowance); null at expiry, `CLIENT_GONE` when a keep-alive cannot be written because the
- * client is gone - the stream ends there and the caller closes the sink, instead of waiting out
- * the idle allowance. Shared by the Event API edge and the REST automation edge.
+ * allowance) - `pingMs` is 0 on a stream that is not Server-Sent Events, which has no comment
+ * line; null at expiry, `CLIENT_GONE` when a keep-alive cannot be written because the client is
+ * gone - the stream ends there and the caller closes the sink, instead of waiting out the idle
+ * allowance. Shared by the Event API edge and the REST automation edge.
  */
 export async function nextSegment(res: http.ServerResponse, queue: Mailbox<EventEnvelope>,
                                   idleMs: number, pingMs: number): Promise<EventEnvelope | null | typeof CLIENT_GONE> {
@@ -217,6 +218,11 @@ export async function nextSegment(res: http.ServerResponse, queue: Mailbox<Event
     }
     if (Date.now() >= deadline) {
       return null;
+    }
+    if (wait === remaining) {
+      // the allowance's own timer, fired a moment before the clock reached the deadline - no
+      // keep-alive interval has passed: nothing is written, and the loop waits out what is left
+      continue;
     }
     if (res.writableEnded || res.destroyed) {
       return CLIENT_GONE;

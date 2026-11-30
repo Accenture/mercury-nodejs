@@ -44,7 +44,7 @@ import { lookup as dnsLookup } from 'node:dns/promises';
 import { mkdir, open, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
-import { isIP } from 'node:net';
+import { BlockList, isIP } from 'node:net';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { AppException, appConfig, defaultRegistry, getLogger, isoUtc, loadConfig, platform, preload, VERSION } from 'mercury-composable';
@@ -784,60 +784,143 @@ function entryType(info) {
 }
 
 /**
- * The `[...]` of a glob that starts at an index of a segment, as a class of the regular expression, with the
- * index of its `]`; a `[` that never closes is a literal, and ends where it stands.
+ * Whether a pattern holds a subject from end to end: an item of the pattern holds one item of the subject,
+ * and the star any run of them. A mismatch goes back to the last star only, which then takes one item more,
+ * so the time is bounded by the two lengths multiplied - however many stars the pattern has.
  */
-function globClass(segment, at) {
-  const close = segment.indexOf(']', at + 1);
-  if (close < 0) return [String.raw`\[`, at];
-  let body = segment.slice(at + 1, close);
-  if (body.startsWith('!')) body = '^' + body.slice(1);
-  return ['[' + body.replaceAll('\\', '\\\\') + ']', close];
+function matchRun(pattern, subject, star, holds) {
+  let at = 0;
+  let taken = 0;
+  let starAt = -1;
+  let starTaken = -1;
+  while (taken < subject.length) {
+    if (at < pattern.length && pattern[at] === star) {
+      starAt = at + 1;
+      starTaken = taken;
+      at += 1;
+    } else if (at < pattern.length && holds(pattern[at], subject[taken])) {
+      at += 1;
+      taken += 1;
+    } else if (starAt >= 0) {
+      starTaken += 1;
+      at = starAt;
+      taken = starTaken;
+    } else {
+      return false;
+    }
+  }
+  while (at < pattern.length && pattern[at] === star) at += 1;
+  return at === pattern.length;
+}
+
+// whether one item of a name's pattern holds a character: `?` any, a class by its ranges, a character itself
+function holdsChar(item, char) {
+  if (typeof item === 'string') return item === '?' || item === char;
+  const code = char.codePointAt(0);
+  return item.members.some(([low, high]) => low <= code && code <= high) !== item.negated;
+}
+
+/** Whether the items of one segment hold one name - a file's, a folder's or a host's - character by character. */
+function matchName(items, name) {
+  return matchRun(items, Array.from(name), '*', holdsChar);
 }
 
 /**
- * A glob pattern as Python's Path.glob reads it - `*` within a segment, `?` one character, `[...]` a class,
- * `**` any number of segments - compiled to a matcher over slash-separated relative paths, with the depth the
- * walk needs (undefined for a recursive pattern). Node 20 has no fs.glob, so the walk is in-house.
+ * The members of a glob's class as ranges of code points, a single character as a range of one; a range
+ * written backwards holds nothing.
+ */
+function classMembers(chars) {
+  const members = [];
+  let index = 0;
+  while (index < chars.length) {
+    const ranged = chars[index + 1] === '-' && index + 2 < chars.length;
+    const low = chars[index].codePointAt(0);
+    const high = chars[ranged ? index + 2 : index].codePointAt(0);
+    index += ranged ? 3 : 1;
+    if (low <= high) members.push([low, high]);
+  }
+  return members;
+}
+
+/**
+ * The `[...]` of a glob that starts at an index of a segment's characters, as an item, with the index of
+ * its `]`; a `[` that never closes is itself, and ends where it stands. A `!` first negates the class and
+ * a `]` first is a member of it.
+ */
+function globClass(chars, at) {
+  const negated = chars[at + 1] === '!';
+  const start = negated ? at + 2 : at + 1;
+  const close = chars.indexOf(']', start + 1);
+  if (close < 0) return ['[', at];
+  return [{ negated, members: classMembers(chars.slice(start, close)) }, close];
+}
+
+/**
+ * One segment of a glob - or a host pattern - as the items a name is matched against: `*` any run of
+ * characters, `?` one character, `[...]` a class, anything else itself.
+ */
+function globSegment(segment) {
+  const chars = Array.from(segment);
+  const items = [];
+  let index = 0;
+  while (index < chars.length) {
+    const char = chars[index];
+    if (char === '[') {
+      const [item, last] = globClass(chars, index);
+      items.push(item);
+      index = last;
+    } else if (char !== '*' || items.at(-1) !== '*') {
+      // a run of stars is one
+      items.push(char);
+    }
+    index++;
+  }
+  return items;
+}
+
+/** The segments of a glob, compiled: `**` stays as it is, a run of them as one, and any other segment becomes its items. */
+function globSegments(parts) {
+  const segments = [];
+  for (const part of parts) {
+    if (part !== '**') segments.push(globSegment(part));
+    else if (segments.at(-1) !== '**') segments.push(part);
+  }
+  return segments;
+}
+
+/**
+ * A glob pattern - `*` within a name, `?` one character, `[...]` a class, `**` any number of folders and, at
+ * the end of the pattern, everything beneath; a slash at the end for folders only - compiled to a matcher over
+ * slash-separated relative paths, with the depth the walk needs (undefined for a recursive pattern). The
+ * grammar is this function's, the same in the Python twin, so the entries never depend on a runtime's own
+ * glob, and the match is made item by item, never by an expression that could try a pattern of many stars in
+ * every way.
  */
 export function compileGlob(pattern) {
   if (pattern.startsWith('/') || pattern.startsWith('\\') || DRIVE.test(pattern) || !pattern.trim()) {
     throw new AppException(400, 'glob is not a valid pattern (a pattern is relative to path)');
   }
-  const segments = pattern.split('/').filter((part) => part && part !== '.');
-  if (segments.includes('..')) {
+  const parts = pattern.split('/').filter((part) => part && part !== '.');
+  if (parts.includes('..')) {
     throw new AppException(400, 'glob is not a valid pattern (no .. in a pattern)');
   }
-  const recursive = segments.includes('**');
-  const parts = segments.map((segment) => {
-    if (segment === '**') return '(?:[^/]+/)*';
-    let out = '';
-    let i = 0;
-    while (i < segment.length) {
-      const ch = segment[i];
-      if (ch === '*') {
-        out += '[^/]*';
-      } else if (ch === '?') {
-        out += '[^/]';
-      } else if (ch === '[') {
-        const [piece, last] = globClass(segment, i);
-        out += piece;
-        i = last;
-      } else {
-        out += ch.replace(/[.+^$(){}|\\]/g, (c) => '\\' + c);
-      }
-      i++;
-    }
-    return out + '/';
-  });
-  const source = '^' + parts.join('').replace(/\/$/, '') + '$';
-  let regex;
-  try {
-    regex = new RegExp(source);
-  } catch (e) {
-    throw new AppException(400, `glob is not a valid pattern (${e.message})`);
+  if (!parts.length) {
+    throw new AppException(400, 'glob is not a valid pattern (it names no entry)');
   }
-  return { test: (relativePath) => regex.test(relativePath), depth: recursive ? undefined : segments.length };
+  const segments = globSegments(parts);
+  const recursive = segments.includes('**');
+  // how many segments stand before the first **, and how deep the walk goes
+  const lead = recursive ? segments.indexOf('**') : segments.length;
+  const depth = recursive ? undefined : segments.length;
+  return {
+    test: (relativePath) => matchRun(segments, relativePath.split('/'), '**', matchName),
+    // Whether the walk goes into a folder it found at a level, counted from 1: only where the pattern can
+    // still match something beneath it. Above the first ** the folder's name must match the segment at its
+    // level, and a segment must be left for what it holds; beneath the first ** every folder is entered.
+    enters: (name, level) => (level > lead ? recursive : level !== depth && matchName(segments[level - 1], name)),
+    depth,
+    foldersOnly: pattern.endsWith('/')
+  };
 }
 
 /**
@@ -848,7 +931,7 @@ function scanEntry(entry, { dir, relativeDir, level }, matcher, found, queue) {
   const relativePath = relativeDir ? `${relativeDir}/${entry.name}` : entry.name;
   if (matcher.test(relativePath)) found.push(join(dir, entry.name));
   if (found.length > SCAN_LIMIT) return true;
-  if (entry.isDirectory() && !entry.isSymbolicLink() && (matcher.depth === undefined || level < matcher.depth)) {
+  if (entry.isDirectory() && !entry.isSymbolicLink() && matcher.enters(entry.name, level)) {
     queue.push({ dir: join(dir, entry.name), relativeDir: relativePath, level: level + 1 });
   }
   return false;
@@ -955,10 +1038,10 @@ export function createFileTools(sandbox, { log = defaultLog, documents = undefin
 
   /**
    * A walked entry as the workspace shows it - its relative path, its real path and what it is - or
-   * undefined for one that is hidden, escapes the workspace, is gone, or is not a file when only
-   * files count.
+   * undefined for one that is hidden, escapes the workspace, is gone, or is not of the kind that
+   * counts.
    */
-  async function exposedEntry(entry, filesOnly) {
+  async function exposedEntry(entry, { filesOnly, foldersOnly }) {
     const shown = relative(root, entry).split(sep).join('/');
     if (!shown || shown.startsWith('..')) return undefined;
     if (!sandbox.hidden && isHidden(shown)) return undefined;
@@ -971,6 +1054,7 @@ export function createFileTools(sandbox, { log = defaultLog, documents = undefin
     if (!insideRoot(resolved)) return undefined;
     const info = await statOrUndefined(resolved);
     if (!info || (filesOnly && !info.isFile())) return undefined;
+    if (foldersOnly && !info.isDirectory()) return undefined;
     return { shown, resolved, info };
   }
 
@@ -981,9 +1065,12 @@ export function createFileTools(sandbox, { log = defaultLog, documents = undefin
   async function walk(base, pattern, { filesOnly }) {
     const found = [];
     let bounded = false;
+    let foldersOnly = false;
     let candidates;
     if (pattern) {
-      candidates = await globWalk(base, compileGlob(pattern));
+      const matcher = compileGlob(pattern);
+      foldersOnly = matcher.foldersOnly;
+      candidates = await globWalk(base, matcher);
     } else {
       candidates = (await readdir(base)).map((entry) => join(base, entry));
     }
@@ -992,11 +1079,24 @@ export function createFileTools(sandbox, { log = defaultLog, documents = undefin
         bounded = true;
         break;
       }
-      const exposed = await exposedEntry(entry, filesOnly); // NOSONAR - sequential: the scan bound counts the entries found so far
+      const exposed = await exposedEntry(entry, { filesOnly, foldersOnly }); // NOSONAR - sequential: the scan bound counts the entries found so far
       if (exposed) found.push(exposed);
     }
     found.sort((a, b) => byCodeUnit(a.shown, b.shown));
     return { found, bounded };
+  }
+
+  /**
+   * The workspace-relative path of the file a path runs through where a folder must be, or undefined
+   * when every folder above the path is one or is yet to be made.
+   */
+  async function fileAbove(resolved) {
+    // from the path upward: the nearest entry that is there decides
+    for (let parent = dirname(resolved); insideRoot(parent); parent = dirname(parent)) {
+      const info = await statOrUndefined(parent);
+      if (info) return info.isDirectory() ? undefined : relative(root, parent).split(sep).join('/');
+    }
+    return undefined;
   }
 
   async function read(_headers, body) {
@@ -1057,6 +1157,10 @@ export function createFileTools(sandbox, { log = defaultLog, documents = undefin
     }
     if (mode === 'create' && info) {
       throw new AppException(409, `${relativePath} exists - mode overwrite replaces it, append extends it`);
+    }
+    const above = await fileAbove(resolved);
+    if (above !== undefined) {
+      throw new AppException(400, `${above} is not a directory`);
     }
     await mkdir(dirname(resolved), { recursive: true });
     try {
@@ -1296,12 +1400,13 @@ const DROP_TAGS = new Set(['script', 'style', 'noscript', 'template', 'svg', 'na
 const DROP_ROLES = new Set(['navigation', 'banner', 'contentinfo']);
 const BLOCK_TAGS = new Set(['p', 'div', 'section', 'article', 'main', 'aside', 'blockquote', 'pre', 'ul', 'ol', 'li', 'table',
   'tr', 'dl', 'dt', 'dd', 'figure', 'figcaption', 'form', 'fieldset', 'hr', 'address', 'details', 'summary']);
-const HEADINGS = { h1: 1, h2: 2, h3: 3, h4: 4, h5: 5, h6: 6 };
+// the two tables a name from a page is looked up in are maps: a name matches their own keys, never what an object inherits
+const HEADINGS = new Map([['h1', 1], ['h2', 2], ['h3', 3], ['h4', 4], ['h5', 5], ['h6', 6]]);
 const VOID_TAGS = new Set(['br', 'hr', 'img', 'input', 'meta', 'link', 'area', 'base', 'col', 'embed', 'source', 'track', 'wbr', 'param']);
 // elements whose content is raw text until their closing tag
 const RAW_TEXT_TAGS = new Set(['script', 'style', 'textarea', 'title']);
 const SPACES = /[ \t\r\n\f\v]+/g;
-const ENTITIES = {
+const ENTITIES = new Map(Object.entries({
   amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: '\u00a0', copy: '\u00a9', reg: '\u00ae', trade: '\u2122',
   mdash: '\u2014', ndash: '\u2013', hellip: '\u2026', laquo: '\u00ab', raquo: '\u00bb', lsquo: '\u2018', rsquo: '\u2019',
   ldquo: '\u201c', rdquo: '\u201d', bull: '\u2022', middot: '\u00b7', deg: '\u00b0', times: '\u00d7', euro: '\u20ac',
@@ -1309,7 +1414,7 @@ const ENTITIES = {
   eacute: '\u00e9', egrave: '\u00e8', ecirc: '\u00ea', agrave: '\u00e0', aacute: '\u00e1', acirc: '\u00e2', auml: '\u00e4',
   ouml: '\u00f6', uuml: '\u00fc', oacute: '\u00f3', iacute: '\u00ed', uacute: '\u00fa', ccedil: '\u00e7', ntilde: '\u00f1',
   szlig: '\u00df', Eacute: '\u00c9', Auml: '\u00c4', Ouml: '\u00d6', Uuml: '\u00dc', larr: '\u2190', rarr: '\u2192'
-};
+}));
 
 /** HTML character references decoded: the named ones a page commonly carries, and every numeric one. */
 export function decodeEntities(text) {
@@ -1323,7 +1428,7 @@ export function decodeEntities(text) {
         return whole;
       }
     }
-    return ENTITIES[body] ?? whole;
+    return ENTITIES.get(body) ?? whole;
   });
 }
 
@@ -1440,9 +1545,9 @@ class HtmlText {
 
   /** A heading, a list, a list item or preformatted text opens a block and sets its mark; true when the tag was one of them. */
   startStructure(tag) {
-    if (tag in HEADINGS) {
+    if (HEADINGS.has(tag)) {
       this.openBlock();
-      this.heading = HEADINGS[tag];
+      this.heading = HEADINGS.get(tag);
       return true;
     }
     if (tag === 'ul' || tag === 'ol') {
@@ -1503,7 +1608,7 @@ class HtmlText {
       this.inTitle = false;
       return;
     }
-    if (tag in HEADINGS) {
+    if (HEADINGS.has(tag)) {
       this.flush();
       this.heading = undefined;
       return;
@@ -1561,6 +1666,7 @@ class HtmlText {
   }
 }
 
+// a reference joined to the address it was read at; one that cannot be read as an address stays as written
 function safeJoin(base, href) {
   try {
     return new URL(href, base).href;
@@ -1709,25 +1815,36 @@ function hostRule(entry) {
     }
   }
   if (text.includes('/') || text.includes('?') || text.includes('@') || !text) {
-    throw new ToolsError(`${WEB_ALLOW}: ${entry} is not a host pattern (a host, a *.pattern, optionally with http:// or a :port)`);
+    throw notAHostPattern(entry);
   }
   const { host, port } = hostAndPort(entry, text);
   return { pattern: withoutTrailingDots(host.toLowerCase()), scheme, port };
 }
 
-// the host of a pattern, and its port when it names one: [::1]:8080 for an address in brackets, host:8443 when there is one colon
+function notAHostPattern(entry) {
+  return new ToolsError(`${WEB_ALLOW}: ${entry} is not a host pattern (a host, a *.pattern, optionally with http:// or a :port)`);
+}
+
+/**
+ * The host of a pattern, and its port when it names one: [::1]:8080 for an address in brackets, host:8443 when
+ * there is one colon. Brackets that hold no address are a class of the pattern ([ab].example.com); brackets that
+ * never close, and an address in brackets with anything but a port after it, are no host pattern.
+ */
 function hostAndPort(entry, text) {
-  let port;
-  let host = text;
   if (text.startsWith('[')) {
     const close = text.indexOf(']');
-    host = text.slice(1, close < 0 ? undefined : close);
-    const rest = close < 0 ? '' : text.slice(close + 1);
-    if (rest.startsWith(':')) port = portOf(entry, rest.slice(1));
-  } else if ((text.match(/:/g) ?? []).length === 1) {
-    [host, port] = [text.slice(0, text.indexOf(':')), portOf(entry, text.slice(text.indexOf(':') + 1))];
+    if (close < 0) throw notAHostPattern(entry);
+    const inside = text.slice(1, close);
+    const rest = text.slice(close + 1);
+    if (isIP(inside)) {
+      if (rest && !rest.startsWith(':')) throw notAHostPattern(entry);
+      return { host: inside, port: rest ? portOf(entry, rest.slice(1)) : undefined };
+    }
   }
-  return { host, port };
+  if ((text.match(/:/g) ?? []).length === 1) {
+    return { host: text.slice(0, text.indexOf(':')), port: portOf(entry, text.slice(text.indexOf(':') + 1)) };
+  }
+  return { host: text, port: undefined };
 }
 
 function portOf(entry, text) {
@@ -1747,60 +1864,73 @@ export function ruleText(rule) {
   return rule.scheme === 'http' || port ? `${rule.scheme}://${rule.pattern}${port}` : rule.pattern;
 }
 
-/** fnmatch's `*`, `?` and `[seq]` over a host name, case-sensitively on the lower-cased host. */
+/**
+ * fnmatch's `*`, `?` and `[seq]` over a host name, case-sensitively on the lower-cased host - the grammar
+ * of one segment of a glob, read and matched by the same functions.
+ */
 function hostMatches(host, pattern) {
-  const source = pattern.replace(/[.+^${}()|\\]/g, String.raw`\$&`).replaceAll('*', '.*').replaceAll('?', '.');
-  return new RegExp(`^${source}$`).test(host);
+  return matchName(globSegment(pattern), host);
 }
 
-/** Why an address is refused by default - loopback, private, link-local, multicast, reserved or unspecified - or undefined for a public address. */
+// a row of the table below - a block and its kind, `public` for none - as the family the block belongs to,
+// the block as the runtime's own subnet list, and the kind
+function rangeOf([block, kind]) {
+  const [address, prefix] = block.split('/');
+  const family = isIP(address);
+  const subnet = new BlockList();
+  subnet.addSubnet(address, Number(prefix), `ipv${family}`);
+  return { family, subnet, kind: kind === 'public' ? undefined : kind };
+}
+
+// The address blocks the web tools refuse by default, each with the kind a refusal names and, for the reader,
+// what the block is. The first row that holds an address decides, and a row holds only addresses of its own
+// family. An IPv4 address is public unless a row holds it: the rows are the special-purpose blocks that are
+// not globally reachable, and the shared address space. An IPv6 address is public only inside the global
+// unicast block and outside the four blocks set aside within it; every other IPv6 address is refused by the
+// last row, an IPv4-mapped one among them, so no block has to be listed to be refused. The Python twin carries
+// the same text.
+const ADDRESS_TABLE = `
+127.0.0.0/8       loopback
+169.254.0.0/16    link-local
+224.0.0.0/4       multicast
+0.0.0.0/32        unspecified
+0.0.0.0/8         private       this network
+10.0.0.0/8        private
+100.64.0.0/10     private       the shared address space of carrier-grade NAT
+172.16.0.0/12     private
+192.0.0.0/24      private       IETF protocol assignments
+192.0.2.0/24      private       documentation
+192.168.0.0/16    private
+198.18.0.0/15     private       benchmarking
+198.51.100.0/24   private       documentation
+203.0.113.0/24    private       documentation
+240.0.0.0/4       private       reserved, the limited broadcast address among it
+::1/128           loopback
+fe80::/10         link-local
+ff00::/8          multicast
+::/128            unspecified
+fc00::/7          private       unique local
+2001::/23         private       IETF protocol assignments, Teredo among them
+2001:db8::/32     private       documentation
+2002::/16         private       6to4
+3fff::/20         private       documentation
+2000::/3          public        global unicast
+::/0              reserved      every other IPv6 address, the IPv4-mapped ones among them
+`;
+const ADDRESS_RANGES = ADDRESS_TABLE.split('\n').filter(Boolean).map((line) => rangeOf(line.split(/\s+/)));
+
+/**
+ * Why an address is refused by default - loopback, private, link-local, multicast, reserved or unspecified - or
+ * undefined for a public address: the kind of the first row of the table that holds it. A block holds only
+ * addresses of its own family, so an IPv4-mapped IPv6 address is an IPv6 address outside the global unicast
+ * block, and is refused. The runtime's own subnet list reads the address, in any spelling.
+ */
 export function addressKind(address) {
-  let text = address.split('%', 1)[0].toLowerCase();
-  if (isIP(text) === 6) {
-    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(text);
-    if (mapped) text = mapped[1];
-  }
-  if (isIP(text) === 4) return ipv4Kind(text);
-  if (isIP(text) === 6) return ipv6Kind(text);
-  return 'reserved';
-}
-
-// the same for an IPv4 address, by its first two numbers
-function ipv4Kind(text) {
-  const [a, b] = text.split('.').map(Number);
-  if (a === 127) return 'loopback';
-  if (a === 169 && b === 254) return 'link-local';
-  if (a >= 224 && a <= 239) return 'multicast';
-  if (a === 0) return 'unspecified';
-  if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) return 'private';
-  if (a === 100 && b >= 64 && b <= 127) return 'private';
-  if (a >= 240) return 'reserved';
-  return undefined;
-}
-
-// the same for an IPv6 address, by its groups; an address that does not expand is reserved
-function ipv6Kind(text) {
-  const groups = expandIpv6(text);
-  if (groups === undefined) return 'reserved';
-  const first = groups[0];
-  if (groups.every((g) => g === 0)) return 'unspecified';
-  if (groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1) return 'loopback';
-  if ((first & 0xffc0) === 0xfe80) return 'link-local';
-  if ((first & 0xff00) === 0xff00) return 'multicast';
-  if ((first & 0xfe00) === 0xfc00) return 'private';
-  if (first === 0x2001 && groups[1] === 0x0db8) return 'reserved';
-  return undefined;
-}
-
-function expandIpv6(text) {
-  const halves = text.split('::');
-  if (halves.length > 2) return undefined;
-  const head = halves[0] ? halves[0].split(':') : [];
-  const tail = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
-  const missing = 8 - head.length - tail.length;
-  if (missing < 0 || (halves.length === 1 && missing !== 0)) return undefined;
-  const groups = [...head, ...new Array(missing).fill('0'), ...tail].map((g) => Number.parseInt(g || '0', 16));
-  return groups.some((g) => Number.isNaN(g)) ? undefined : groups;
+  const text = address.split('%', 1)[0];
+  const family = isIP(text);
+  // a text that is no address is refused
+  if (!family) return 'reserved';
+  return ADDRESS_RANGES.find((range) => range.family === family && range.subnet.check(text, `ipv${family}`))?.kind;
 }
 
 // the port a URL means when it names none
@@ -2081,6 +2211,13 @@ function under(path, include) {
   return include.startsWith('/') ? path.startsWith(include) : path.includes(include);
 }
 
+// the site a URL is on, as a crawl compares it: its scheme, its host as the URL names it and its port, the scheme's own when it names none
+function siteOf(parsed) {
+  const scheme = parsed.protocol.replace(/:$/, '').toLowerCase();
+  const port = parsed.port ? Number(parsed.port) : defaultPortOf(scheme);
+  return `${scheme}://${parsed.hostname.toLowerCase()}:${port}`;
+}
+
 /** The links of a page that a crawl goes on to: on its own site and inside its include, each once and without its fragment, one link deeper. */
 function followLinks(links, depth, crawl) {
   for (const link of links) {
@@ -2090,9 +2227,7 @@ function followLinks(links, depth, crawl) {
     } catch {
       continue;
     }
-    const scheme = candidate.protocol.replace(/:$/, '').toLowerCase();
-    const port = candidate.port ? Number(candidate.port) : defaultPortOf(scheme);
-    if (`${scheme}://${candidate.hostname.toLowerCase()}:${port}` !== crawl.site) continue;
+    if (siteOf(candidate) !== crawl.site) continue;
     if (crawl.include && !under(candidate.pathname, crawl.include)) continue;
     candidate.hash = '';
     const normalized = candidate.href;
@@ -2125,7 +2260,7 @@ export function createWebTools(sandbox, { log = defaultLog } = {}) {
       }
       const location = response.headers.location;
       if (REDIRECT_STATUSES.includes(response.status) && location) {
-        current = new URL(location, target.url).href;
+        current = safeJoin(target.url, location);
         continue;
       }
       const [type, ...params] = String(response.headers['content-type'] ?? '').split(';');
@@ -2228,7 +2363,7 @@ export function createWebTools(sandbox, { log = defaultLog } = {}) {
       throw new AppException(400, 'include must be a string');
     }
     const start = sandbox.checkUrl(url);
-    const site = `${start.scheme}://${start.host}:${start.port}`;
+    const site = siteOf(new URL(start.url));
     const rules = await robots(start);
     const crawl = {
       host: start.host, site, include, maxDepth, queue: [[start.url, 0]], seen: new Set([start.url]), pages: [],

@@ -316,6 +316,18 @@ export function currentSettings() {
 
 const b64u = (buffer) => Buffer.from(buffer).toString('base64url');
 
+/**
+ * The bytes of a ticket's payload or signature part, or null when the part is not canonical base64url without
+ * padding: the alphabet from start to end, and the one spelling the encoder gives its bytes - a part that ends in a
+ * newline, carries a character too many or leaves bits over in its last character is refused, never read as the
+ * ticket it resembles.
+ */
+function partBytes(text) {
+  if (!BASE64URL.test(text)) return null;
+  const bytes = Buffer.from(text, 'base64url');
+  return b64u(bytes) === text ? bytes : null;
+}
+
 /** The canonical JSON a ticket's payload is signed as: keys sorted, no spaces, Unicode kept - the binding's digest rule. */
 export function canonicalJson(value) {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
@@ -327,6 +339,9 @@ export function canonicalJson(value) {
 }
 
 const mac = (payload, key) => createHmac('sha256', key).update(payload).digest();
+
+// an HMAC-SHA256 is 32 bytes: a signature part of another length is malformed, never compared
+const MAC_BYTES = 32;
 
 /** v1.<payload>.<mac>: the canonical payload and its HMAC-SHA256, both base64url without padding. */
 export function issueTicket(payload, key) {
@@ -344,16 +359,18 @@ function payloadIsValid(payload) {
 
 /**
  * The payload of a ticket this process issued, or a TicketError: 400 when the ticket is malformed or of another
- * version, 403 when no key signs it, 410 when it has expired.
+ * version, 403 when no key signs it, 410 when it has expired. A ticket is well-formed when it has the three parts, its
+ * payload and its signature are canonical base64url without padding and the signature is as long as the MAC; one that
+ * is not is malformed whatever it resembles, so a 403 is a well-formed ticket that no key signs.
  */
 export function verifyTicket(ticket, keys, nowSeconds) {
   const parts = String(ticket).split('.');
   if (parts.length !== 3 || parts.some((p) => !p)) throw new TicketError(400, 'Ticket is malformed');
   const [version, encoded, signature] = parts;
   if (version !== TICKET_VERSION) throw new TicketError(400, `Ticket version ${version} is not supported`);
-  if (!BASE64URL.test(encoded) || !BASE64URL.test(signature)) throw new TicketError(400, 'Ticket is malformed');
-  const payloadBytes = Buffer.from(encoded, 'base64url');
-  const given = Buffer.from(signature, 'base64url');
+  const payloadBytes = partBytes(encoded);
+  const given = partBytes(signature);
+  if (payloadBytes === null || given === null || given.length !== MAC_BYTES) throw new TicketError(400, 'Ticket is malformed');
   const signed = keys.some((key) => {
     const expected = mac(payloadBytes, key);
     return expected.length === given.length && timingSafeEqual(expected, given);

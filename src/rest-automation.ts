@@ -22,8 +22,8 @@
  * - `upload: true` on a POST entry reads a `multipart/form-data` body: each file arrives in the
  *   request map under the engines' keys (`filename`, `file_type`, `file_length`, the `upload` tags,
  *   `size`) with its bytes in `contents` - the pack's bounded form of the engines' streaming upload,
- *   within `rest.upload.max.bytes` (16 MiB; 413 beyond it) - and the form's text fields become query
- *   parameters;
+ *   within `rest.upload.max.bytes` (16 MiB; 413 beyond it), counted in bytes as the parts arrived -
+ *   and the form's text fields become query parameters; a part that is multipart itself is refused;
  * - `stream: true` renders an interceptor's segments as Server-Sent Events or chunked text on the
  *   pack's reply sink; a traced call leaves the edge's `http.request` record and the function's
  *   round-trip record, as the engines do;
@@ -37,7 +37,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
 import { isAbsolute, join } from 'node:path';
-import { Readable } from 'node:stream';
+import { MIMEType } from 'node:util';
 import { appOrigin } from './actuator.js';
 import { AsyncHttpRequest, UploadedFile } from './async-http-request.js';
 import { DeliveryTimeout, EventBus, Mailbox, raceMs, roundTripRecord } from './bus.js';
@@ -66,6 +66,7 @@ import {
   compactJson,
   errorBody,
   errorPayload,
+  MappedResponse,
   mapResponse,
   matchedElement,
   negotiateStreamType,
@@ -105,6 +106,12 @@ export const DEFAULT_UPLOAD_MAX_BYTES = 16 * 1024 * 1024;
 // stays bounded as it is in the Python pack's part-by-part reading
 const MULTIPART_HEADROOM = 1024 * 1024;
 const MULTIPART_FORM_DATA = 'multipart/form-data';
+// the host's limit on a request body it reads into memory - the Python pack's client_max_size
+export const MAX_BODY_BYTES = 16 * 1024 * 1024;
+// an upload's parts are text fields and files: the refusal of a part that is multipart itself
+const NESTED_PART = 'Upload takes text fields and files, not a nested multipart part';
+// the answer when a reply cannot be rendered - a body the serializer refuses
+const UNRENDERABLE = 'Reply cannot be rendered';
 // the edge's own service name in the trace records (the engines' REST edge)
 export const HTTP_REQUEST = 'http.request';
 export const EVENT_API_SERVICE = 'event.api.service';
@@ -234,6 +241,17 @@ export function restError(res: http.ServerResponse, status: number, message: str
   res.end(bytes);
 }
 
+/**
+ * The failure of a reply that cannot be rendered - a body the serializer refuses, a BigInt or a
+ * structure that contains itself. The reason goes to the log; the response and the trace record
+ * carry the one message both packs answer.
+ */
+function unrendered(service: string | undefined, cause: unknown): AppException {
+  const reason = cause instanceof Error ? cause.message : String(cause);
+  log.error(`Unable to render the reply of ${service || 'unknown'} - ${reason}`);
+  return new AppException(500, UNRENDERABLE);
+}
+
 function streamErrorMessage(event: EventEnvelope): string {
   const body = event.body;
   if (body !== null && typeof body === 'object' && !Array.isArray(body) && !(body instanceof Uint8Array)) {
@@ -340,6 +358,24 @@ function writeSegment(res: http.ServerResponse, event: EventEnvelope, marker: st
 }
 
 /**
+ * One segment on the wire, or the stream's failure when the segment cannot be rendered - in band,
+ * as an `exception` segment fails it: the `error` frame for Server-Sent Events, and the failure as
+ * the stream's outcome.
+ */
+function renderSegment(res: http.ServerResponse, event: EventEnvelope, marker: string, sse: boolean,
+                       headStatus: number): StreamOutcome | undefined {
+  try {
+    return writeSegment(res, event, marker, sse, headStatus);
+  } catch (e) {
+    const failure = unrendered(event.sender, e);
+    if (sse) {
+      res.write(sseFrame('error', compactJson(errorBody(failure.status, failure.message))));
+    }
+    return [failure.status, failure.message];
+  }
+}
+
+/**
  * Wait for the next segment of a stream that has begun and put it on the wire. Returns the
  * stream's outcome when it ends here - the client gone, the idle allowance spent (its 408 in band)
  * or a terminal segment - and undefined while it goes on, a dropped event included.
@@ -370,7 +406,7 @@ async function renderNext(res: http.ServerResponse, queue: Mailbox<EventEnvelope
     log.warn(`Dropping event - invalid ${X_EVENT_STREAM} signal`);
     return undefined;
   }
-  return writeSegment(res, waited, found, sse, headStatus);
+  return renderSegment(res, waited, found, sse, headStatus);
 }
 
 /** A reply's body as an HTTP payload with its own content type - the filter pass-through. */
@@ -398,13 +434,86 @@ function requestHeaders(req: http.IncomingMessage): Record<string, string> {
   return headers;
 }
 
-function readBody(req: http.IncomingMessage): Promise<Buffer> {
+/**
+ * A request body read into memory within a limit. Past it the reading stops: what is left of the
+ * body is let go by unread, so the client can finish sending and take the answer, and the refusal
+ * is thrown.
+ */
+function readWithin(req: http.IncomingMessage, limit: number, refusal: () => AppException): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
-    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    let size = 0;
+    const take = (chunk: Buffer): void => {
+      size += chunk.length;
+      if (size > limit) {
+        chunks.length = 0;
+        req.off('data', take);
+        req.resume();
+        reject(refusal());
+      } else {
+        chunks.push(chunk);
+      }
+    };
+    req.on('data', take);
     req.on('end', () => resolve(Buffer.concat(chunks)));
     req.on('error', reject);
   });
+}
+
+/** A request body within the host's limit on what it reads into memory; one over it is the 413 thrown. */
+export function readBody(req: http.IncomingMessage): Promise<Buffer> {
+  return readWithin(req, MAX_BODY_BYTES, () => new AppException(413, `Request body exceeds ${MAX_BODY_BYTES} bytes`));
+}
+
+/** One part of a multipart body as it arrived: whether it is multipart itself, and the bytes of its content. */
+interface ArrivedPart {
+  nested: boolean;
+  size: number;
+}
+
+/** True for a header line that declares a `multipart/*` content type - a part that is multipart itself. */
+function declaresMultipart(line: string): boolean {
+  const colon = line.indexOf(':');
+  if (colon === -1 || line.slice(0, colon).trim().toLowerCase() !== 'content-type') {
+    return false;
+  }
+  const type = (baseContentType(line.slice(colon + 1)) ?? '').toLowerCase();
+  return type === 'multipart' || type.startsWith('multipart/');
+}
+
+/**
+ * The parts of a multipart body the runtime has parsed, read off the same delimiters and so in
+ * the order of its entries. The runtime hands a part over as a text or a `File`; whether the part
+ * declared a `multipart/*` type, and how many bytes a text field arrived as, only the body tells.
+ */
+function arrivedParts(body: Buffer, contentType: string): ArrivedPart[] {
+  const boundary = Buffer.from(new MIMEType(contentType).params.get('boundary') ?? '', 'utf-8');
+  const delimiter = Buffer.concat([Buffer.from('--'), boundary]);
+  const parts: ArrivedPart[] = [];
+  let at = body.indexOf(delimiter);
+  while (at !== -1) {
+    // after a delimiter, two more dashes close the body and a line end opens a part
+    at += delimiter.length;
+    if (body.toString('latin1', at, at + 2) === '--') {
+      break;
+    }
+    // the header lines, up to the empty one
+    at += 2;
+    let nested = false;
+    for (let end = body.indexOf('\r\n', at); end > at; end = body.indexOf('\r\n', at)) {
+      nested ||= declaresMultipart(body.toString('latin1', at, end));
+      at = end + 2;
+    }
+    // the content, from the empty line to the line end and the dashes before the next boundary
+    at += 2;
+    const next = body.indexOf(boundary, at);
+    if (next === -1) {
+      break;
+    }
+    parts.push({ nested, size: next - 4 - at });
+    at = next - 2;
+  }
+  return parts;
 }
 
 const uuidHex = (): string => randomUUID().replaceAll('-', '');
@@ -527,14 +636,20 @@ function callerTtlMs(req: http.IncomingMessage, timeoutMs: number): number {
 
 /**
  * A single-shot reply written as the response under the engines' mapping, the cookies as one
- * `set-cookie` header each. Returns the status, for the edge's record.
+ * `set-cookie` header each. Returns the status, for the edge's record; a reply that cannot be
+ * rendered is the 500 thrown, before anything is written.
  */
 function writeResponse(res: http.ServerResponse, info: RouteInfo, prepared: Prepared, reply: EventEnvelope): number {
-  const mapped = mapResponse({
-    status: reply.getStatus(), replyHeaders: reply.headers, body: reply.body, accept: prepared.accept,
-    isHead: prepared.isHead, transform: info.headers?.response, cors: info.cors, cid: prepared.cid,
-    cidHeader: prepared.cidHeader
-  });
+  let mapped: MappedResponse;
+  try {
+    mapped = mapResponse({
+      status: reply.getStatus(), replyHeaders: reply.headers, body: reply.body, accept: prepared.accept,
+      isHead: prepared.isHead, transform: info.headers?.response, cors: info.cors, cid: prepared.cid,
+      cidHeader: prepared.cidHeader
+    });
+  } catch (e) {
+    throw unrendered(info.service, e);
+  }
   const cookies: string[] = [];
   for (const [name, value] of mapped.headers) {
     if (name === 'set-cookie') {
@@ -760,42 +875,38 @@ export class RestAutomation {
 
   /**
    * The parts of a multipart body: a part with a filename is a file (its field name the upload tag,
-   * its declared type or octet-stream), any other part a text field. The files together may not
-   * exceed `rest.upload.max.bytes` - a 413 the moment they do.
+   * its declared type or octet-stream), any other part a text field; a part that is multipart itself
+   * is refused. The parts together, counted in bytes as they arrived, may not exceed
+   * `rest.upload.max.bytes` - a 413 the moment they do.
    */
   private async readMultipart(req: http.IncomingMessage): Promise<{ files: UploadedFile[]; fields: Record<string, string> }> {
     const files: UploadedFile[] = [];
     const fields: Record<string, string> = {};
     const bound = this.uploadMaxBytes;
     const exceeded = (): AppException => new AppException(413, `Upload exceeds ${bound} bytes`);
-    let refused: AppException | undefined;
-    const cap = bound + MULTIPART_HEADROOM;
-    async function* capped(): AsyncGenerator<Buffer> {
-      let seen = 0;
-      for await (const chunk of req) {
-        seen += (chunk as Buffer).length;
-        if (seen > cap) {
-          refused = exceeded();
-          throw refused;
-        }
-        yield chunk as Buffer;
-      }
-    }
+    const contentType = String(req.headers['content-type']);
+    const raw = await readWithin(req, bound + MULTIPART_HEADROOM, exceeded);
     let form: FormData;
     try {
-      const body = Readable.toWeb(Readable.from(capped())) as ReadableStream<Uint8Array>;
-      const headers = { 'content-type': String(req.headers['content-type']) };
-      form = await new Response(body, { headers }).formData();
+      form = await new Response(raw as BodyInit, { headers: { 'content-type': contentType } }).formData();
     } catch (e) {
-      if (refused) {
-        throw refused;
-      }
       throw new AppException(400, `Invalid multipart body - ${(e as Error).message ?? String(e)}`);
     }
+    const entries = [...form.entries()];
+    const arrived = arrivedParts(raw, contentType);
+    if (arrived.length !== entries.length) {
+      // the runtime read the parts off another boundary than the one the content type declares
+      throw new AppException(400, 'Invalid multipart body - its boundary is not the one the content type declares');
+    }
     let total = 0;
-    for (const [name, value] of form.entries()) {
+    for (const [index, [name, value]] of entries.entries()) {
+      const part = arrived[index];
+      if (part.nested) {
+        throw new AppException(400, NESTED_PART);
+      }
       if (typeof value === 'string') {
-        total += value.length;
+        // the bytes the field arrived as, never the length of the text they spell
+        total += part.size;
         if (total > bound) {
           throw exceeded();
         }
@@ -970,6 +1081,9 @@ export class RestAutomation {
       } else {
         reply = await this.rpc(info.service, service, prepared, info.timeoutMs);
       }
+      // a reply that cannot be rendered fails here, answered and recorded as any other failure is
+      const status = writeResponse(res, info, prepared, reply);
+      edge?.record(status);
     } catch (e) {
       if (e instanceof AppException) {
         edge?.record(e.status, e.message);
@@ -978,8 +1092,6 @@ export class RestAutomation {
       }
       throw e;
     }
-    const status = writeResponse(res, info, prepared, reply);
-    edge?.record(status);
   }
 
   /**
@@ -1045,7 +1157,7 @@ export class RestAutomation {
       if (pending !== undefined) {
         const { event, marker } = pending;
         pending = undefined;
-        outcome = writeSegment(res, event, marker, sse, headStatus);
+        outcome = renderSegment(res, event, marker, sse, headStatus);
       } else {
         outcome = await renderNext(res, queue, sse, idleMs, pingMs, headStatus);
       }

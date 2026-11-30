@@ -172,3 +172,18 @@ test('actuator endpoints are wired', async () => {
   const body = await info.json() as { runtime: { language: string } };
   assert.equal(body.runtime.language, 'node.js');
 });
+
+test("a body over the host's limit is a transport failure 413", async () => {
+  // 16 MiB is what the host reads into memory; one byte more is refused before it is decoded - in an
+  // envelope, as every transport failure of the Event API is
+  const response = await fetch(`${base}/api/event`, {
+    method: 'POST',
+    headers: { 'content-type': OCTET, 'x-ttl': '5000' },
+    body: new Uint8Array(16 * 1024 * 1024 + 1)
+  });
+  assert.equal(response.status, 413);
+  assert.equal(response.headers.get('content-type'), OCTET);
+  const reply = EventEnvelope.fromBytes(new Uint8Array(await response.arrayBuffer()));
+  assert.equal(reply.getStatus(), 413);
+  assert.equal(reply.body, 'Request body exceeds 16777216 bytes');
+});

@@ -14,9 +14,11 @@
  */
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import fsPromises from 'node:fs/promises';
 import http from 'node:http';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import neo4j from 'neo4j-driver';
@@ -74,6 +76,10 @@ function refusalSync(fn) {
 }
 function includes(text, part) {
   assert.ok(text.includes(part), `expected ${JSON.stringify(text)} to include ${JSON.stringify(part)}`);
+}
+/** The rows of a block of probes: the words of every line that is not a comment. */
+function probes(block) {
+  return block.split('\n').filter((line) => line && !line.startsWith('#')).map((line) => line.trim().split(/\s+/));
 }
 
 // --- the workspace -------------------------------------------------------------------------------
@@ -220,6 +226,26 @@ test('file.write respects the extension list and the size limit', async () => {
   includes(size.message, "over the workspace's limit of 1024");
 });
 
+test('file.write refuses a path that runs through a file', async () => {
+  const root = workspace();
+  const { files } = await fileTools(root);
+  for (const path of ['notes/plan.md/x.txt', 'notes/plan.md/deep/x.txt']) {
+    for (const mode of ['create', 'overwrite', 'append']) {
+      assert.deepEqual(await refusal(files.write({}, { path, content: 'a', mode })), { status: 400, message: 'notes/plan.md is not a directory' });
+    }
+  }
+  assert.equal(readFileSync(join(root, 'notes', 'plan.md'), 'utf8'), '# Plan\n\nWrite the tools.\n');
+});
+
+test('file.list skips a link whose target is gone', async () => {
+  const root = workspace();
+  symlinkSync(join(root, 'nowhere'), join(root, 'notes', 'gone'));
+  const { files } = await fileTools(root);
+  assert.deepEqual((await files.list({}, { path: 'notes' })).entries.map((e) => e.path), ['notes/plan.md']);
+  assert.deepEqual((await files.list({}, { glob: 'notes/*' })).entries.map((e) => e.path), ['notes/plan.md']);
+  assert.equal((await files.search({}, { pattern: 'Plan', path: 'notes' })).files_searched, 1);
+});
+
 test('file.list lists the root and a folder', async () => {
   const { files } = await fileTools(workspace());
   const reply = await files.list({}, {});
@@ -244,6 +270,230 @@ test('file.list with a glob and a cap', async () => {
   assert.deepEqual(await refusal(files.list({}, { path: 'notes/plan.md' })), { status: 400, message: 'notes/plan.md is not a directory' });
   assert.deepEqual(await refusal(files.list({}, { path: 'nowhere' })), { status: 404, message: 'directory not found: nowhere' });
   assert.equal((await files.list({}, { max_entries: 5000 })).truncated, false, 'over the cap is capped, not refused');
+});
+
+// The tree and the probes of the glob grammar. The Python twin's test file carries the same two
+// texts, line for line: the walk is each pack's own, so a pattern returns the same entries in both.
+const GLOB_TREE = String.raw`
+# the tree: a file, a folder, or a link and where it points (outside is a folder beside the workspace)
+file README.md
+file a.py
+file Upper.PY
+file src/app.py
+file src/util.py
+file src/README.md
+file src/pkg/mod.py
+file src/pkg/deep/leaf.py
+file src/pkg/deep/leaf.txt
+file docs/guide.md
+file docs/api/index.md
+file docs/api/v1/ref.md
+folder empty
+file .env
+file .hidden/secret.md
+file src/.cache/x.py
+file odd/[x].txt
+file odd/x.txt
+file odd/y.txt
+file odd/-.txt
+file odd/!.txt
+file odd/^.txt
+file odd/].txt
+file odd/a]b.txt
+file odd/star*.txt
+file odd/q?.txt
+file odd/x.tx
+file odd/x.txtt
+file odd/noext
+file odd/café.txt
+file odd/😀.txt
+link link-file.py src/app.py
+link link-dir docs
+link docs/link-pkg src/pkg
+link link-out ../outside
+link link-dangling nowhere
+`;
+
+const GLOB_PROBES = String.raw`
+# a path, a glob and the entries file.list returns for them, a folder with a slash at its end
+. ** => README.md Upper.PY a.py docs/ docs/api/ docs/api/index.md docs/api/v1/ docs/api/v1/ref.md docs/guide.md docs/link-pkg/ empty/ link-dir/ link-file.py odd/ odd/!.txt odd/-.txt odd/[x].txt odd/].txt odd/^.txt odd/a]b.txt odd/café.txt odd/noext odd/q?.txt odd/star*.txt odd/x.tx odd/x.txt odd/x.txtt odd/y.txt odd/😀.txt src/ src/README.md src/app.py src/pkg/ src/pkg/deep/ src/pkg/deep/leaf.py src/pkg/deep/leaf.txt src/pkg/mod.py src/util.py
+. **/* => README.md Upper.PY a.py docs/ docs/api/ docs/api/index.md docs/api/v1/ docs/api/v1/ref.md docs/guide.md docs/link-pkg/ empty/ link-dir/ link-file.py odd/ odd/!.txt odd/-.txt odd/[x].txt odd/].txt odd/^.txt odd/a]b.txt odd/café.txt odd/noext odd/q?.txt odd/star*.txt odd/x.tx odd/x.txt odd/x.txtt odd/y.txt odd/😀.txt src/ src/README.md src/app.py src/pkg/ src/pkg/deep/ src/pkg/deep/leaf.py src/pkg/deep/leaf.txt src/pkg/mod.py src/util.py
+. src/**/** => src/ src/README.md src/app.py src/pkg/ src/pkg/deep/ src/pkg/deep/leaf.py src/pkg/deep/leaf.txt src/pkg/mod.py src/util.py
+. src/** => src/ src/README.md src/app.py src/pkg/ src/pkg/deep/ src/pkg/deep/leaf.py src/pkg/deep/leaf.txt src/pkg/mod.py src/util.py
+src ** => src/README.md src/app.py src/pkg/ src/pkg/deep/ src/pkg/deep/leaf.py src/pkg/deep/leaf.txt src/pkg/mod.py src/util.py
+src/pkg ** => src/pkg/deep/ src/pkg/deep/leaf.py src/pkg/deep/leaf.txt src/pkg/mod.py
+empty ** =>
+. docs/api/** => docs/api/ docs/api/index.md docs/api/v1/ docs/api/v1/ref.md
+. **/pkg/** => src/pkg/ src/pkg/deep/ src/pkg/deep/leaf.py src/pkg/deep/leaf.txt src/pkg/mod.py
+# a slash at the end: folders only
+. **/ => docs/ docs/api/ docs/api/v1/ docs/link-pkg/ empty/ link-dir/ odd/ src/ src/pkg/ src/pkg/deep/
+. */ => docs/ empty/ link-dir/ odd/ src/
+. src/**/ => src/ src/pkg/ src/pkg/deep/
+. src/*.py/ =>
+# within a folder, and across folders with **
+. * => README.md Upper.PY a.py docs/ empty/ link-dir/ link-file.py odd/ src/
+. *.py => a.py link-file.py
+. **/*.py => a.py link-file.py src/app.py src/pkg/deep/leaf.py src/pkg/mod.py src/util.py
+. src/**/*.py => src/app.py src/pkg/deep/leaf.py src/pkg/mod.py src/util.py
+. **/**/*.md => README.md docs/api/index.md docs/api/v1/ref.md docs/guide.md src/README.md
+. src/* => src/README.md src/app.py src/pkg/ src/util.py
+. src/*/* => src/pkg/deep/ src/pkg/mod.py
+. */*.md => docs/guide.md src/README.md
+. **/deep => src/pkg/deep/
+. **/leaf.* => src/pkg/deep/leaf.py src/pkg/deep/leaf.txt
+. src => src/
+. src/pkg/deep/leaf.py => src/pkg/deep/leaf.py
+. nothing =>
+# ** that is not a whole segment is a star; . and empty segments count for nothing
+. **.py => a.py link-file.py
+. src/**.py => src/app.py src/util.py
+. src/*** => src/README.md src/app.py src/pkg/ src/util.py
+. ./src/*.py => src/app.py src/util.py
+. src/./*.py => src/app.py src/util.py
+. src//*.py => src/app.py src/util.py
+# names are matched with their case
+. *.PY => Upper.PY
+. upper.py =>
+. [Uu]pper.* => Upper.PY
+# classes: ! first negates, ^ is a member, a ] first is a member, a range written backwards holds nothing,
+# a [ that never closes is itself, and no class matches the slash
+. odd/[x].txt => odd/x.txt
+. odd/[[]x].txt => odd/[x].txt
+. odd/[xy].txt => odd/x.txt odd/y.txt
+. odd/[!x].txt => odd/!.txt odd/-.txt odd/].txt odd/^.txt odd/y.txt odd/😀.txt
+. odd/[^x].txt => odd/^.txt odd/x.txt
+. odd/[x-y].txt => odd/x.txt odd/y.txt
+. odd/[y-x].txt =>
+. odd/[]].txt => odd/].txt
+. odd/[!]].txt => odd/!.txt odd/-.txt odd/^.txt odd/x.txt odd/y.txt odd/😀.txt
+. odd/[]x].txt => odd/].txt odd/x.txt
+. odd/[-x].txt => odd/-.txt odd/x.txt
+. odd/[x-].txt => odd/-.txt odd/x.txt
+. odd/[.txt =>
+. odd/[x.txt =>
+. odd/[!].txt =>
+. odd/a[]]b.txt => odd/a]b.txt
+. odd/star[*].txt => odd/star*.txt
+. odd/star*.txt => odd/star*.txt
+. odd/q[?].txt => odd/q?.txt
+. odd[!x]x.txt =>
+. odd[+-a]x.txt =>
+# ? is one character, whatever its size
+. odd/?.txt => odd/!.txt odd/-.txt odd/].txt odd/^.txt odd/x.txt odd/y.txt odd/😀.txt
+. odd/??.txt => odd/q?.txt
+. odd/caf?.txt => odd/café.txt
+. odd/x.tx? => odd/x.txt
+. odd/*.t* => odd/!.txt odd/-.txt odd/[x].txt odd/].txt odd/^.txt odd/a]b.txt odd/café.txt odd/q?.txt odd/star*.txt odd/x.tx odd/x.txt odd/x.txtt odd/y.txt odd/😀.txt
+# hidden entries are not exposed
+. .* =>
+. **/.cache/* =>
+# a link is an entry: it is shown when it stays inside the workspace and something is there, and a
+# pattern never goes through it; the path argument is resolved first, links followed
+. link-* => link-dir/ link-file.py
+. link-file.py => link-file.py
+. link-dir => link-dir/
+. link-dir/* =>
+. link-dir/** => link-dir/
+. docs/link-pkg/** => docs/link-pkg/
+. **/mod.py => src/pkg/mod.py
+. link-out =>
+. link-out/* =>
+. link-dangling =>
+link-dir * => docs/api/ docs/guide.md docs/link-pkg/
+# refused by rule
+. .. => 400 glob is not a valid pattern (no .. in a pattern)
+. ../* => 400 glob is not a valid pattern (no .. in a pattern)
+. src/../*.md => 400 glob is not a valid pattern (no .. in a pattern)
+. /abs/* => 400 glob is not a valid pattern (a pattern is relative to path)
+. \abs => 400 glob is not a valid pattern (a pattern is relative to path)
+. C:\x => 400 glob is not a valid pattern (a pattern is relative to path)
+. C:x => 400 glob is not a valid pattern (a pattern is relative to path)
+. . => 400 glob is not a valid pattern (it names no entry)
+. ./ => 400 glob is not a valid pattern (it names no entry)
+`;
+
+/** The file tools over the tree GLOB_TREE describes. */
+async function globFiles() {
+  const base = mkdtempSync(join(tmpdir(), 'agent-tools-glob-'));
+  const root = join(base, 'root');
+  mkdirSync(join(base, 'outside'));
+  mkdirSync(root);
+  for (const [kind, name, target] of probes(GLOB_TREE)) {
+    const path = join(root, name);
+    mkdirSync(dirname(path), { recursive: true });
+    if (kind === 'file') writeFileSync(path, `${name}\n`);
+    else if (kind === 'folder') mkdirSync(path);
+    else symlinkSync(join(root, target), path);
+  }
+  return (await fileTools(root)).files;
+}
+
+/**
+ * What file.list answers for a path and a glob, as the probes write it: the entries, a folder with a
+ * slash at its end, or the status and the message of a refusal.
+ */
+async function listed(files, path, glob) {
+  try {
+    const { entries } = await files.list({}, { path, glob, max_entries: 2000 });
+    return entries.map((e) => e.path + (e.type === 'directory' ? '/' : '')).join(' ');
+  } catch (e) {
+    if (!(e instanceof AppException)) throw e;
+    return `${e.status} ${e.message}`;
+  }
+}
+
+test('a glob returns the same entries in both packs', async () => {
+  const files = await globFiles();
+  const wrong = [];
+  for (const line of GLOB_PROBES.split('\n')) {
+    if (!line || line.startsWith('#')) continue;
+    const [probe, expected] = line.split(' =>');
+    const [path, glob] = probe.split(' ');
+    const got = await listed(files, path, glob);
+    if (got !== expected.trim()) wrong.push([probe, expected.trim(), got]);
+  }
+  assert.deepEqual(wrong, [], 'a pattern that ends in ** names everything beneath');
+  assert.equal(await listed(files, '.', ' '), '400 glob is not a valid pattern (a pattern is relative to path)');
+});
+
+test('a search walks the files its glob names', async () => {
+  const files = await globFiles();
+  const everything = await files.search({}, { pattern: 'leaf', glob: '**' });
+  assert.equal(everything.files_searched, 28, 'every file beneath, a link to a file among them');
+  assert.deepEqual(everything.matches.map((m) => m.path), ['src/pkg/deep/leaf.py', 'src/pkg/deep/leaf.txt']);
+  assert.equal((await files.search({}, { pattern: 'leaf' })).files_searched, 28);
+  const beneath = await files.search({}, { pattern: 'leaf', glob: 'src/**' });
+  assert.equal(beneath.files_searched, 6);
+  assert.equal(beneath.matches.length, 2);
+  assert.equal((await files.search({}, { pattern: 'leaf', glob: '*/' })).files_searched, 0,
+    'a pattern that ends in a slash names folders, and a search reads files');
+});
+
+/** The folders a call reads, relative to a root: the directory reader is wrapped for the time of the call. */
+async function foldersRead(root, call) {
+  const read = [];
+  const readdir = fsPromises.readdir;
+  fsPromises.readdir = (path, ...rest) => {
+    read.push(relative(root, String(path)) || '.');
+    return readdir(path, ...rest);
+  };
+  syncBuiltinESMExports();
+  try {
+    await call();
+  } finally {
+    fsPromises.readdir = readdir;
+    syncBuiltinESMExports();
+  }
+  return read.sort();
+}
+
+test('the walk reads only the folders a pattern can reach', async () => {
+  const files = await globFiles();
+  let read = await foldersRead(files.root, async () => assert.equal(await listed(files, '.', 'src/pkg/*.py'), 'src/pkg/mod.py'));
+  assert.deepEqual(read, ['.', 'src', 'src/pkg'], 'a folder is entered only when its name matches the segment at its level');
+  read = await foldersRead(files.root, async () => assert.equal(await listed(files, '.', 'src/**/*.py'),
+    'src/app.py src/pkg/deep/leaf.py src/pkg/mod.py src/util.py'));
+  assert.deepEqual(read, ['.', 'src', 'src/.cache', 'src/pkg', 'src/pkg/deep'], 'beneath the first ** every folder is entered');
 });
 
 test('file.search finds literals and regular expressions with context', async () => {
@@ -275,6 +525,17 @@ test('file.search caps and refusals', async () => {
   assert.deepEqual(await refusal(files.search({}, { pattern: '' })), { status: 400, message: 'pattern must not be empty' });
   assert.ok((await files.search({}, { pattern: 'a', context: 9 })).matches.length, 'over the cap is capped, not refused');
   assert.equal((await refusal(files.search({}, { pattern: 'a', path: '../' }))).status, 400);
+});
+
+test('file.search counts lines by the line feed', async () => {
+  const root = workspace();
+  const first = 'one\rtwo\x0bthree\x0cfour\x1cfive\x1dsix\x1eseven\x85eight\u2028nine\u2029ten';
+  writeFileSync(join(root, 'lines.txt'), `${first}\r\neleven\nneedle\n`);
+  const { files } = await fileTools(root);
+  const found = async (pattern) => (await files.search({}, { pattern, glob: 'lines.txt' })).matches.map((m) => [m.line, m.text]);
+  assert.deepEqual(await found('needle'), [[3, 'needle']], 'a line ends at a line feed, and nowhere else');
+  assert.deepEqual(await found('eleven'), [[2, 'eleven']]);
+  assert.deepEqual(await found('four'), [[1, first]], 'the carriage return before a line feed ends the line');
 });
 
 // --- HTML to text --------------------------------------------------------------------------------
@@ -330,6 +591,31 @@ test('html to text drops chrome marked by role or aria-hidden and survives broke
   assert.equal(tools.decodeEntities('a &lt; b &amp; &#169; &#x2014; &unknown; &nbsp;x'), 'a < b & © — &unknown; \u00a0x');
 });
 
+test("html names match the tables' own keys only", () => {
+  assert.equal(tools.decodeEntities('a &constructor; b &toString; c &valueOf; d &hasOwnProperty; e &amp; f'),
+    'a &constructor; b &toString; c &valueOf; d &hasOwnProperty; e & f');
+  assert.equal(tools.htmlToText('<p>a &constructor; b &valueOf; c &lt; d</p>').text, 'a &constructor; b &valueOf; c < d');
+  const page = '<p>before</p><constructor>inside</constructor><p>after</p>';
+  assert.equal(tools.htmlToText(page).text, 'before\n\ninside\n\nafter');
+  assert.equal(tools.htmlToText(page, '', { markdown: true }).text, 'before\n\ninside\n\nafter', 'an element that is no heading is not read as one');
+});
+
+test('a link scheme is read in any case', () => {
+  const page = '<p><a href="JavaScript:run()">one</a> <a href="MAILTO:x@example.com">two</a> '
+    + '<a href="Tel:+1">three</a> <a href="/ok">four</a></p>';
+  const { text, links } = tools.htmlToText(page, 'https://h/', { markdown: true });
+  assert.deepEqual(links, ['https://h/ok'], 'a script, a mail and a phone link are no links to follow');
+  assert.equal(text, 'one two three [four](https://h/ok)');
+});
+
+test('an address that cannot be read stays as written', () => {
+  const page = '<p><a href="http://[bad">one</a> <a href="//[bad/x">two</a> '
+    + '<a href="http://h:port/x">three</a> <a href="/ok">four</a></p>';
+  const { text, links } = tools.htmlToText(page, 'https://h/');
+  assert.equal(text, 'one two three four');
+  assert.deepEqual(links, ['http://[bad', '//[bad/x', 'http://h:port/x', 'https://h/ok']);
+});
+
 // --- the web sandbox without a network -----------------------------------------------------------
 
 test('host rules are parsed with scheme and port', () => {
@@ -343,6 +629,51 @@ test('host rules are parsed with scheme and port', () => {
     ['host:abc', 'port must be a number'], ['host:70000', 'between 1 and 65535'], ['user@host', 'not a host pattern']]) {
     assert.throws(() => tools.parseHostRules([bad]), (e) => e instanceof tools.ToolsError && e.message.includes(message));
   }
+});
+
+test('an allowlist entry that starts with a class is a pattern', () => {
+  const rules = tools.parseHostRules(['[ab].example.com', '[ab].example.com:8443', 'http://[!ab].example.org', '[::1]:8080', '[127.0.0.1]',
+    'x[y.example.net']);
+  assert.deepEqual(rules.map((r) => [r.pattern, r.scheme, r.port]), [
+    ['[ab].example.com', 'https', undefined], ['[ab].example.com', 'https', 8443], ['[!ab].example.org', 'http', undefined],
+    ['::1', 'https', 8080], ['127.0.0.1', 'https', undefined], ['x[y.example.net', 'https', undefined]
+  ]);
+  for (const bad of ['[::1]x', '[::1', '[ab.example.com']) {
+    assert.throws(() => tools.parseHostRules([bad]), (e) => e instanceof tools.ToolsError && e.message.includes(`${bad} is not a host pattern`));
+  }
+  const sandbox = new tools.WebSandbox({ rules });
+  assert.equal(sandbox.checkUrl('https://a.example.com/').url, 'https://a.example.com/');
+  assert.equal(sandbox.checkUrl('https://b.example.com:8443/').url, 'https://b.example.com:8443/');
+  assert.equal(sandbox.checkUrl('http://c.example.org/x').url, 'http://c.example.org/x');
+  for (const [url, host] of [['https://c.example.com/', 'c.example.com'], ['https://ab/', 'ab'], ['http://a.example.org/', 'a.example.org'],
+    ['https://xy.example.net/', 'xy.example.net']]) {
+    assert.deepEqual(refusalSync(() => sandbox.checkUrl(url)),
+      { status: 400, message: `${host} is not one of the sites this agent may reach (${tools.WEB_ALLOW})` });
+  }
+});
+
+test('an exclamation mark negates a class only when it is first', () => {
+  const glob = tools.compileGlob('[b-a!x]');
+  assert.deepEqual(['x', '!', 'y'].map((name) => glob.test(name)), [true, true, false],
+    'a range written backwards holds nothing, and the ! after it is a member');
+  const sandbox = new tools.WebSandbox({ rules: tools.parseHostRules(['[b-a!x].example.com', '[!b-a!x].example.org']) });
+  assert.deepEqual(sandbox.matches('x.example.com', 'https', 443), { listed: true, allowed: true });
+  assert.deepEqual(sandbox.matches('y.example.com', 'https', 443), { listed: false, allowed: false });
+  assert.deepEqual(sandbox.matches('y.example.org', 'https', 443), { listed: true, allowed: true });
+  assert.deepEqual(sandbox.matches('x.example.org', 'https', 443), { listed: false, allowed: false });
+});
+
+test('a pattern of many stars is matched in bounded time', () => {
+  const pattern = `${'*a'.repeat(11)}*b`; // twelve stars, a literal between each
+  const name = 'a'.repeat(5000); // every literal but the last is there
+  const began = performance.now();
+  assert.equal(tools.compileGlob(pattern).test(name), false);
+  assert.equal(tools.compileGlob(pattern).test(`${name}b`), true);
+  const folders = Array.from('a'.repeat(400)).join('/'); // and the same one level up: twelve ** over 400 folders
+  assert.equal(tools.compileGlob(`${'**/a/'.repeat(12)}b`).test(folders), false);
+  const sandbox = new tools.WebSandbox({ rules: tools.parseHostRules([pattern]) });
+  assert.deepEqual(sandbox.matches(name, 'https', 443), { listed: false, allowed: false });
+  assert.ok(performance.now() - began < 2000, 'the time is bounded by the pattern times the name, however many stars');
 });
 
 const SANDBOX = new tools.WebSandbox({ rules: tools.parseHostRules(['docs.example.com', '*.example.org', 'http://127.0.0.1', 'host:8443']) });
@@ -382,11 +713,314 @@ test('address kinds', () => {
   for (const [address, kind] of [
     ['127.0.0.1', 'loopback'], ['10.0.0.1', 'private'], ['172.16.5.5', 'private'], ['192.168.1.1', 'private'],
     ['169.254.169.254', 'link-local'], ['224.0.0.1', 'multicast'], ['0.0.0.0', 'unspecified'],
-    ['::1', 'loopback'], ['::ffff:10.0.0.1', 'private'], ['fe80::1', 'link-local'], ['fc00::1', 'private'],
+    ['::1', 'loopback'], ['::ffff:10.0.0.1', 'reserved'], ['fe80::1', 'link-local'], ['fc00::1', 'private'],
     ['93.184.216.34', undefined], ['2606:2800:220:1:248:1893:25c8:1946', undefined]
   ]) {
     assert.equal(tools.addressKind(address), kind, address);
   }
+});
+
+// The probes of the address classification - an address and the kind its refusal names, `public`
+// where it is not refused. The Python twin's test file carries the same text, line for line.
+const ADDRESS_PROBES = `
+# IPv4: each block of the table at its first and its last address, and the address on either side
+126.255.255.255 public
+127.0.0.0 loopback
+127.255.255.255 loopback
+128.0.0.0 public
+169.253.255.255 public
+169.254.0.0 link-local
+169.254.255.255 link-local
+169.255.0.0 public
+223.255.255.255 public
+224.0.0.0 multicast
+239.255.255.255 multicast
+240.0.0.0 private
+0.0.0.0 unspecified
+0.0.0.1 private
+192.0.0.8 private
+192.0.0.9 private
+192.0.0.10 private
+192.0.0.11 private
+0.255.255.255 private
+1.0.0.0 public
+9.255.255.255 public
+10.0.0.0 private
+10.255.255.255 private
+11.0.0.0 public
+100.63.255.255 public
+100.64.0.0 private
+100.127.255.255 private
+100.128.0.0 public
+172.15.255.255 public
+172.16.0.0 private
+172.31.255.255 private
+172.32.0.0 public
+191.255.255.255 public
+192.0.0.0 private
+192.0.0.255 private
+192.0.1.0 public
+192.0.1.255 public
+192.0.2.0 private
+192.0.2.255 private
+192.0.3.0 public
+192.167.255.255 public
+192.168.0.0 private
+192.168.255.255 private
+192.169.0.0 public
+198.17.255.255 public
+198.18.0.0 private
+198.19.255.255 private
+198.20.0.0 public
+198.51.99.255 public
+198.51.100.0 private
+198.51.100.255 private
+198.51.101.0 public
+203.0.112.255 public
+203.0.113.0 private
+203.0.113.255 private
+203.0.114.0 public
+255.255.255.255 private
+# IPv6: the same, and addresses of special-purpose blocks the table does not name one by one - they are
+# refused with everything outside the global unicast block, or with the block they lie in
+:: unspecified
+::1 loopback
+::2 reserved
+fe7f:ffff:ffff:ffff:ffff:ffff:ffff:ffff reserved
+fe80:: link-local
+febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff link-local
+fec0:: reserved
+feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff reserved
+ff00:: multicast
+ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff multicast
+2001:1:: private
+2001:1::1 private
+2001:1::2 private
+2001:1::3 private
+2001:2:ffff:ffff:ffff:ffff:ffff:ffff private
+2001:3:: private
+2001:3:ffff:ffff:ffff:ffff:ffff:ffff private
+2001:4:: private
+2001:4:111:ffff:ffff:ffff:ffff:ffff private
+2001:4:112:: private
+2001:4:112:ffff:ffff:ffff:ffff:ffff private
+2001:4:113:: private
+2001:1f:ffff:ffff:ffff:ffff:ffff:ffff private
+2001:20:: private
+2001:2f:ffff:ffff:ffff:ffff:ffff:ffff private
+2001:30:: private
+2001:3f:ffff:ffff:ffff:ffff:ffff:ffff private
+2001:40:: private
+64:ff9b:0:ffff:ffff:ffff:ffff:ffff reserved
+64:ff9b:1:: reserved
+64:ff9b:1:ffff:ffff:ffff:ffff:ffff reserved
+64:ff9b:2:: reserved
+ff:ffff:ffff:ffff:ffff:ffff:ffff:ffff reserved
+100:: reserved
+100::ffff:ffff:ffff:ffff reserved
+100:0:0:1:: reserved
+2000:ffff:ffff:ffff:ffff:ffff:ffff:ffff public
+2001:: private
+2001:1ff:ffff:ffff:ffff:ffff:ffff:ffff private
+2001:200:: public
+2001:db7:ffff:ffff:ffff:ffff:ffff:ffff public
+2001:db8:: private
+2001:db8:ffff:ffff:ffff:ffff:ffff:ffff private
+2001:db9:: public
+2001:ffff:ffff:ffff:ffff:ffff:ffff:ffff public
+2002:: private
+2002:ffff:ffff:ffff:ffff:ffff:ffff:ffff private
+2003:: public
+3ffe:ffff:ffff:ffff:ffff:ffff:ffff:ffff public
+3fff:: private
+3fff:fff:ffff:ffff:ffff:ffff:ffff:ffff private
+3fff:1000:: public
+fbff:ffff:ffff:ffff:ffff:ffff:ffff:ffff reserved
+fc00:: private
+fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff private
+fe00:: reserved
+1ff:ffff:ffff:ffff:ffff:ffff:ffff:ffff reserved
+200:: reserved
+3ff:ffff:ffff:ffff:ffff:ffff:ffff:ffff reserved
+400:: reserved
+7ff:ffff:ffff:ffff:ffff:ffff:ffff:ffff reserved
+800:: reserved
+fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff reserved
+1000:: reserved
+1fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff reserved
+2000:: public
+3fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff public
+4000:: reserved
+5fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff reserved
+6000:: reserved
+7fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff reserved
+8000:: reserved
+9fff:ffff:ffff:ffff:ffff:ffff:ffff:ffff reserved
+a000:: reserved
+bfff:ffff:ffff:ffff:ffff:ffff:ffff:ffff reserved
+c000:: reserved
+dfff:ffff:ffff:ffff:ffff:ffff:ffff:ffff reserved
+e000:: reserved
+efff:ffff:ffff:ffff:ffff:ffff:ffff:ffff reserved
+f000:: reserved
+f7ff:ffff:ffff:ffff:ffff:ffff:ffff:ffff reserved
+f800:: reserved
+# an IPv4-mapped address is no global unicast address: it is refused whatever it carries, in any spelling
+::ffff:127.0.0.1 reserved
+::ffff:7f00:1 reserved
+::FFFF:7F00:1 reserved
+0:0:0:0:0:ffff:7f00:1 reserved
+0000:0000:0000:0000:0000:ffff:7f00:0001 reserved
+0:0:0:0:0:ffff:127.0.0.1 reserved
+::ffff:10.0.0.1 reserved
+::ffff:a00:1 reserved
+::ffff:0a00:0001 reserved
+::ffff:172.16.5.5 reserved
+::ffff:ac10:505 reserved
+::ffff:192.168.1.1 reserved
+::ffff:c0a8:101 reserved
+::ffff:100.64.0.1 reserved
+::ffff:6440:1 reserved
+::ffff:192.0.2.1 reserved
+::ffff:c000:201 reserved
+::ffff:169.254.169.254 reserved
+::ffff:a9fe:a9fe reserved
+::ffff:224.0.0.1 reserved
+::ffff:e000:1 reserved
+::ffff:0.0.0.0 reserved
+::ffff:0:0 reserved
+::ffff:192.0.0.9 reserved
+::ffff:8.8.8.8 reserved
+::ffff:808:808 reserved
+0:0:0:0:0:ffff:808:808 reserved
+::ffff:93.184.216.34 reserved
+# and so are the blocks beside the mapped one
+::fffe:7f00:1 reserved
+::fffe:808:808 reserved
+::1:0:7f00:1 reserved
+::1:0:808:808 reserved
+::ffff:0:7f00:1 reserved
+::ffff:0:8.8.8.8 reserved
+# the other blocks whose addresses carry an IPv4 address are refused whole, whatever they carry:
+# IPv4-compatible, translated (64:ff9b::/96 and the local-use block beside it), 6to4, Teredo
+::127.0.0.1 reserved
+::7f00:1 reserved
+::8.8.8.8 reserved
+::808:808 reserved
+64:ff9b::127.0.0.1 reserved
+64:ff9b::7f00:1 reserved
+64:ff9b::8.8.8.8 reserved
+64:ff9b::808:808 reserved
+0064:ff9b:0000:0000:0000:0000:0808:0808 reserved
+64:ff9b:1::10.0.0.1 reserved
+64:ff9b:1::808:808 reserved
+2002:7f00:1:: private
+2002:7f00:0001:0000:0000:0000:0000:0000 private
+2002:808:808::1 private
+2001:0:7f00:1::1 private
+2001:0:808:808::1 private
+# the same address in other spellings: written out, with leading zeros, in upper case, with a zone
+0:0:0:0:0:0:0:0 unspecified
+0000:0000:0000:0000:0000:0000:0000:0000 unspecified
+::0.0.0.0 unspecified
+0:0:0:0:0:0:0:1 loopback
+0000:0000:0000:0000:0000:0000:0000:0001 loopback
+::0001 loopback
+0::1 loopback
+::0.0.0.1 loopback
+FE80::1 link-local
+fe80:0000:0000:0000:0000:0000:0000:0001 link-local
+fe80::1%eth0 link-local
+fe80::5efe:10.0.0.1 link-local
+FF02::1 multicast
+ff02:0:0:0:0:0:0:1 multicast
+FC00::1 private
+fd00:0:0:0:0:0:0:1 private
+fd12:3456:789a::1 private
+FEC0::1 reserved
+fec0:0000:0000:0000:0000:0000:0000:0001 reserved
+2001:DB8::1 private
+2001:0db8:0000:0000:0000:0000:0000:0001 private
+2001:db8::192.0.2.1 private
+2606:4700:4700::1111 public
+2606:4700:4700:0:0:0:0:1111 public
+2606:4700:4700:0000:0000:0000:0000:1111 public
+2606:4700:4700::17.17.17.17 public
+2A00:1450:4001:81B::200E public
+2606:2800:220:1:248:1893:25c8:1946 public
+`;
+
+// The same for a URL: the kind the address check names for its host.
+const URL_PROBES = `
+# a URL whose host is an address literal is classified by the address, however the literal is spelled
+http://[::ffff:127.0.0.1]:8080/ reserved
+http://[::ffff:7f00:1]:8080/ reserved
+http://[::FFFF:7F00:1]/ reserved
+http://[0:0:0:0:0:ffff:7f00:1]/ reserved
+http://[0000:0000:0000:0000:0000:ffff:7f00:0001]/ reserved
+http://[0:0:0:0:0:FFFF:127.0.0.1]/ reserved
+http://[::ffff:10.0.0.1]/ reserved
+http://[::ffff:a00:1]/ reserved
+http://[::ffff:169.254.169.254]/ reserved
+http://[::ffff:a9fe:a9fe]/ reserved
+http://[::ffff:100.64.0.1]/ reserved
+http://[::ffff:6440:1]/ reserved
+http://[::ffff:8.8.8.8]/ reserved
+http://[::ffff:808:808]/ reserved
+http://[::1]/ loopback
+http://[0:0:0:0:0:0:0:1]/ loopback
+http://[::]/ unspecified
+http://[::127.0.0.1]/ reserved
+http://[::7f00:1]/ reserved
+http://[64:ff9b::127.0.0.1]/ reserved
+http://[64:ff9b::808:808]/ reserved
+http://[2002:7f00:1::]/ private
+http://[2001:db8::1]/ private
+http://[fe80::1]/ link-local
+http://[fc00::1]/ private
+http://[fec0::1]/ reserved
+http://[ff02::1]/ multicast
+http://[2606:4700:4700::1111]/ public
+http://127.0.0.1/ loopback
+http://127.0.0.1./ loopback
+http://10.0.0.1:8080/ private
+http://100.64.0.1/ private
+http://192.0.2.1/ private
+http://198.18.0.1/ private
+http://240.0.0.1/ private
+http://0.0.0.0/ unspecified
+http://0.1.2.3/ private
+http://8.8.8.8/ public
+`;
+
+/** The kind the address check names for the host of a URL the allowlist lets through, `public` when the address is pinned. */
+async function hostKind(sandbox, url) {
+  try {
+    await sandbox.pin(sandbox.checkUrl(url).host);
+  } catch (e) {
+    if (!(e instanceof AppException)) throw e;
+    return / resolves to a (\S+) address, which is refused /.exec(e.message)?.[1] ?? e.message;
+  }
+  return 'public';
+}
+
+test('address kinds are one table in both packs', () => {
+  const wrong = [];
+  for (const [address, kind] of probes(ADDRESS_PROBES)) {
+    const got = tools.addressKind(address) ?? 'public';
+    if (got !== kind) wrong.push([address, kind, got]);
+  }
+  assert.deepEqual(wrong, [], 'the first row of the table that holds an address decides its kind');
+});
+
+test('a literal host is classified by the address it names', async () => {
+  const sandbox = new tools.WebSandbox({ rules: tools.parseHostRules(['http://*']) });
+  const wrong = [];
+  for (const [url, kind] of probes(URL_PROBES)) {
+    const got = await hostKind(sandbox, url);
+    if (got !== kind) wrong.push([url, kind, got]);
+  }
+  assert.deepEqual(wrong, [], 'the spelling of a literal never changes the kind of its address');
 });
 
 test('pin refuses private addresses unless allowed', async () => {
@@ -429,7 +1063,10 @@ const SITE_PAGES = {
   '/docs/b': ['Section B', '<h1>B</h1><p>Text of B, back to <a href="/docs/a">A</a>.</p>'],
   '/docs/c': ['Section C', '<h1>C</h1><p>Text of C.</p>'],
   '/other': ['Other', '<p>Outside the docs.</p>'],
-  '/private/secret': ['Secret', '<p>Robots keep out.</p>']
+  '/private/secret': ['Secret', '<p>Robots keep out.</p>'],
+  '/detour': ['Detour', '<p>See <a href="/redirect-mapped">the copy</a> and <a href="/docs/c">C</a>.</p>'],
+  '/tangle': ['Tangle', '<p><a href="http://[bad">one</a>, <a href="http://127.0.0.1:port/x">two</a>, '
+    + '<a href="/redirect-unreadable">three</a>, <a href="/docs/c">C</a>.</p>']
 };
 const page = (title, body) => `<!DOCTYPE html><html><head><title>${title}</title></head><body>${body}</body></html>`;
 
@@ -453,6 +1090,8 @@ before(async () => {
       case '/redirect': return send(302, 'text/plain', '', { Location: '/docs/a' });
       case '/redirect-private': return send(302, 'text/plain', '', { Location: 'http://10.0.0.1/' });
       case '/redirect-other': return send(302, 'text/plain', '', { Location: 'https://not-allowed.example/' });
+      case '/redirect-mapped': return send(302, 'text/plain', '', { Location: `http://[::ffff:127.0.0.1]:${server.address().port}/docs/a` });
+      case '/redirect-unreadable': return send(302, 'text/plain', '', { Location: 'http://[bad/' });
       case '/loop': return send(302, 'text/plain', '', { Location: '/loop' });
       case '/latin1': return send(200, 'text/html; charset=iso-8859-1', Buffer.from(page('Caf\xe9', '<p>Caf\xe9</p>'), 'latin1'));
       case '/meta-charset': return send(200, 'text/html', Buffer.from('<html><head><meta charset="iso-8859-1"><title>Caf\xe9</title></head><body><p>Caf\xe9</p></body></html>', 'latin1'));
@@ -545,6 +1184,45 @@ test('the private-range gate closes the fixture without the flag, and http needs
   includes((await refusal(httpsOnly.webFetch({}, { url: `${site}/` }))).message, 'allowed over https only');
 });
 
+/**
+ * The web tools over every http host, private addresses refused - except that the fixture site's own
+ * address passes the address check that many times, as a public site's would.
+ */
+function siteTools(passes) {
+  let left = passes;
+  class SiteSandbox extends tools.WebSandbox {
+    async pin(host) {
+      if (host === '127.0.0.1' && left > 0) {
+        left -= 1;
+        return { address: host, family: 4 };
+      }
+      return super.pin(host);
+    }
+  }
+  const sandbox = new SiteSandbox({ rules: tools.parseHostRules(['http://*']), timeoutMs: 500, crawlDelayMs: 0 });
+  return tools.createWebTools(sandbox, { log: ledger() });
+}
+
+test('a mapped literal and a redirect to one are refused', async () => {
+  const mapped = `http://[::ffff:127.0.0.1]:${server.address().port}/`;
+  const direct = await refusal(siteTools(0).webFetch({}, { url: mapped }));
+  assert.equal(direct.status, 400);
+  includes(direct.message, 'resolves to a reserved address, which is refused');
+  const hop = await refusal(siteTools(1).webFetch({}, { url: `${site}/redirect-mapped` }));
+  assert.equal(hop.status, 400, 'the start passes once; the address the redirect names is checked');
+  includes(hop.message, 'resolves to a reserved address, which is refused');
+});
+
+test('every page of a crawl goes through the address check', async () => {
+  const closed = await siteTools(2).webCrawl({}, { url: `${site}/` });
+  assert.deepEqual(closed.pages.map((p) => p.url), [`${site}/`], 'robots.txt and the start pass; every link is checked again when it is fetched');
+  assert.equal(closed.visited, 1);
+  const detour = await siteTools(9).webCrawl({}, { url: `${site}/detour` });
+  assert.deepEqual(detour.pages.map((p) => p.url), [`${site}/detour`, `${site}/docs/c`],
+    'a link that redirects to an IPv4-mapped literal of a loopback address is passed over');
+  assert.equal(detour.visited, 2);
+});
+
 test('logs carry the host and the size, never the URL', async () => {
   const { web, log } = webTools();
   await web.webFetch({}, { url: `${site}/docs/a?token=do-not-log-me` });
@@ -590,6 +1268,31 @@ test('web.crawl honours robots.txt, the host and the caps', async () => {
   const configured = await three.webCrawl({}, { url: `${site}/`, max_pages: 50 });
   assert.equal(configured.pages.length, 3);
   assert.equal(configured.truncated, true);
+});
+
+test('a crawl follows links on a site named by a literal or with a dot', async () => {
+  const sandbox = new tools.WebSandbox({ rules: tools.parseHostRules(['http://*']), allowPrivate: true, timeoutMs: 500, crawlDelayMs: 0,
+    lookup: async () => [{ address: '127.0.0.1', family: 4 }] });
+  const web = tools.createWebTools(sandbox, { log: ledger() });
+  const port = server.address().port;
+  for (const start of [`http://[::ffff:127.0.0.1]:${port}/`, `http://fixture.test.:${port}/`]) {
+    const reply = await web.webCrawl({}, { url: start, include: '/docs/' });
+    assert.deepEqual(reply.pages.map((p) => new URL(p.url).pathname), ['/', '/docs/a', '/docs/b', '/docs/c'], start);
+    assert.equal(reply.visited, 4);
+  }
+});
+
+test('an address that cannot be read fails no fetch and no crawl', async () => {
+  const { web } = webTools();
+  const unreadable = { status: 400, message: 'url must start with https:// (or http:// for a host listed with it)' };
+  const page = await web.webFetch({}, { url: `${site}/tangle` });
+  assert.deepEqual([page.status, page.text], [200, 'one, two, three, C.']);
+  assert.deepEqual(await refusal(web.webFetch({}, { url: 'http://[bad/' })), unreadable);
+  assert.deepEqual(await refusal(web.webFetch({}, { url: `${site}/redirect-unreadable` })), unreadable, 'a redirect is checked as the first address is');
+  const reply = await web.webCrawl({}, { url: `${site}/tangle` });
+  assert.deepEqual(reply.pages.map((p) => p.url), [`${site}/tangle`, `${site}/docs/c`],
+    'a link that is no address is passed over, and so is a page that redirects to one');
+  assert.equal(reply.visited, 2);
 });
 
 // --- the clock -----------------------------------------------------------------------------------
@@ -1054,6 +1757,16 @@ test('file.extract refuses by rule', async () => {
   assert.equal(tools.documentKind(Buffer.from('plain words'), '.md'), 'text');
   assert.equal(tools.documentKind(Buffer.from('\x89PNG\r\n', 'latin1'), '.png'), undefined);
   assert.equal(tools.documentKind(readFileSync(fileURLToPath(new URL('./fixtures/policy.docx', import.meta.url))), '.docx'), 'docx');
+});
+
+test('pages are numbers in the digits 0 to 9', () => {
+  for (const spec of ['+2', '1_0', '1 - 3', '1- 2', '\u0663', '\uff11', '\u00b2', '1--2', '2.0', '0x2']) {
+    assert.deepEqual(refusalSync(() => tools.pageRange(spec, 12)), { status: 400, message: 'pages must be page numbers and ranges such as 1-3,7' }, spec);
+  }
+  assert.deepEqual(tools.pageRange(' 2 ', 12), [2]);
+  assert.deepEqual(tools.pageRange('00002, 1-3', 12), [2, 1, 3]);
+  assert.deepEqual(tools.pageRange('9'.repeat(5000), 12), [], 'a page beyond the document selects nothing');
+  assert.deepEqual(tools.pageRange(`2-${'9'.repeat(5000)}`, 3), [2, 3]);
 });
 
 // --- the boot: what registers, the health route, describe ---------------------------------------

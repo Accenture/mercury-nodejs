@@ -714,6 +714,36 @@ test('a configured driver that is not installed stops the application by name', 
     log.seen.join('\n'));
 });
 
+const NOT_A_DURATION = 'must be a duration such as 30m, 12h or 2d (seconds, s, m, h, d)';
+
+for (const [key, value, minimum, what] of [
+  ['llm.transcript.audit.grace', 'x', 1, 'a word'],
+  ['llm.transcript.audit.grace', '0', 1, 'zero'],
+  ['llm.transcript.audit.grace', '\u0663h', 1, 'the digit of another script'],
+  ['llm.transcript.audit.retention', 'forever', 0, 'a word'],
+  ['llm.transcript.audit.retention', '-1d', 0, 'a negative duration']
+]) {
+  test(`an audit duration that is malformed stops the application by name: ${key}, ${what}`, async () => {
+    // the grace and the retention are read when the helper starts, like the audit's other settings:
+    // a malformed one stops the start before the function is registered, the store opened or the
+    // sweep started - it never surfaces on a turn's save, after the model was called
+    const log = lines();
+    const pool = new FakePool();
+    const registry = new FunctionRegistry();
+    const h = auditHelper({ audit: new PostgresAuditStore(pool), registry, log, config: { ...CONFIG, [key]: value } });
+    const message = `${key} ${NOT_A_DURATION} >= ${minimum}`;
+    await assert.rejects(h.helper.auditBoot(), (error) => {
+      assert.ok(error instanceof AppException, String(error));
+      assert.equal(error.message, message);
+      return true;
+    });
+    assert.ok(log.seen.includes(`transcript audit store cannot start - ${message}`), log.seen.join('\n'));
+    assert.equal(registry.exists(AUDIT_ROUTE), false);
+    assert.deepEqual(pool.log, [], 'the store is not opened');
+    assert.equal(h.helper.sweeping(), false);
+  });
+}
+
 test('the boot does nothing without an audit store', async () => {
   const registry = new FunctionRegistry();
   const h = auditHelper({ config: { 'llm.transcript.store': 'memory' }, registry });

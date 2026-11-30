@@ -3,7 +3,8 @@
  *
  * The shared contract file test/vectors/agent-question-vectors.json (byte-identical in mercury-python) pins the pure
  * half: the event the intake accepts or refuses, the request the automated click sends, the pages the replay and the
- * history read. The tests after the vector runs drive the app in-process as the reader of the question record the main
+ * history read, and the row id and the cursor a request names - digits the record holds, or the 400. The tests after
+ * the vector runs drive the app in-process as the reader of the question record the main
  * flow keeps: the intake waking the feed, the replay and the history pages and the stream over the host, the
  * transcripts browsed, a decision forwarded to a fake reply endpoint under the app's bearer and the row re-read as the
  * recorder left it, the two auth modes with the UI's configuration, the PostgreSQL reader's statements on a recording
@@ -21,7 +22,7 @@ import * as aq from '../extensions/agent-question/agent-question.mjs';
 
 const VECTORS_FILE = new URL('./vectors/agent-question-vectors.json', import.meta.url);
 // the Python twin runs the same file: change it in both packs or in neither
-const VECTORS_SHA256 = 'ec5f3490cb2993feaf40e9ac91c8fc1748d5e2c6fa1c8cd55122ad9f84d22dba';
+const VECTORS_SHA256 = 'ad693f2b6924735e0590a67e0799caf739a51e233cd9c3dd261d100a4147c030';
 const VECTORS = JSON.parse(readFileSync(VECTORS_FILE, 'utf8'));
 const RECORD_SCHEMA = new URL('../extensions/ask-person/schema/postgres.sql', import.meta.url);
 const PUBLIC = fileURLToPath(new URL('../extensions/agent-question/resources/public', import.meta.url));
@@ -99,8 +100,10 @@ const getJson = async (url, headers = {}) => { const response = await fetch(url,
 test('the vector file is the one the Python twin runs', () => {
   assert.equal(createHash('sha256').update(readFileSync(VECTORS_FILE)).digest('hex'), VECTORS_SHA256);
   assert.equal(VECTORS.contract, 'agent-question');
-  assert.equal(VECTORS.version, 3);
-  for (const section of ['intake_cases', 'click_cases', 'feed_cases']) assert.ok(VECTORS[section].length > 0, section);
+  assert.equal(VECTORS.version, 4);
+  for (const section of ['intake_cases', 'click_cases', 'feed_cases', 'row_id_cases', 'cursor_cases']) {
+    assert.ok(VECTORS[section].length > 0, section);
+  }
 });
 
 for (const c of VECTORS.intake_cases) {
@@ -144,6 +147,26 @@ for (const c of VECTORS.feed_cases) {
       assert.deepEqual(read.map((r) => r.id), query.ids, JSON.stringify(query));
     }
     assert.equal(await reader.latest(), Math.max(...c.rows.map((s) => s.seq)));
+  });
+}
+
+for (const c of VECTORS.row_id_cases) {
+  test(`row id: ${c.name}`, () => {
+    if ('row' in c) {
+      assert.equal(String(aq.rowIdOf(c.id)), c.row);
+    } else {
+      assert.throws(() => aq.rowIdOf(c.id), (e) => e instanceof AppException && e.status === c.status && e.message === c.error);
+    }
+  });
+}
+
+for (const c of VECTORS.cursor_cases) {
+  test(`cursor: ${c.name}`, () => {
+    if ('cursor' in c) {
+      assert.equal(String(aq.streamCursor(c.last_event_id, c.since)), c.cursor);
+    } else {
+      assert.throws(() => aq.streamCursor(c.last_event_id, c.since), (e) => e instanceof AppException && e.status === c.status && e.message === c.error);
+    }
   });
 }
 
@@ -365,6 +388,55 @@ test('the stream replays, then follows the feed with keep-alives', async () => {
     const bad = await fetch(`${host}/questions/events`, { headers: { 'last-event-id': 'x' } });
     assert.equal(bad.status, 400);
     assert.ok((await bad.json()).message.includes('whole number'));
+  } finally {
+    controller.abort();
+    clear();
+  }
+});
+
+test('a decision names its row in ASCII digits the record holds', async () => {
+  const clear = configure(BASE);
+  try {
+    put(adviceEvent(), 7, 1);
+    put(adviceEvent({ correlation_id: 'case-10' }), 10, 2);
+    const body = { decisions: [{ id: 'toolu_01A', approved: true }] };
+    const largest = 2n ** 63n - 1n;
+    let response = await postJson(`${host}/questions/007/decide`, body);
+    assert.equal(response.status, 409, 'leading zeros are digits: row 7, which is an advice');
+    assert.equal((await response.json()).message, 'row 7 is an advice - nothing to decide');
+    // a sign, an underscore, a space, a newline, a fraction, a radix prefix, another script's seven, one past the
+    // largest number the column holds
+    for (const rowId of ['%2B7', '-7', '1_0', '%207', '7%0A', '7.0', '0x7', '%D9%A7', String(largest + 1n)]) {
+      response = await postJson(`${host}/questions/${rowId}/decide`, body);
+      assert.equal(response.status, 400, rowId);
+      assert.equal((await response.json()).message, 'the row id must be a whole number', rowId);
+    }
+    response = await postJson(`${host}/questions/${largest}/decide`, body);
+    assert.equal(response.status, 404);
+    assert.equal((await response.json()).message, `row ${largest} is not in the record`);
+  } finally {
+    clear();
+  }
+});
+
+test('a stream starts at a cursor in ASCII digits the record holds', async () => {
+  const clear = configure(BASE);
+  const controller = new AbortController();
+  try {
+    const largest = 2n ** 63n - 1n;
+    for (const cursor of ['%2B1', '-1', '1_0', '%201', '1.0', '1e3', '0x10', '%D9%A1', String(largest + 1n)]) {
+      const response = await fetch(`${host}/questions/events?since=${cursor}`, { signal: controller.signal });
+      assert.equal(response.status, 400, cursor);
+      assert.equal((await response.json()).message, 'Last-Event-ID must be a whole number', cursor);
+    }
+    for (const cursor of ['+1', '-1', '1_0', '1.0', '1e3', '0x10', String(largest + 1n)]) {
+      const response = await fetch(`${host}/questions/events`, { headers: { 'last-event-id': cursor }, signal: controller.signal });
+      assert.equal(response.status, 400, cursor);
+      assert.equal((await response.json()).message, 'Last-Event-ID must be a whole number', cursor);
+    }
+    const response = await fetch(`${host}/questions/events`, { headers: { 'last-event-id': String(largest) }, signal: controller.signal });
+    assert.equal(response.status, 200, 'the largest cursor the record holds opens a stream with nothing to replay');
+    assert.match(response.headers.get('content-type'), /text\/event-stream/);
   } finally {
     controller.abort();
     clear();

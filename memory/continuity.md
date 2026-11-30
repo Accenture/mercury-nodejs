@@ -363,7 +363,21 @@
   no-cache pages the static service had left out ([[static-content-resources-public-node]]). A response with no
   negotiated type carries no content-type header; an unclaimed path is the engines' bare `application/json` 404.
   **MERGED 2026-11-25 as PR #146 (merge `109c506`)**, so both packs serve the engines' REST automation from one vector
-  file. **How to apply:** a new endpoint is a `rest.yaml` entry and a `preload` function reading `new AsyncHttpRequest(body)`,
+  file.
+  **Extended 2026-11-30 (the loose-ends round, PR #153, merge `6c4c5a6`):** an upload is read by the pack's own
+  reader, `parseUpload` in `src/rest-routing.ts`, in place of the runtime's form-data parser - the same function in
+  both packs, pinned by 76 shared cases that run over the reader and over HTTP; the runtime's parser refused whole
+  classes of bodies with one generic message. A file's bytes are the bytes that arrived: a part without a
+  `Content-Transfer-Encoding`, or with `7bit`, `8bit` or `binary`, is taken as it is, and `base64` or
+  `quoted-printable` is refused by name, as the Java engine's decoder refuses it. That is the design, confirmed
+  by the maintainer after the merge ("I am good with the current design"): a binary file travels as its own
+  bytes, checked with curl and a browser-style form against both packs. `filename*` and `name*` are taken as
+  RFC 5987 writes them, in UTF-8 or ISO-8859-1. A request's maps stay ordinary objects in which a name
+  is defined, never assigned, and read as an own key, so `constructor` and `__proto__` are names like any other.
+  An entry's flags and `timeout` and the host's settings are read by [[conv-one-rule-and-a-bound]], the file
+  itself by [[conv-yaml-1-2-2-nodejs]]. The client returns an edge's JSON error as an envelope from `request()`
+  and `send()`, as `stream()` did.
+  **How to apply:** a new endpoint is a `rest.yaml` entry and a `preload` function reading `new AsyncHttpRequest(body)`,
   never a mounted route; a behaviour of the edge is first a vector case, then code, in both packs; the grammar's
   messages are the engines' and a pack never grows a dialect; what the engines defer stays deferred until a field
   request; the vector file changes in both packs or in neither.
@@ -457,10 +471,73 @@
     introduced (S2301, a boolean selector parameter on an extracted writer).
   - A function moved to module level, or extracted from a closure, is checked for a name that meant the closure's
     binding where the code stood.
-  Of the 12 `await` rows in files that round did not touch, the three of `src/server.ts` carry their reason since
-  #152; the nine of `src/actuator.ts`, `src/bus.ts`, the MCP binding and the demo app are still unannotated, and
-  are the next round's. The Python pack holds the twin of this rule.
+  The 12 `await` rows in files that round did not touch all carry their reason: the three of `src/server.ts` since
+  #152; the nine of `src/actuator.ts`, `src/bus.ts`, the MCP binding and the demo app, and one more in
+  `src/otel/export.ts`, since #153. No marker in the sources is without a reason. The Python pack holds the twin
+  of this rule.
   <!-- id: conv-kept-finding-says-why-and-rescan | created: 2026-11-30 | last_used: 2026-11-30 | uses: 1 | tier: working | origin: 2026-11-30-025548 -->
+
+- **A value is read by one rule in both packs and a wrong one is refused by name; a text someone else controls never
+  decides how long a tool runs (the loose-ends round, 2026-11-30; PR #153, merge `6c4c5a6`; the Python twin is
+  mercury-python #92).** Two principles, each with the Python pack as its other half.
+  **One rule.** A whole number is a JSON number with a whole value, or the digits 0 to 9 as text, at most
+  9007199254740991, the 24 white-space characters both runtimes' trim take ignored around it and none inside. A
+  duration is a number and an optional unit (`ms`, `s`, `m`, `h`, `d` in the host and in ask-person; seconds with
+  `s`, `m`, `h`, `d` in the LLM helper). A switch is the boolean, or the text `true` or `false` in any letter case;
+  no value is the default, and any other value (`yes`, `on`, `1`) is refused by the key's name. A timer holds at
+  most 2147483647 ms - a setting above it is refused, a caller's `x-ttl` above it is held to it - and a port is 1
+  to 65535. A time needs `Z` or an offset and an upper-case `T`. A URL of the agent tools is read, written and
+  resolved by the tools' own code, in one form, 8192 characters at most. A setting is read when the application
+  starts and stops the start by its key's name - it is never read as a default or as off - and the keys of a
+  feature that is off are not read. An argument of an agent tool is typed as its catalog row types it (`"5"` is
+  a 400); a field of the LLM helper and of ask-person takes digits as text, as their documents say. A whole
+  number above 2^53-1 that the pack must keep - in a YAML file, in a row of the question record - is a `BigInt`,
+  written with `JSON.rawJSON`. The readers: `wholeNumber`, `durationMs`, `switchValue`, `timerMs` and
+  `propertyText` in `src/config.ts`, and each extension's own.
+  **A bound.** A model's regular expression, a site's `robots.txt` and a page's link are texts someone else
+  writes. Each is matched in a time bounded by its length and the subject's - a glob and a host pattern
+  (`matchRun`), a `robots.txt` rule (`inOrder`), a literal search (`holdsLong` above 64 units, since the
+  runtime's `includes` took 11 seconds for a literal of 40,001 units on a line of 2,000,000) - or it runs
+  outside the host and is ended at a bound: a search by regular expression runs in a worker thread and ends at
+  `tools.file.search.timeout.ms` with a 408. A walk looks at 20,000 entries at most and says `truncated`.
+  **How to apply:** a new setting or field goes through the module's reader, never `Number()`, `parseInt`,
+  `Date.parse` or `new URL`; a new reading is first a case in the shared vectors, then code in both packs, with
+  the same message; the pair is checked from the outside - generated inputs through both packs, and against a
+  reference written without either pack's code where there is a standard. For a new tool input, ask who writes
+  the text and what bounds the work, and time the worst case: the rule's length times the subject's is the shape
+  to look for (a `robots.txt` reader written in this round took 3 seconds a question, on the event loop, before
+  it was replaced). **A test of a refusal picks a case that a count decides, never a depth of nesting or a
+  clock.** #153's first CI run failed on a test that expected 30,000 nested groups to be refused: the
+  development machine's compiler overflows the worker's stack there, and CI's Linux runner, on the same Node
+  version, compiles the expression. The case is now 40,000 lookaheads, more registers than the runtime has.
+  Before trusting a case that is a size, run it with the worker's `resourceLimits.stackSizeMb` at 1 and at 64:
+  an outcome that changes is the platform's, not the pack's. A clean local run is one platform.
+  <!-- id: conv-one-rule-and-a-bound | created: 2026-11-30 | last_used: 2026-11-30 | uses: 1 | tier: working | origin: 2026-11-30-083717 -->
+
+- **Every YAML file is read by YAML 1.2.2 - the core schema - and written to it (the maintainer's rulings of
+  2026-11-29; PR #153, merge `6c4c5a6`; the engine's fact is mercury-composable's `conv-yaml-1-2-2`).** The
+  rulings: `yes`/`no` as a boolean need no support in the packs, "because yes/no as boolean is not documented as
+  supported. It is just the Java YAML reader being more relaxed"; and, after reading both specifications, "In
+  YAML 1.2, it drops some 1.1 quirks to make it compatible with JSON. Therefore, it makes sense to adhere to
+  newer specs v1.2.2". The `yaml` library reads YAML 1.2 by default. `readYaml` in `src/config.ts` asks for its
+  core schema with the merge key and the library's further tags switched off (`schema: 'core'`, `merge: false`,
+  `resolveKnownTags: false`) and brings the pack's own rows for an integer and a float, for exactness: the
+  library reads an integer through `parseInt`, which rounds above 2^53-1, and gives a float as a number, which
+  loses `1.0`. So `true` and `false` in three letter cases are the booleans, and `yes`, `no`, `on` and `off` are
+  text - the reading #152 gave `rest.yaml` is gone; `010` is 10 and `0o10` is 8; `16_000`, `1:30` and `0b101`
+  are text; an unquoted date is text; `<<` is an ordinary key; a tag outside the core schema fails the load; an
+  integer above 2^53-1 is a `BigInt`, and `1.0` reads `1.0`. Kept from the Java engine's `ConfigReader`, outside
+  YAML 1.2.2: a tab is read as two spaces, the last of two equal keys wins, and a key whose references leave it
+  empty takes its default. `test/vectors/config-vectors.json`, shared with the Python pack, pins the reader.
+  Against a reference of the core schema 239 probes agree, and 6 of 126,316 generated scalars differ, all an
+  anchor name that ends in a colon, which the library refuses. **How to apply:** a YAML file is read through
+  `readYaml`, never the library's `parse` directly; a guide, an example or a fixture writes `true`/`false`, a
+  plain decimal without a leading zero (the Java engine reads `010` as 8, the Rust engine as text) and quotes
+  around text that could be read as something else; a switch written `yes` stops the start by name, by
+  [[conv-one-rule-and-a-bound]]; *Write YAML 1.2.2, and none of the additional syntax of YAML 1.1* in the
+  configuration reference is the page to point to. "The Java engine does it" binds this pack where a guide or a
+  shipped file states the behaviour, never where it is the leniency of the engine's library.
+  <!-- id: conv-yaml-1-2-2-nodejs | created: 2026-11-30 | last_used: 2026-11-30 | uses: 1 | tier: working | origin: 2026-11-30-083717 -->
 
 ## Open Threads
 

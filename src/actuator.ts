@@ -295,7 +295,7 @@ export class Actuator {
     for (const route of services) {
       const entry: Record<string, unknown> = { route, required };
       dependency.push(entry);
-      if (!await this.checkService(route, entry)) {
+      if (!await this.checkService(route, entry)) { // NOSONAR - sequential: the dependencies are probed in the order /health lists them
         allUp = false;
       }
     }

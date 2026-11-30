@@ -75,7 +75,7 @@ preload('hello.tokens', { instances: 10, interceptor: true }, async (headers, ev
   out.first(200, 'text/event-stream');
   out.write('The following messages are rendered slowly to demonstrate streaming:');
   for (let n = 1; n <= count; n++) {
-    await new Promise((resolve) => setTimeout(resolve, delay));
+    await new Promise((resolve) => setTimeout(resolve, delay)); // NOSONAR - sequential: the pause between two messages is the demonstration
     out.write(`test message ${n} (node.js)`);
   }
   // the trailing metadata echoes the distributed trace id and the business

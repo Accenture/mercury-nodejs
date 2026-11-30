@@ -8,8 +8,9 @@ import assert from 'node:assert/strict';
 import * as http from 'node:http';
 import { after, before, test } from 'node:test';
 import { AppConfig } from '../src/config.js';
+import { AppException } from '../src/exceptions.js';
 import {
-  activate, attribute, describeHttpFailure, DISTRIBUTED_TRACE_FORWARDER, encodeExportRequest,
+  activate, attribute, describeHttpFailure, DISTRIBUTED_TRACE_FORWARDER, enabled, encodeExportRequest,
   Exporter, ExportFailure, fixedSettings, INSTRUMENTATION_SCOPE, parseHeaders,
   parseIso8601Nanos, partialSuccess, ProtoReader, ProtoWriter, settingsFromConfig,
   SPAN_FLAGS_SAMPLED_LOCAL, spanFromDataset
@@ -410,6 +411,36 @@ test('the credential is re-read on every export', async () => {
 // ---------------------------------------------------------------------------
 // activation and the host hook
 // ---------------------------------------------------------------------------
+
+// the values a switch is read from, and what it is set to: null for one that is refused
+const SWITCH_PROBES: Array<[unknown, boolean | null]> = [
+  [true, true], ['true', true], ['TRUE', true], ['tRuE', true], [false, false], ['false', false],
+  ['False', false], ['yes', null], ['no', null], ['on', null], ['off', null], ['1', null], [1, null],
+  [0, null], [' true ', null], ['maybe', null]
+];
+
+test('the switch is true or false and off without a value', () => {
+  const config = new AppConfig(undefined, []);
+  assert.equal(enabled(config), false);
+  config.set('otel.forwarding', '');
+  assert.equal(enabled(config), false);
+  for (const [value, expected] of SWITCH_PROBES) {
+    config.set('otel.forwarding', value);
+    if (expected === null) {
+      assert.throws(() => enabled(config), (e: unknown) => e instanceof AppException && e.status === 400 &&
+        e.message === 'otel.forwarding must be true or false', String(value));
+    } else {
+      assert.equal(enabled(config), expected, String(value));
+    }
+  }
+});
+
+test('a switch that is neither stops the start by name', () => {
+  const registry = new FunctionRegistry();
+  assert.throws(() => activate(configWith({ 'otel.forwarding': 'yes' }), registry),
+    (e: unknown) => e instanceof AppException && e.message === 'otel.forwarding must be true or false');
+  assert.equal(registry.exists(DISTRIBUTED_TRACE_FORWARDER), false);
+});
 
 test('the switch is the only thing that turns it on', () => {
   const registry = new FunctionRegistry();

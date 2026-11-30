@@ -41,11 +41,12 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import YAML from 'yaml';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport, getDefaultEnvironment } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { AppException, appConfig, getLogger, loadConfig, platform, preload, VERSION } from 'mercury-composable';
+import {
+  AppException, appConfig, getLogger, loadConfig, parseYamlAsText, platform, preload, VERSION
+} from 'mercury-composable';
 
 const defaultLog = getLogger('mcp-binding');
 
@@ -179,8 +180,12 @@ export function toolAsPlain(tool) {
 
 // --- configuration: the servers ----------------------------------------------------------
 
+/**
+ * `${VAR}` and `${VAR:default}` placeholders from the environment or the configuration, the pack's
+ * rule for every setting, as the text a setting reads; the resolved value is never logged.
+ */
 function resolveValue(value) {
-  return typeof value === 'string' ? appConfig().resolveText(value) : value;
+  return typeof value === 'string' ? appConfig().resolveProperty(value) : value;
 }
 
 function stringMap(server, key, value) {
@@ -273,7 +278,9 @@ export function loadServers(path, log = defaultLog) {
   if (!existsSync(file) || !statSync(file).isFile()) {
     throw new BindingError(`MCP server file not found - ${file} (mcp.servers names it)`);
   }
-  const data = YAML.parse(readFileSync(file, 'utf8')) ?? {};
+  // read as every YAML file of the pack is, each value as the text a setting reads (true, 1.0),
+  // the same in the Python twin
+  const data = parseYamlAsText(readFileSync(file, 'utf8')) ?? {};
   let servers = isMap(data) ? data.servers : undefined;
   if (servers === undefined || servers === null) servers = {};
   if (!isMap(servers)) {
@@ -438,7 +445,7 @@ export function createBinding({
 
   async function shutdown() {
     for (const server of servers.values()) {
-      await server.close();
+      await server.close(); // NOSONAR - sequential: the servers close one at a time
     }
     servers.clear();
   }
@@ -463,7 +470,7 @@ export function createBinding({
           continue;
         }
         const server = new Server(spec, bindings, connect, log);
-        await server.start();
+        await server.start(); // NOSONAR - sequential: the first server that cannot start stops the boot, by its name
         servers.set(spec.name, server);
         for (const { binding } of server.bound) {
           log.info(`MCP server ${spec.name}: tool ${binding.tool} bound`);
@@ -518,12 +525,12 @@ export function createBinding({
       return 1;
     }
     for (const spec of wanted) {
-      const client = await connect(spec);
+      const client = await connect(spec); // NOSONAR - sequential: one server at a time, in the order they were asked for
       let offered;
       try {
-        offered = await listTools(client);
+        offered = await listTools(client); // NOSONAR - sequential: one server at a time
       } finally {
-        await client.close().catch(() => undefined);
+        await client.close().catch(() => undefined); // NOSONAR - sequential: a client closes before the next server is opened
       }
       const bindings = new Map(declaredFor(spec.name).map((d) => [d.tool, d]));
       out(`# MCP server ${spec.name} (${spec.transport}) offers ${offered.length} tool(s)`);

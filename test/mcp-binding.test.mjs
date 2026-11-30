@@ -313,6 +313,19 @@ for (const [entry, message] of [
   });
 }
 
+test('the server file is read as every YAML file of the pack', () => {
+  // mcp-servers.yml goes through the pack's one reader, YAML 1.2.2: what only YAML 1.1 takes for a
+  // boolean or a number is text, and a value that is not text is the text a setting reads - the
+  // same arguments and the same environment reach the server from both packs
+  const path = join(scratch, 'mcp-servers-as-text.yml');
+  writeFileSync(path, 'servers:\n  s:\n    transport: stdio\n    command: run\n    args: [yes, 010, true, 1.0, 16_000]\n' +
+    '    env:\n      WORD: on\n      FLAG: true\n      RATIO: 2.0\n      ZERO: 010\n    timeout_ms: 2000\n', 'utf8');
+  const [spec] = loadServers(path);
+  assert.deepEqual(spec.args, ['yes', '10', 'true', '1.0', '16_000']);
+  assert.deepEqual(spec.env, { WORD: 'on', FLAG: 'true', RATIO: '2.0', ZERO: '10' });
+  assert.equal(spec.timeout_ms, 2000);
+});
+
 test('an empty server map loads no server', () => {
   const { log } = servers({});
   assert.deepEqual(loadServers(undefined, log), []);

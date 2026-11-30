@@ -13,7 +13,11 @@
  *   in the resources folder (next to application.yml), mapping each output
  *   key to a reserved `$token` - resolved live per log line - or a constant
  *   (a literal, or `${ENV:default}` resolved once at load).
- * - `app.log.context=false` opts out.
+ * - `app.log.context=false` opts out; the switch is `true` or `false`, and any
+ *   other value stops the start by name.
+ * - The template is read as every YAML file of the pack is (YAML 1.2.2's core
+ *   schema), and a constant that is not text is the text a setting reads: a
+ *   boolean `true` or `false`, a float with its point.
  * - The `cid` token is the BUSINESS correlation-id only (the engine-managed
  *   my_cid tag); an internal routing id under the `cid` label would mislead
  *   log aggregation.
@@ -23,9 +27,10 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parse } from 'yaml';
-import { appConfig } from './config.js';
-import { isoUtc } from './envelope.js';
+import { appConfig, parseYamlAsText, switchValue } from './config.js';
+import type { AppConfig } from './config.js';
+import { asText, isoUtc } from './envelope.js';
+import { AppException } from './exceptions.js';
 import { getLogger } from './log.js';
 import { RESERVED_CONTEXT_TOKENS, TraceInfo } from './trace.js';
 
@@ -51,7 +56,7 @@ function defaultTemplate(): Record<string, unknown> | undefined {
   if (!existsSync(candidate)) {
     return undefined;
   }
-  return contextSection(parse(readFileSync(candidate, 'utf-8')) ?? {});
+  return contextSection(parseYamlAsText(readFileSync(candidate, 'utf-8')) ?? {});
 }
 
 /** Resolve a reserved token to its live value (undefined when absent). */
@@ -76,7 +81,11 @@ export class LogContextConfig {
 
   constructor(template: Record<string, unknown> | undefined) {
     for (const [outputKey, raw] of Object.entries(template ?? {})) {
-      this.parseEntry(outputKey, typeof raw === 'string' ? raw : String(raw));
+      // an entry without a value is dropped, as the engines drop it; one that is not text is
+      // the text a setting reads, the same in both packs
+      if (raw !== undefined && raw !== null) {
+        this.parseEntry(outputKey, asText(raw));
+      }
     }
     this.enabled = Object.keys(this.tokens).length > 0
       || Object.keys(this.constants).length > 0;
@@ -128,13 +137,27 @@ export class LogContextConfig {
 }
 
 /**
+ * `app.log.context` is on unless it says `false`: the boolean, or the text `true` or `false` in
+ * any letter case; no value and an empty one are on, the engines' default. The Java engine reads
+ * any other value as on without a word; here it stops the start, by name - the host reads the
+ * switch when it is built.
+ */
+export function enabled(config: AppConfig): boolean {
+  const flag = switchValue(config.get(FEATURE_FLAG), true);
+  if (flag === undefined) {
+    throw new AppException(400, `${FEATURE_FLAG} must be true or false`);
+  }
+  return flag;
+}
+
+/**
  * Resolve the active template; never logs itself - the caller emits the
  * warning AFTER installing the config, so the log line (which renders through
  * this feature) cannot re-enter.
  */
 function load(): { config: LogContextConfig; warning?: string } {
   const config = appConfig();
-  if ((config.getProperty(FEATURE_FLAG, 'true') ?? 'true').toLowerCase() === 'false') {
+  if (!enabled(config)) {
     return { config: new LogContextConfig(undefined) };
   }
   // an application override replaces the default entirely - it sits in the same
@@ -143,7 +166,7 @@ function load(): { config: LogContextConfig; warning?: string } {
   const folder = config.resourcesDir;
   const candidate = folder ? join(folder, CONFIG_FILE) : undefined;
   if (candidate && existsSync(candidate)) {
-    const section = contextSection(parse(readFileSync(candidate, 'utf-8')) ?? {});
+    const section = contextSection(parseYamlAsText(readFileSync(candidate, 'utf-8')) ?? {});
     if (!section) {
       // the engines log a warning and disable; mirror the outcome
       return {

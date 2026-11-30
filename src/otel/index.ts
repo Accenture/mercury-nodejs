@@ -11,7 +11,9 @@
  * OpenTelemetry Collector - so one trace spans the engines and the polyglot
  * functions they call. Off by default: the switch is the only thing that turns it on.
  */
+import { switchValue } from '../config.js';
 import type { AppConfig } from '../config.js';
+import { AppException } from '../exceptions.js';
 import { getLogger } from '../log.js';
 import type { FunctionRegistry } from '../registry.js';
 import { DISTRIBUTED_TRACE_FORWARDER } from '../trace.js';
@@ -52,10 +54,17 @@ export function forwarder(exporter: Exporter): (headers: Record<string, string>,
   };
 }
 
-/** Whether `otel.forwarding` is switched on (the text `true`, case-insensitive). */
+/**
+ * Whether `otel.forwarding` is switched on: the boolean, or the text `true` or `false` in any
+ * letter case; no value and an empty one are off. Any other value was read as off without a word,
+ * which is how forwarding meant to be on stays off - so it stops the start, by name.
+ */
 export function enabled(config: AppConfig): boolean {
-  const value = config.getProperty(FORWARDING_SWITCH);
-  return value?.trim().toLowerCase() === 'true';
+  const flag = switchValue(config.get(FORWARDING_SWITCH), false);
+  if (flag === undefined) {
+    throw new AppException(400, `${FORWARDING_SWITCH} must be true or false`);
+  }
+  return flag;
 }
 
 /**
@@ -63,7 +72,7 @@ export function enabled(config: AppConfig): boolean {
  * `otel.forwarding=true` - the host's start-up hook. Returns the exporter, or
  * undefined when forwarding is off or a function already occupies the route (an
  * application's own forwarder wins, as in the engines). A misconfigured endpoint
- * fails the start.
+ * fails the start, and so does a switch that is neither true nor false.
  */
 export function activate(config: AppConfig, registry: FunctionRegistry): Exporter | undefined {
   if (!enabled(config)) return undefined;

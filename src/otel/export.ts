@@ -15,6 +15,7 @@
  * bounded), and the rejections that actually happen get a hint. Request headers are
  * never rendered, so no credential can reach the log.
  */
+import { timerMs } from '../config.js';
 import { getLogger } from '../log.js';
 import { ENDPOINT, ForwarderSettings } from './config.js';
 import { encodeExportRequest, partialSuccess } from './otlp.js';
@@ -110,7 +111,8 @@ export class Exporter {
         if (failure.retryable && attempt <= this.backoffMs.length) {
           log.debug(`OTLP export attempt ${attempt} for span ${hex(span.spanId)} failed ` +
             `(${failure.detail}) - retrying`);
-          await new Promise((resolve) => setTimeout(resolve, this.backoffMs[attempt - 1]).unref());
+          const backoff = this.backoffMs[attempt - 1];
+          await new Promise((resolve) => setTimeout(resolve, backoff).unref()); // NOSONAR - sequential: a retry waits out its backoff
           continue;
         }
         throw new ExportFailure(attempt, failure.detail);
@@ -130,7 +132,7 @@ export class Exporter {
     try {
       response = await fetch(this.endpoint, {
         method: 'POST', headers, body: body as BodyInit,
-        signal: AbortSignal.timeout(this.timeoutMs)
+        signal: AbortSignal.timeout(timerMs(this.timeoutMs))
       });
       payload = new Uint8Array(await response.arrayBuffer());
     } catch (e) {

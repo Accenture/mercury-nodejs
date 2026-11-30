@@ -13,7 +13,7 @@ export { AsyncHttpRequest } from './async-http-request.js';
 export type { UploadedFile } from './async-http-request.js';
 export { PostOffice } from './client.js';
 export type { CallOptions } from './client.js';
-export { AppConfig, appConfig, loadConfig } from './config.js';
+export { AppConfig, appConfig, loadConfig, parseYaml, parseYamlAsText } from './config.js';
 export { EventEnvelope, isoUtc } from './envelope.js';
 export {
   DATA,

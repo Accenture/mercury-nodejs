@@ -30,8 +30,8 @@ import { randomBytes } from 'node:crypto';
 import * as http from 'node:http';
 import { Actuator, appOrigin, sendError } from './actuator.js';
 import { DeliveryTimeout, EventBus, Mailbox, raceMs, roundTripRecord, TraceFields } from './bus.js';
-import { appConfig } from './config.js';
-import { EventEnvelope, isoUtc } from './envelope.js';
+import { AppConfig, appConfig, wholeNumber } from './config.js';
+import { EventEnvelope, isoUtc, put } from './envelope.js';
 import { resolveFolder, StaticContent } from './static-content.js';
 import {
   DATA,
@@ -51,14 +51,17 @@ import {
 } from './event-stream.js';
 import { AppException } from './exceptions.js';
 import { getLogger } from './log.js';
+import { enabled as logContextEnabled } from './log-context.js';
 import { activate as activateOtelForwarder } from './otel/index.js';
 import { defaultRegistry, FunctionRegistry, ServiceDef } from './registry.js';
-import { readBody, RestAutomation, restError } from './rest-automation.js';
+import { readBody, RestAutomation, restError, unrendered } from './rest-automation.js';
 import { MY_CID_TAG, MY_CORRELATION_ID } from './trace.js';
 
 const OCTET_STREAM = 'application/octet-stream';
 // the engines' reserved route name for the Event-over-HTTP ingress
 const EVENT_API_SERVICE = 'event.api.service';
+const SERVER_PORT = 'rest.server.port';
+const DEFAULT_PORT = 8085;
 // the edge's own service name and path in its round-trip record (the engines' REST edge)
 const HTTP_REQUEST = 'http.request';
 const EDGE_PATH = 'POST /api/event';
@@ -77,6 +80,40 @@ function transportError(res: http.ServerResponse, status: number, message: strin
   const bytes = reply.toBytes();
   res.writeHead(status, { 'content-type': OCTET_STREAM, 'content-length': bytes.length });
   res.end(bytes);
+}
+
+/**
+ * A single-shot reply written as the HTTP 200 that carries its envelope; returns the status and the
+ * error for the edge's record. A reply the wire codec refuses - a type MsgPack does not hold - is
+ * answered as any other reply that cannot be rendered: a 500, here an envelope as every transport
+ * failure of this endpoint is.
+ */
+function relay(res: http.ServerResponse, route: string | undefined,
+               reply: EventEnvelope): [number, string | undefined] {
+  let bytes: Uint8Array;
+  try {
+    bytes = reply.toBytes();
+  } catch (e) {
+    const failure = unrendered(route, e);
+    transportError(res, failure.status, failure.message);
+    return [failure.status, failure.message];
+  }
+  res.writeHead(200, { 'content-type': OCTET_STREAM, 'content-length': bytes.length });
+  res.end(bytes);
+  return [200, undefined];
+}
+
+/**
+ * The port `rest.server.port` names (8085 without one): a whole number up to 65535, 0 for one the
+ * system picks. The Java engine starts no server for a value it cannot read, without a word; here
+ * such a value stops the start, by name.
+ */
+export function serverPort(config: AppConfig): number {
+  const port = wholeNumber(config.get(SERVER_PORT) ?? DEFAULT_PORT);
+  if (port === undefined || port > 65535) {
+    throw new AppException(400, `${SERVER_PORT} must be a port number from 0 to 65535`);
+  }
+  return port;
 }
 
 /** The request body as an envelope; a body the codec rejects is answered with the 400 and yields undefined. */
@@ -111,7 +148,7 @@ function handlerHeaders(event: EventEnvelope): Record<string, string> {
   for (const [k, v] of Object.entries(event.headers)) {
     const key = k.toLowerCase();
     if (key !== 'x-event-api' && !key.startsWith('my_')) {
-      headers[k] = v;
+      put(headers, k, v);
     }
   }
   const myCid = event.tags[MY_CID_TAG];
@@ -219,6 +256,10 @@ export class EventApiServer {
     // REST automation (rest.automation=true): the routing table of rest.yaml, loaded at
     // construction so a misconfigured entry fails the start, never a request
     this.rest = RestAutomation.load(appConfig(), this);
+    // read here for the same reason: a keep-alive that is no duration stops the start, and so
+    // does a log context switch that is neither true nor false
+    keepAliveMs();
+    logContextEnabled(appConfig());
   }
 
   /**
@@ -227,7 +268,8 @@ export class EventApiServer {
    */
   async handleEvent(req: http.IncomingMessage, res: http.ServerResponse,
                     raw: Buffer): Promise<void> {
-    const ttl = Math.max(1000, Number.parseInt(String(req.headers['x-ttl'] ?? '0'), 10) || 0);
+    // a value that is no whole number counts as none
+    const ttl = Math.max(1000, wholeNumber(req.headers[X_TTL]) ?? 0);
     const isAsync = req.headers['x-async'] === 'true';
     const event = decodeEvent(res, raw);
     if (!event) {
@@ -295,12 +337,11 @@ export class EventApiServer {
       const reply = await this.registry.bus.deliver(service, headers, event.body, ttl, trace);
       log.info(`Handled ${event.to} status=${reply.getStatus()} ` +
         `exec_time=${reply.execTime}ms trace_id=${event.traceId ?? 'none'}`);
-      const bytes = reply.toBytes();
-      res.writeHead(200, { 'content-type': OCTET_STREAM, 'content-length': bytes.length });
-      res.end(bytes);
+      const [status, error] = relay(res, event.to, reply);
       if (edge) {
+        // the function answered - its own record stands whatever becomes of the reply
         edge.recordFunction(event.sender, reply, dispatched, started);
-        edge.recordEdge(200);
+        edge.recordEdge(status, error);
       }
     } catch (e) {
       if (e instanceof DeliveryTimeout) {
@@ -367,10 +408,8 @@ export class EventApiServer {
         // contract for an uncaught interceptor exception)
         log.info(`Handled ${event.to} status=${first.getStatus()} ` +
           `exec_time=${first.execTime ?? 0}ms trace_id=${event.traceId ?? 'none'}`);
-        const bytes = first.toBytes();
-        res.writeHead(200, { 'content-type': OCTET_STREAM, 'content-length': bytes.length });
-        res.end(bytes);
-        edge?.recordEdge(200);
+        const [status, error] = relay(res, event.to, first);
+        edge?.recordEdge(status, error);
         return;
       }
       if (!capable) {
@@ -379,7 +418,17 @@ export class EventApiServer {
         transportError(res, 406, STREAM_CALLER_REQUIRED);
         return;
       }
-      const status = await streamResponse(res, queue, first, marker, ttl);
+      let head: Buffer;
+      try {
+        head = envelopeFrame(first);
+      } catch (e) {
+        // a head the wire codec refuses, before anything is sent: the single-shot answer
+        const failure = unrendered(event.to, e);
+        edge?.recordEdge(failure.status, failure.message);
+        transportError(res, failure.status, failure.message);
+        return;
+      }
+      const status = await streamResponse(res, queue, first, head, marker, ttl);
       // the engines' edge: a stream failing in-band after its head reports the
       // failure's own status
       edge?.recordEdge(status);
@@ -462,21 +511,22 @@ export class EventApiServer {
 }
 
 /**
- * Render the envelope-mode SSE dialect: envelope frames for the head, the
- * terminals and non-text segments; raw frames for plain text. The x-ttl
- * allowance (overridable by the producer's head control, in seconds) is the
- * per-segment idle; expiry fails the stream in-band with the standard 408
- * error body. Keep-alive comments ride while the producer is quiet
- * (event.stream.keep.alive, the engines' key).
+ * Render the envelope-mode SSE dialect: envelope frames for the head (`head`,
+ * the first envelope's frame), the terminals and non-text segments; raw
+ * frames for plain text. The x-ttl allowance (overridable by the producer's
+ * head control, a whole number of seconds) is the per-segment idle; expiry
+ * fails the stream in-band with the standard 408 error body. Keep-alive
+ * comments ride while the producer is quiet (event.stream.keep.alive, the
+ * engines' key).
  */
 async function streamResponse(res: http.ServerResponse, queue: Mailbox<EventEnvelope>,
-                              first: EventEnvelope, firstMarker: string,
+                              first: EventEnvelope, head: Buffer, firstMarker: string,
                               ttl: number): Promise<number> {
   let idleMs = ttl;
   for (const [key, value] of Object.entries(first.headers)) {
     if (key.toLowerCase() === X_TTL) {
-      const seconds = Number.parseInt(String(value).trim(), 10);
-      if (Number.isFinite(seconds) && seconds > 0) {
+      const seconds = wholeNumber(value);
+      if (seconds) {
         idleMs = seconds * 1000;
       }
     }
@@ -485,7 +535,7 @@ async function streamResponse(res: http.ServerResponse, queue: Mailbox<EventEnve
     'content-type': TEXT_EVENT_STREAM,
     'cache-control': 'no-cache'
   });
-  res.write(envelopeFrame(first));
+  res.write(head);
   let status = first.getStatus();
   if (firstMarker === DATA) {
     status = await streamSegments(res, queue, idleMs);
@@ -518,7 +568,15 @@ async function streamSegments(res: http.ServerResponse, queue: Mailbox<EventEnve
       res.write(envelopeFrame(exceptionEnvelope(408, `Timeout for ${seconds} seconds`)));
       return 408;
     }
-    const action = classifySegment(event);
+    let action: ReturnType<typeof classifySegment>;
+    try {
+      action = classifySegment(event);
+    } catch (e) {
+      // a segment the wire codec refuses fails the stream in band, as an exception does
+      const failure = unrendered(event.sender, e);
+      res.write(envelopeFrame(exceptionEnvelope(failure.status, failure.message)));
+      return failure.status;
+    }
     if (action.warn) {
       log.warn('Dropping event - invalid x-event-stream signal');
     }
@@ -616,7 +674,7 @@ export class Platform {
   async run(options: { port?: number; host?: string } = {}): Promise<http.Server> {
     const config = appConfig();
     const appName = config.getProperty('application.name', 'application');
-    const port = options.port ?? Number(config.get('rest.server.port', 8085));
+    const port = options.port ?? serverPort(config);
     const host = options.host ?? '127.0.0.1';
     // the opt-in OpenTelemetry forwarder registers on the extension route before
     // the route list is announced

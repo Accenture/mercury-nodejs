@@ -16,18 +16,21 @@
  * or `service: http.flow.adapter` - flows run in the engines), the HTTP relay (an `http(s)://`
  * service) and the A/B dual service (a list of two routes). `upload: true` is the pack's bounded form
  * of the engines' streaming upload: the files arrive in the request map, their bytes beside the
- * engines' keys, within `rest.upload.max.bytes`. Deferred as in the Rust port: `custom.content.types`,
- * `mime.types`, XML and request-body streaming.
+ * engines' keys, within `rest.upload.max.bytes` - the multipart body is read by `parseUpload`, the
+ * pack's own reader, so both packs take the same parts and refuse the same ones. Deferred as in the
+ * Rust port: `custom.content.types`, `mime.types`, XML and request-body streaming.
  */
-import YAML from 'yaml';
-import type { ScalarTag } from 'yaml';
-import { asText } from './envelope.js';
+import type { UploadedFile } from './async-http-request.js';
+import { durationMs, parseYaml, switchValue } from './config.js';
+import { asText, own, put } from './envelope.js';
 import { AppException } from './exceptions.js';
 
 export const ALLOWED_METHODS = ['GET', 'PUT', 'POST', 'DELETE', 'HEAD', 'PATCH'] as const;
 export const DEFAULT_TIMEOUT_MS = 30_000;
 export const MIN_TIMEOUT_MS = 1_000;
 export const MAX_TIMEOUT_MS = 300_000;
+// what an entry's timeout is, in the words of its refusal
+const TIMEOUT_RULE = 'a duration such as 30s, 2m or 1500ms (seconds, ms, s, m, h, d)';
 export const FLOW_ADAPTER = 'http.flow.adapter';
 // the engines' built-in default endpoints (platform-core's default-rest.yaml): merged only when the
 // application's rest.yaml does not already claim the URL - a user entry always wins
@@ -64,6 +67,31 @@ rest:
 const PROTECTED_PREFIX = 'my_';
 export const HTML_START = '<html><body><pre>\n';
 export const HTML_END = '\n</pre></body></html>';
+// ---- an upload's multipart body: what a browser's form sends, and the refusal of anything else ----
+// an upload's parts are text fields and files: the refusal of a part that is multipart itself
+const NESTED_PART = 'Upload takes text fields and files, not a nested multipart part';
+// a boundary as RFC 2046 allows one: up to 70 of these characters, the last one not a space
+const BOUNDARY = /^[0-9A-Za-z'()+_,\-./:=? ]{0,69}[0-9A-Za-z'()+_,\-./:=?]$/;
+// one parameter of a header - ; name="value" or ; name=value, no blank inside the name or beside
+// the equals sign - and what may follow the last one
+const PARAMETER = /[ \t]*;[ \t]*([^=;" \t]*)=(?:"([^"]*)"|([^;"]*))/y;
+const PARAMETERS_END = /^[ \t]*(?:;[ \t]*)?$/;
+// the three characters a form escapes in a field name and a filename
+const ESCAPED = /%(22|0[AaDd])/g;
+const UNESCAPED: Readonly<Record<string, string>> = { 22: '"', '0a': '\n', '0d': '\r' };
+// the charsets the extended form of a parameter may name (RFC 5987: name*, filename*), under
+// their names in a refusal; and a run of the percent-encoded bytes of its value
+const EXTENDED_CHARSETS: Readonly<Record<string, string>> = { 'utf-8': 'UTF-8', 'iso-8859-1': 'ISO-8859-1' };
+const PERCENT_BYTES = /(?:%[0-9A-Fa-f]{2})+/g;
+// the transfer encodings that leave a part's bytes as they are
+const PLAIN_TRANSFER: ReadonlySet<string> = new Set(['7bit', '8bit', 'binary']);
+// the charsets a text field may declare, under their names in a refusal
+const FIELD_CHARSETS: Readonly<Record<string, string>> = {
+  'utf-8': 'UTF-8', utf8: 'UTF-8', 'iso-8859-1': 'ISO-8859-1', 'us-ascii': 'US-ASCII'
+};
+// text that is UTF-8 or the error thrown, a byte order mark kept as the character it is
+const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const CRLF = Buffer.from('\r\n');
 
 type Pair = [string, string];
 
@@ -78,49 +106,25 @@ function text(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined;
 }
 
-/** Python's int() over text: an optional sign and decimal digits, surrounding blanks allowed. */
-function integer(value: string): number | undefined {
-  const trimmed = value.trim();
-  return /^[+-]?\d+$/.test(trimmed) ? Number.parseInt(trimmed, 10) : undefined;
-}
-
 /**
- * A duration like `30s`, `2m`, `1500ms` or a bare number of seconds, in milliseconds; the default
- * 30 s when unparsable, clamped to 1 s - 5 min (the engines' rule).
+ * An entry's `timeout` in milliseconds: a whole number of seconds, or such a number and, right
+ * after it, one of `ms`, `s`, `m`, `h`, `d` (`30s`, `2m`, `1500ms`), clamped to 1 s - 5 min as the
+ * engines clamp it; no value is the default 30 s. Undefined for a value that is no duration: the
+ * Java engine reads one as a second without a word, so here the entry is refused.
  */
-export function parseTimeout(value: unknown): number {
-  let parsed: number | undefined;
-  if (typeof value === 'boolean') {
-    parsed = undefined;
-  } else if (typeof value === 'number') {
-    parsed = Number.isFinite(value) ? Math.trunc(value) * 1000 : undefined;
-  } else if (typeof value === 'string') {
-    const lowered = value.trim().toLowerCase();
-    let scale = 1000;
-    let digits = lowered;
-    if (lowered.endsWith('ms')) {
-      scale = 1;
-      digits = lowered.slice(0, -2);
-    } else if (lowered.endsWith('m')) {
-      scale = 60_000;
-      digits = lowered.slice(0, -1);
-    } else if (lowered.endsWith('s')) {
-      digits = lowered.slice(0, -1);
-    }
-    const number = integer(digits);
-    parsed = number === undefined ? undefined : number * scale;
+export function parseTimeout(value: unknown): number | undefined {
+  if (value === undefined || value === null) {
+    return DEFAULT_TIMEOUT_MS;
   }
-  if (parsed === undefined || parsed < 0) {
-    parsed = DEFAULT_TIMEOUT_MS;
-  }
-  return Math.max(MIN_TIMEOUT_MS, Math.min(MAX_TIMEOUT_MS, parsed));
+  const ms = durationMs(value);
+  return ms === undefined ? undefined : Math.max(MIN_TIMEOUT_MS, Math.min(MAX_TIMEOUT_MS, ms));
 }
 
 function without(headers: Record<string, string>, lowered: string): Record<string, string> {
   const result: Record<string, string> = {};
   for (const [name, value] of Object.entries(headers)) {
     if (name.toLowerCase() !== lowered) {
-      result[name] = value;
+      put(result, name, value);
     }
   }
   return result;
@@ -141,7 +145,7 @@ export class HeaderTransform {
       const filtered: Record<string, string> = {};
       for (const [name, value] of Object.entries(result)) {
         if (kept.has(name.toLowerCase())) {
-          filtered[name] = value;
+          put(filtered, name, value);
         }
       }
       result = filtered;
@@ -152,7 +156,7 @@ export class HeaderTransform {
     }
     for (const [name, value] of this.add) {
       result = without(result, name.toLowerCase());
-      result[name] = value;
+      put(result, name, value);
     }
     return result;
   }
@@ -315,7 +319,7 @@ export class RouteInfo {
           return undefined;
         }
       } else if (kind === 'param') {
-        params[value] = actual;
+        put(params, value, actual);
       }
     }
     return params;
@@ -548,24 +552,17 @@ function parseMethods(index: number, entry: Mapping): string[] {
  * fails the load, by the entry and the flag.
  */
 function parseFlag(index: number, entry: Mapping, key: string): boolean {
-  const value = lookup(entry, key);
-  if (value === undefined || value === null || value === '') {
-    return false;
+  const flag = switchValue(lookup(entry, key), false);
+  if (flag === undefined) {
+    throw new AppException(400, `rest[${index}] '${key}' must be true or false`);
   }
-  if (typeof value === 'boolean') {
-    return value;
-  }
-  const lowered = typeof value === 'string' ? value.toLowerCase() : '';
-  if (lowered === 'true' || lowered === 'false') {
-    return lowered === 'true';
-  }
-  throw new AppException(400, `rest[${index}] '${key}' must be true or false`);
+  return flag;
 }
 
 /**
  * One `rest` entry. Its faults are reported in this order, the first one found failing the load:
- * the service, the url, the methods, then the cors and the headers reference, then the flags -
- * tracing, stream, upload.
+ * the service, the url, the methods, then the cors and the headers reference, then the timeout,
+ * then the flags - tracing, stream, upload.
  */
 function parseRoute(index: number, entry: Mapping, corsBlocks: Map<string, CorsInfo>,
                     headerBlocks: Map<string, HeaderInfo>): RouteInfo {
@@ -591,9 +588,13 @@ function parseRoute(index: number, entry: Mapping, corsBlocks: Map<string, CorsI
       throw new AppException(400, `rest[${index}] unknown headers id '${headersId}'`);
     }
   }
+  const timeoutMs = parseTimeout(lookup(entry, 'timeout'));
+  if (timeoutMs === undefined) {
+    throw new AppException(400, `rest[${index}] 'timeout' must be ${TIMEOUT_RULE}`);
+  }
   return new RouteInfo({
     service, methods, url,
-    timeoutMs: parseTimeout(lookup(entry, 'timeout')),
+    timeoutMs,
     cors, headers,
     authentication: text(lookup(entry, 'authentication')),
     tracing: parseFlag(index, entry, 'tracing'),
@@ -623,39 +624,11 @@ export function substituteValues(data: unknown, resolve: (value: string) => unkn
   if (isMapping(data)) {
     const out: Mapping = {};
     for (const [key, value] of Object.entries(data)) {
-      out[key] = substituteValues(value, resolve);
+      put(out, key, substituteValues(value, resolve));
     }
     return out;
   }
   return data;
-}
-
-const BOOLEAN_TAG = 'tag:yaml.org,2002:bool';
-
-/** A boolean as PyYAML resolves one: the words that spell `value`. */
-const booleanTag = (value: boolean, words: RegExp): ScalarTag => ({
-  identify: (found) => found === value, default: true, tag: BOOLEAN_TAG, test: words, resolve: () => value
-});
-
-// PyYAML's booleans - and SnakeYAML's, the Java engine's reader: yes and no, true and false, on and
-// off. The YAML 1.1 specification also reads the single letters y and n as booleans; to those two
-// readers they are text, so they are text here
-const PYYAML_BOOLEANS = [
-  booleanTag(true, /^(?:yes|Yes|YES|true|True|TRUE|on|On|ON)$/),
-  booleanTag(false, /^(?:no|No|NO|false|False|FALSE|off|Off|OFF)$/)
-];
-
-/** A YAML text as the Python pack's `yaml.safe_load` reads it: an empty document is null. */
-export function parseYaml(yamlText: string): unknown {
-  // YAML 1.1 (yes/no/on/off are booleans, as PyYAML reads them) with duplicate keys tolerated, the
-  // last winning - so an engine's rest.yaml reads here as it reads in the Python pack
-  return YAML.parse(yamlText, {
-    version: '1.1',
-    uniqueKeys: false,
-    customTags: (tags) => [
-      ...tags.filter((tag) => typeof tag === 'string' || tag.tag !== BOOLEAN_TAG), ...PYYAML_BOOLEANS
-    ]
-  });
 }
 
 const pathSegments = (path: string): string[] => path.split('/').filter((s) => s.length > 0);
@@ -797,13 +770,13 @@ export function parseQuery(queryText: string): QueryValues {
     const [rawName, , rawValue] = partition(pair, '=');
     const name = urlDecode(rawName);
     const value = urlDecode(rawValue);
-    const existing = query[name];
+    const existing = own(query, name);
     if (existing === undefined) {
-      query[name] = value;
+      put(query, name, value);
     } else if (Array.isArray(existing)) {
       existing.push(value);
     } else {
-      query[name] = [existing, value];
+      put(query, name, [existing, value]);
     }
   }
   return query;
@@ -817,7 +790,7 @@ export function parseCookies(header: string | undefined): Record<string, string>
   for (const item of header.split(';')) {
     const [name, found, value] = partition(item, '=');
     if (found) {
-      cookies[name.trim()] = value.trim();
+      put(cookies, name.trim(), value.trim());
     }
   }
   return cookies;
@@ -829,6 +802,301 @@ export function baseContentType(contentType: string | undefined): string | undef
     return undefined;
   }
   return partition(contentType, ';')[0].trim();
+}
+
+const invalidUpload = (reason: string): AppException => new AppException(400, `Invalid multipart body - ${reason}`);
+
+const isBlank = (character: string): boolean => character === ' ' || character === '\t';
+
+/** Text without the blanks - spaces and tabs - around it. */
+function trimBlanks(text: string): string {
+  let start = 0;
+  let end = text.length;
+  while (start < end && isBlank(text[start])) {
+    start += 1;
+  }
+  while (end > start && isBlank(text[end - 1])) {
+    end -= 1;
+  }
+  return text.slice(start, end);
+}
+
+/**
+ * The parameters of a header after its first value - `; name="a"; filename=b` - under their names
+ * in lower case, the first of a name standing: a value in double quotes runs to the next one, a
+ * bare value to the next semicolon. Undefined when the text is anything else.
+ */
+function parameters(text: string): Map<string, string> | undefined {
+  const found = new Map<string, string>();
+  let at = 0;
+  for (;;) {
+    PARAMETER.lastIndex = at;
+    const match = PARAMETER.exec(text);
+    if (match === null) {
+      break;
+    }
+    const name = match[1].toLowerCase();
+    if (!found.has(name)) {
+      found.set(name, match[2] ?? trimBlanks(match[3]));
+    }
+    at = PARAMETER.lastIndex;
+  }
+  return PARAMETERS_END.test(text.slice(at)) ? found : undefined;
+}
+
+/**
+ * A part's header as its first value, in lower case, and its parameters; a header the part does
+ * not carry is an empty value without parameters.
+ */
+function headerParameters(headers: Map<string, string>, name: string): [string, Map<string, string>] {
+  const [first, found, rest] = partition(headers.get(name) ?? '', ';');
+  const params = parameters(found ? `;${rest}` : '');
+  if (params === undefined) {
+    throw invalidUpload("a part's header parameters are malformed");
+  }
+  return [trimBlanks(first).toLowerCase(), params];
+}
+
+/** The boundary the request's content type declares, as the bytes the body is delimited by. */
+function boundaryOf(contentType: string | undefined): Buffer {
+  const [, found, rest] = partition(contentType ?? '', ';');
+  const boundary = parameters(found ? `;${rest}` : '')?.get('boundary') ?? '';
+  if (!BOUNDARY.test(boundary)) {
+    throw invalidUpload('the content type declares no boundary');
+  }
+  return Buffer.from(boundary, 'latin1');
+}
+
+/**
+ * Where the first delimiter starts: at the first byte, or on a line of its own after a preamble,
+ * which is ignored.
+ */
+function firstDelimiter(body: Buffer, delimiter: Buffer): number {
+  if (body.subarray(0, delimiter.length).equals(delimiter)) {
+    return 0;
+  }
+  const at = body.indexOf(Buffer.concat([CRLF, delimiter]));
+  if (at === -1) {
+    throw invalidUpload('no part is delimited by the boundary the content type declares');
+  }
+  return at + 2;
+}
+
+/**
+ * Where the part after a delimiter starts - past blanks and the line end - or -1 when the delimiter
+ * is the closing one, with two dashes after it; what follows that is ignored.
+ */
+function afterDelimiter(body: Buffer, start: number): number {
+  let at = start;
+  if (body.toString('latin1', at, at + 2) === '--') {
+    return -1;
+  }
+  while (body[at] === 0x20 || body[at] === 0x09) {
+    at += 1;
+  }
+  if (body.toString('latin1', at, at + 2) !== '\r\n') {
+    throw invalidUpload('a delimiter is followed by neither a line end nor the closing dashes');
+  }
+  return at + 2;
+}
+
+/**
+ * A part's header lines under their names in lower case, the first of a name standing, and where
+ * its content starts - after the empty line.
+ */
+function partHeaders(body: Buffer, start: number): [Map<string, string>, number] {
+  const headers = new Map<string, string>();
+  let at = start;
+  for (;;) {
+    const end = body.indexOf(CRLF, at);
+    if (end === -1) {
+      throw invalidUpload('the closing delimiter is missing');
+    }
+    if (end === at) {
+      return [headers, end + 2];
+    }
+    let line: string;
+    try {
+      line = UTF8.decode(body.subarray(at, end));
+    } catch {
+      throw invalidUpload("a part's headers are not UTF-8");
+    }
+    const [name, found, value] = partition(line, ':');
+    if (!found) {
+      throw invalidUpload("a part's header line is not 'name: value'");
+    }
+    const key = trimBlanks(name).toLowerCase();
+    if (!headers.has(key)) {
+      headers.set(key, trimBlanks(value));
+    }
+    at = end + 2;
+  }
+}
+
+/**
+ * A field name or a filename as the form spelt it: a double quote, a line feed and a carriage
+ * return arrive as `%22`, `%0A` and `%0D`.
+ */
+const unescapeName = (text: string): string =>
+  text.replace(ESCAPED, (_m, code: string) => UNESCAPED[code.toLowerCase()]);
+
+/**
+ * A part's field name and, for a file, its filename - after the part is held against what an upload
+ * takes: no part that is multipart itself, a `form-data` disposition with a `name`, and bytes that
+ * arrive as they are.
+ */
+function partNames(headers: Map<string, string>): [string, string | undefined] {
+  const declared = (baseContentType(headers.get('content-type')) ?? '').toLowerCase();
+  if (declared === 'multipart' || declared.startsWith('multipart/')) {
+    throw new AppException(400, NESTED_PART);
+  }
+  const [disposition, params] = headerParameters(headers, 'content-disposition');
+  const name = named(params, 'name');
+  if (disposition !== 'form-data' || name === undefined) {
+    throw invalidUpload("a part is not 'Content-Disposition: form-data' with a name");
+  }
+  const transfer = headers.get('content-transfer-encoding');
+  if (transfer !== undefined && !PLAIN_TRANSFER.has(transfer.toLowerCase())) {
+    throw new AppException(400, 'Upload takes the bytes of a part as they are, not a'
+      + ` Content-Transfer-Encoding of '${transfer}'`);
+  }
+  const encoding = headers.get('content-encoding');
+  if (encoding !== undefined && encoding.toLowerCase() !== 'identity') {
+    throw new AppException(400, 'Upload takes the bytes of a part as they are, not a'
+      + ` Content-Encoding of '${encoding}'`);
+  }
+  return [name, named(params, 'filename')];
+}
+
+/** Bytes as text in a charset a text field may declare; undefined when they are not that text. */
+function decodeField(content: Buffer, charset: string): string | undefined {
+  if (charset === 'ISO-8859-1') {
+    return content.toString('latin1');
+  }
+  if (charset === 'US-ASCII') {
+    return content.every((byte) => byte < 0x80) ? content.toString('latin1') : undefined;
+  }
+  try {
+    return UTF8.decode(content);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * A parameter in the extended form of RFC 5987 (`name*`, `filename*`) as text - what a client
+ * writes for a name that is not ASCII: `charset'language'value`, the charset UTF-8 or ISO-8859-1
+ * in any letter case, the language passed over, and the value's bytes percent-encoded, any other
+ * character standing for itself.
+ */
+function extendedText(key: string, value: string): string {
+  const first = value.indexOf("'");
+  const second = first === -1 ? -1 : value.indexOf("'", first + 1);
+  if (second === -1) {
+    throw invalidUpload(`a part's ${key} is not charset'language'value`);
+  }
+  const declared = value.slice(0, first);
+  const lowered = declared.toLowerCase();
+  const charset = Object.hasOwn(EXTENDED_CHARSETS, lowered) ? EXTENDED_CHARSETS[lowered] : undefined;
+  if (charset === undefined) {
+    throw new AppException(400, `Upload takes a part's ${key} in UTF-8 or ISO-8859-1, not in '${declared}'`);
+  }
+  const encoded = value.slice(second + 1);
+  if (encoded.replace(PERCENT_BYTES, '').includes('%')) {
+    throw invalidUpload(`a part's ${key} holds a % that two hexadecimal digits do not follow`);
+  }
+  let asDeclared = true;
+  const text = encoded.replace(PERCENT_BYTES, (run) => {
+    const decoded = decodeField(Buffer.from(run.replaceAll('%', ''), 'hex'), charset);
+    asDeclared &&= decoded !== undefined;
+    return decoded ?? '';
+  });
+  if (!asDeclared) {
+    throw new AppException(400, `Upload parameter ${key} of a part is not ${charset}`);
+  }
+  return text;
+}
+
+/**
+ * A part's `name` or `filename`: the extended parameter when the part carries one - it wins over
+ * the plain one, wherever it stands - else the plain one as the form spelt it; undefined when the
+ * part carries neither.
+ */
+function named(params: Map<string, string>, key: string): string | undefined {
+  const extended = params.get(`${key}*`);
+  if (extended !== undefined) {
+    return extendedText(`${key}*`, extended);
+  }
+  const plain = params.get(key);
+  return plain === undefined ? undefined : unescapeName(plain);
+}
+
+/** A text field's bytes as text: UTF-8, unless the part declares ISO-8859-1 or US-ASCII. */
+function fieldText(name: string, headers: Map<string, string>, content: Buffer): string {
+  const declared = headerParameters(headers, 'content-type')[1].get('charset') ?? 'utf-8';
+  const lowered = declared.toLowerCase();
+  const charset = Object.hasOwn(FIELD_CHARSETS, lowered) ? FIELD_CHARSETS[lowered] : undefined;
+  if (charset === undefined) {
+    throw new AppException(400, `Upload takes a text field in UTF-8, ISO-8859-1 or US-ASCII, not in '${declared}'`);
+  }
+  const text = decodeField(content, charset);
+  if (text === undefined) {
+    throw new AppException(400, `Upload text field '${name}' is not ${charset}`);
+  }
+  return text;
+}
+
+/**
+ * The files and the text fields of a `multipart/form-data` body, read as a browser's form sends
+ * one and the same way in both packs. The body is delimited by the boundary its content type
+ * declares, with `\r\n` line ends; a part is `Content-Disposition: form-data` with a `name` and, for
+ * a file, a `filename` (an empty one included: a file input left empty) - in quotes, where `%22`,
+ * `%0A` and `%0D` stand for a quote and the two line ends, or bare, or in the extended form a
+ * client writes for a name that is not ASCII (`filename*=UTF-8''...`, `name*`), which wins over
+ * the plain one. A file's type is its
+ * `Content-Type` as written, `application/octet-stream` without one; its bytes are the bytes that
+ * arrived. A text field is UTF-8, or the ISO-8859-1 or US-ASCII its part declares; a later field of
+ * a name replaces an earlier one. The parts' contents together, counted in bytes in the order they
+ * arrive, may not exceed `bound` - a 413. Anything else is a 400 that names it: a part that is
+ * multipart itself, a part without a name, an extended parameter that is malformed, in another
+ * charset or not the text it declares, a transfer or content encoding that changes the bytes, a
+ * field in another charset or one that is not the text it declares, a body that is not delimited
+ * as declared.
+ */
+export function parseUpload(body: Buffer, contentType: string | undefined,
+                            bound: number): { files: UploadedFile[]; fields: Record<string, string> } {
+  const delimiter = Buffer.concat([Buffer.from('--'), boundaryOf(contentType)]);
+  const closing = Buffer.concat([CRLF, delimiter]);
+  const files: UploadedFile[] = [];
+  const fields: Record<string, string> = {};
+  let total = 0;
+  let at = firstDelimiter(body, delimiter);
+  for (;;) {
+    at = afterDelimiter(body, at + delimiter.length);
+    if (at === -1) {
+      return { files, fields };
+    }
+    const [headers, start] = partHeaders(body, at);
+    const [name, filename] = partNames(headers);
+    const end = body.indexOf(closing, start);
+    if (end === -1) {
+      throw invalidUpload('the closing delimiter is missing');
+    }
+    const content = body.subarray(start, end);
+    total += content.length;
+    if (total > bound) {
+      throw new AppException(413, `Upload exceeds ${bound} bytes`);
+    }
+    if (filename === undefined) {
+      put(fields, name, fieldText(name, headers, content));
+    } else {
+      files.push({
+        name: filename, contentType: headers.get('content-type') || 'application/octet-stream',
+        size: content.length, tag: name || 'file', content
+      });
+    }
+    at = end + 2;
+  }
 }
 
 /**
@@ -868,7 +1136,7 @@ export function parseBody(contentType: string | undefined, data: Buffer): Parsed
     const fields: Record<string, string> = {};
     for (const pair of data.toString('utf-8').split('&').filter((p) => p.length > 0)) {
       const [name, , value] = partition(pair, '=');
-      fields[urlDecode(name)] = urlDecode(value);
+      put(fields, urlDecode(name), urlDecode(value));
     }
     return { kind: 'form', value: fields };
   }
@@ -925,7 +1193,7 @@ export function stripNulls(value: unknown): unknown {
     const out: Mapping = {};
     for (const [key, item] of Object.entries(value)) {
       if (item !== null && item !== undefined) {
-        out[key] = stripNulls(item);
+        put(out, key, stripNulls(item));
       }
     }
     return out;
@@ -1048,7 +1316,7 @@ function splitReplyHeaders(replyHeaders: Record<string, string>, isHead: boolean
     } else if (key === 'set-cookie') {
       cookies.push(...value.split('|').map((c) => c.trim()));
     } else {
-      headers[key] = value;
+      put(headers, key, value);
     }
   }
   return { contentType, cookies, headers };
@@ -1067,7 +1335,7 @@ function wireHeaders(functionHeaders: Record<string, string>, contentType: strin
     headers = transform.apply(headers);
   }
   if (!Object.keys(headers).some((name) => name.toLowerCase() === cidHeader)) {
-    headers[cidHeader] = cid;
+    put(headers, cidHeader, cid);
   }
   if (contentType !== undefined) {
     headers['content-type'] = contentType;

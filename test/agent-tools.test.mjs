@@ -705,16 +705,21 @@ test('a search by regular expression runs outside the host and leaves nothing ru
       [[1, [], ['value = 1']], [3, ['value = 1'], ['TODO_COUNT = 2']], [4, ['# todo: later'], []]]);
     const cut = await files.search({}, { pattern: 't.d.', regex: true, max_results: 2 });
     assert.deepEqual([cut.matches.length, cut.truncated], [2, true]);
+    // An expression the engine reads and then cannot compile when it first runs it: 40,000 lookaheads
+    // need more registers than the engine has. That is a count, the same on every platform - how deep
+    // an expression may nest is the size of a stack, and differs from one platform to the next.
+    const tooLarge = '(?=a)'.repeat(40000);
+    assert.ok(new RegExp(tooLarge), 'the engine reads the expression: what it cannot do is compile it');
     for (const body of [{ pattern: '(', regex: true }, { pattern: '(', regex: true, path: 'empty' },
-      { pattern: `${'('.repeat(30000)}a${')'.repeat(30000)}`, regex: true }]) {
+      { pattern: tooLarge, regex: true }, { pattern: tooLarge, regex: true, path: 'empty' }]) {
       const got = await refusal(files.search({}, body));
       assert.equal(got.status, 400, 'an expression that cannot be compiled is refused, files or none');
       assert.ok(got.message.startsWith('pattern is not a valid regular expression ('), got.message.slice(0, 80));
     }
     assert.equal((await files.search({}, { pattern: 'todo' })).files_searched, 5);
   });
-  assert.equal(workers.length, 6, 'a worker for each search by regular expression, none for a literal');
-  assert.deepEqual(workers.map((worker) => worker.threadId), Array(6).fill(-1), 'each worker was ended and waited for');
+  assert.equal(workers.length, 7, 'a worker for each search by regular expression, none for a literal');
+  assert.deepEqual(workers.map((worker) => worker.threadId), Array(7).fill(-1), 'each worker was ended and waited for');
 });
 
 test('a literal is searched in the host, in a time bounded by the line', async () => {

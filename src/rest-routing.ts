@@ -20,6 +20,7 @@
  * `mime.types`, XML and request-body streaming.
  */
 import YAML from 'yaml';
+import type { ScalarTag } from 'yaml';
 import { asText } from './envelope.js';
 import { AppException } from './exceptions.js';
 
@@ -540,8 +541,31 @@ function parseMethods(index: number, entry: Mapping): string[] {
 }
 
 /**
+ * A boolean of an entry - `tracing`, `stream`, `upload` - read as the Java engine reads it: `true`
+ * turns it on, the boolean or the text in any letter case, which is what a `${NAME:default}`
+ * reference resolves to; `false`, no value and an empty one leave it off. The engine reads any
+ * other value as off without a word, which is how a flag meant to be on stays off - so here it
+ * fails the load, by the entry and the flag.
+ */
+function parseFlag(index: number, entry: Mapping, key: string): boolean {
+  const value = lookup(entry, key);
+  if (value === undefined || value === null || value === '') {
+    return false;
+  }
+  if (typeof value === 'boolean') {
+    return value;
+  }
+  const lowered = typeof value === 'string' ? value.toLowerCase() : '';
+  if (lowered === 'true' || lowered === 'false') {
+    return lowered === 'true';
+  }
+  throw new AppException(400, `rest[${index}] '${key}' must be true or false`);
+}
+
+/**
  * One `rest` entry. Its faults are reported in this order, the first one found failing the load:
- * the service, the url, the methods, then the cors and the headers reference.
+ * the service, the url, the methods, then the cors and the headers reference, then the flags -
+ * tracing, stream, upload.
  */
 function parseRoute(index: number, entry: Mapping, corsBlocks: Map<string, CorsInfo>,
                     headerBlocks: Map<string, HeaderInfo>): RouteInfo {
@@ -572,9 +596,9 @@ function parseRoute(index: number, entry: Mapping, corsBlocks: Map<string, CorsI
     timeoutMs: parseTimeout(lookup(entry, 'timeout')),
     cors, headers,
     authentication: text(lookup(entry, 'authentication')),
-    tracing: lookup(entry, 'tracing') === true,
-    stream: lookup(entry, 'stream') === true,
-    upload: lookup(entry, 'upload') === true,
+    tracing: parseFlag(index, entry, 'tracing'),
+    stream: parseFlag(index, entry, 'stream'),
+    upload: parseFlag(index, entry, 'upload'),
     traceIdHeader: text(lookup(entry, 'trace.id.header')),
     correlationIdHeader: text(lookup(entry, 'correlation.id.header')),
     traceparentHeader: text(lookup(entry, 'traceparent.header'))
@@ -606,11 +630,32 @@ export function substituteValues(data: unknown, resolve: (value: string) => unkn
   return data;
 }
 
+const BOOLEAN_TAG = 'tag:yaml.org,2002:bool';
+
+/** A boolean as PyYAML resolves one: the words that spell `value`. */
+const booleanTag = (value: boolean, words: RegExp): ScalarTag => ({
+  identify: (found) => found === value, default: true, tag: BOOLEAN_TAG, test: words, resolve: () => value
+});
+
+// PyYAML's booleans - and SnakeYAML's, the Java engine's reader: yes and no, true and false, on and
+// off. The YAML 1.1 specification also reads the single letters y and n as booleans; to those two
+// readers they are text, so they are text here
+const PYYAML_BOOLEANS = [
+  booleanTag(true, /^(?:yes|Yes|YES|true|True|TRUE|on|On|ON)$/),
+  booleanTag(false, /^(?:no|No|NO|false|False|FALSE|off|Off|OFF)$/)
+];
+
 /** A YAML text as the Python pack's `yaml.safe_load` reads it: an empty document is null. */
 export function parseYaml(yamlText: string): unknown {
   // YAML 1.1 (yes/no/on/off are booleans, as PyYAML reads them) with duplicate keys tolerated, the
   // last winning - so an engine's rest.yaml reads here as it reads in the Python pack
-  return YAML.parse(yamlText, { version: '1.1', uniqueKeys: false });
+  return YAML.parse(yamlText, {
+    version: '1.1',
+    uniqueKeys: false,
+    customTags: (tags) => [
+      ...tags.filter((tag) => typeof tag === 'string' || tag.tag !== BOOLEAN_TAG), ...PYYAML_BOOLEANS
+    ]
+  });
 }
 
 const pathSegments = (path: string): string[] => path.split('/').filter((s) => s.length > 0);

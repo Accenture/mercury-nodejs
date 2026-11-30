@@ -4,9 +4,10 @@
  * Mirrors the Java engine's EventApiService: request body = envelope bytes;
  * x-ttl (ms, floor 1000) bounds handler execution; x-async: true means
  * drop-n-forget (HTTP 202 with an ack envelope). Transport-level failures
- * (400 / 403 / 404 / 408) set the HTTP status; a handler's own outcome —
- * including AppException and unexpected errors — rides HTTP 200 with the
- * status inside the envelope, exactly like an engine function's reply.
+ * (400 / 403 / 404 / 408, and 413 for a body over the 16 MiB the host reads
+ * into memory) set the HTTP status; a handler's own outcome — including
+ * AppException and unexpected errors — rides HTTP 200 with the status inside
+ * the envelope, exactly like an engine function's reply.
  * Reserved header hygiene: x-event-api and transported my_* keys are removed
  * from the handler's header view; the my_cid tag is injected as the
  * read-only my_correlation_id header.
@@ -48,10 +49,11 @@ import {
   TEXT_EVENT_STREAM,
   X_TTL
 } from './event-stream.js';
+import { AppException } from './exceptions.js';
 import { getLogger } from './log.js';
 import { activate as activateOtelForwarder } from './otel/index.js';
 import { defaultRegistry, FunctionRegistry, ServiceDef } from './registry.js';
-import { RestAutomation, restError } from './rest-automation.js';
+import { readBody, RestAutomation, restError } from './rest-automation.js';
 import { MY_CID_TAG, MY_CORRELATION_ID } from './trace.js';
 
 const OCTET_STREAM = 'application/octet-stream';
@@ -85,6 +87,22 @@ function decodeEvent(res: http.ServerResponse, raw: Buffer): EventEnvelope | und
     // CompactFormatError is an Error - one catch covers the codec errors
     transportError(res, 400, e instanceof Error ? e.message : String(e));
     return undefined;
+  }
+}
+
+/**
+ * The body of a `POST /api/event` within the host's limit; a body over it is answered with the
+ * 413 - a transport failure as the others are, an envelope - and yields undefined.
+ */
+async function eventBody(req: http.IncomingMessage, res: http.ServerResponse): Promise<Buffer | undefined> {
+  try {
+    return await readBody(req);
+  } catch (e) {
+    if (e instanceof AppException) {
+      transportError(res, e.status, e.message);
+      return undefined;
+    }
+    throw e;
   }
 }
 
@@ -388,12 +406,6 @@ export class EventApiServer {
       }
       return false;
     };
-    const readBody = (req: http.IncomingMessage): Promise<Buffer> => new Promise((resolve, reject) => {
-      const chunks: Buffer[] = [];
-      req.on('data', (chunk: Buffer) => chunks.push(chunk));
-      req.on('end', () => resolve(Buffer.concat(chunks)));
-      req.on('error', reject);
-    });
     // a static file for a GET or HEAD that names one - under the static-content rules of rest.yaml
     // when REST automation is on
     const staticFile = (req: http.IncomingMessage, res: http.ServerResponse, url: URL): Promise<boolean> =>
@@ -409,7 +421,10 @@ export class EventApiServer {
           return true;
         }
         if (method === 'POST' && url.pathname === '/api/event') {
-          await this.handleEvent(req, res, await readBody(req));
+          const raw = await eventBody(req, res);
+          if (raw !== undefined) {
+            await this.handleEvent(req, res, raw);
+          }
           return true;
         }
         // the actuator's paths stay the host's (a static folder's index.html replaces the landing page
@@ -590,10 +605,10 @@ export class Platform {
   /** Run the shutdown callbacks in order (the streams end), then the cleanup callbacks, last registered first. */
   async shutdown(): Promise<void> {
     for (const callback of this.stopping) {
-      await callback();
+      await callback(); // NOSONAR - sequential: the shutdown callbacks run in the order they were registered
     }
     for (const callback of [...this.cleanup].reverse()) {
-      await callback();
+      await callback(); // NOSONAR - sequential: the cleanup callbacks run one at a time, last registered first
     }
   }
 
@@ -609,7 +624,7 @@ export class Platform {
     // an extension's boot work runs before the host listens, so the routes it registers are
     // announced with the others and a failure stops the start
     for (const callback of this.startup) {
-      await callback();
+      await callback(); // NOSONAR - sequential: an extension's boot work runs in the order it was registered
     }
     for (const service of this.registry.routes()) {
       const visibility = service.isPrivate ? 'PRIVATE' : 'PUBLIC';

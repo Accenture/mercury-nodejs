@@ -6,10 +6,12 @@
 import assert from 'node:assert/strict';
 import type * as http from 'node:http';
 import { after, before, test } from 'node:test';
+import { Mailbox } from '../src/bus.js';
 import { PostOffice } from '../src/client.js';
 import { EventEnvelope } from '../src/envelope.js';
 import {
   EventStreamWriter,
+  nextSegment,
   streamEventName,
   streamSignal
 } from '../src/event-stream.js';
@@ -578,4 +580,65 @@ test('a writer whose reply sink is gone closes itself', () => {
   assert.equal(out.closed, true, 'a dropped segment closes the writer');
   out.write('gamma'); // dropped quietly, as any write after close
   assert.equal(out.closed, true);
+});
+
+// ---- the keep-alive of a quiet stream: the clock and the timer driven by the test ----
+
+/** A response that keeps what is written to it. */
+function wire(): { res: http.ServerResponse; written: string[] } {
+  const written: string[] = [];
+  const res = {
+    writableEnded: false,
+    destroyed: false,
+    write: (chunk: string): boolean => {
+      written.push(chunk);
+      return true;
+    }
+  };
+  return { res: res as unknown as http.ServerResponse, written };
+}
+
+/** Let the promise callbacks that are due run: the timers are the test's, an immediate is not. */
+const settle = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
+
+const PING = ': ping\n\n';
+
+test('a stream that is not Server-Sent Events gets no keep-alive', async (t) => {
+  // an idle allowance of one second from 100,000: its timer fires when the clock reads 100,999, a moment
+  // before the deadline, and the rest of the allowance runs out at 101,000. A chunked stream has no comment
+  // line, so nothing may be written into its body
+  let now = 100_000;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(Date, 'now', () => now);
+  const { res, written } = wire();
+  const waiting = nextSegment(res, new Mailbox<EventEnvelope>(), 1000, 0);
+  now = 100_999;
+  t.mock.timers.tick(1000);
+  await settle();
+  now = 101_000;
+  t.mock.timers.tick(1);
+  assert.equal(await waiting, null);
+  assert.deepEqual(written, []);
+});
+
+test('a keep-alive is written when its interval has passed', async (t) => {
+  // the same allowance with a keep-alive every 400 ms: two intervals pass, at 100,400 and 100,800 - and
+  // none comes from the idle timer that fires early at the end
+  let now = 100_000;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(Date, 'now', () => now);
+  const { res, written } = wire();
+  const waiting = nextSegment(res, new Mailbox<EventEnvelope>(), 1000, 400);
+  for (const reading of [100_400, 100_800]) {
+    now = reading;
+    t.mock.timers.tick(400);
+    await settle();
+  }
+  now = 100_999;
+  t.mock.timers.tick(200);
+  await settle();
+  now = 101_000;
+  t.mock.timers.tick(1);
+  assert.equal(await waiting, null);
+  assert.deepEqual(written, [PING, PING]);
 });

@@ -298,8 +298,9 @@ binding (`flow:` or `service: http.flow.adapter` — flows run in the engines), 
 form of the engines' streaming upload: the files of a `multipart/form-data` body arrive in the request
 map under the engines' keys (`filename`, `file_type`, `file_length`, the `upload` tags, `size`) with
 their bytes in `contents`, read with `AsyncHttpRequest.files()`, all together within
-`rest.upload.max.bytes` (16 MiB; 413 beyond it); the form's text fields become query parameters. The
-edge is `node:http`, as the host is: no web framework and no new dependency.
+`rest.upload.max.bytes` (16 MiB; 413 beyond it); the form's text fields become query parameters and
+count, in bytes, toward the same bound. The edge is `node:http`, as the host is: no web framework and
+no new dependency.
 
 The pack's own applications are written this way: the ask-a-person main flow's reply page and endpoint
 and the agent-question app's person's side are `rest.yaml` entries of their applications

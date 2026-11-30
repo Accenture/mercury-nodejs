@@ -456,6 +456,24 @@ function parseHeaderBlocks(section: unknown): Map<string, HeaderInfo> {
 const strings = (value: unknown): string[] =>
   Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
 
+/** The `filter` block of `static-content`: the path list, then the service, then the patterns' syntax. */
+function parseStaticFilter(filterSection: unknown): SimpleHttpFilter {
+  const paths = isMapping(filterSection) ? filterSection.path : undefined;
+  if (!Array.isArray(paths)) {
+    throw new AppException(400, 'static-content.filter.path must be a list');
+  }
+  const pathList = strings(paths);
+  const service = isMapping(filterSection) ? text(filterSection.service) : undefined;
+  if (service === undefined) {
+    throw new AppException(400, 'static-content.filter.service is required');
+  }
+  const exclusionList = isMapping(filterSection) ? strings(filterSection.exclusion) : [];
+  if (!pathList.length || !validPatterns(pathList) || !validPatterns(exclusionList)) {
+    throw new AppException(400, 'static-content.filter path/exclusion has invalid syntax');
+  }
+  return { pathList, exclusionList, service };
+}
+
 function parseStaticContent(data: Mapping): StaticContentConfig {
   const result = defaultStaticContent();
   const section = data['static-content'];
@@ -470,27 +488,13 @@ function parseStaticContent(data: Mapping): StaticContentConfig {
     result.noCachePages = listed;
   }
   if ('filter' in section) {
-    const filterSection = section.filter;
-    const paths = isMapping(filterSection) ? filterSection.path : undefined;
-    if (!Array.isArray(paths)) {
-      throw new AppException(400, 'static-content.filter.path must be a list');
-    }
-    const pathList = strings(paths);
-    const service = isMapping(filterSection) ? text(filterSection.service) : undefined;
-    if (service === undefined) {
-      throw new AppException(400, 'static-content.filter.service is required');
-    }
-    const exclusionList = isMapping(filterSection) ? strings(filterSection.exclusion) : [];
-    if (!pathList.length || !validPatterns(pathList) || !validPatterns(exclusionList)) {
-      throw new AppException(400, 'static-content.filter path/exclusion has invalid syntax');
-    }
-    result.filter = { pathList, exclusionList, service };
+    result.filter = parseStaticFilter(section.filter);
   }
   return result;
 }
 
-function parseRoute(index: number, entry: Mapping, corsBlocks: Map<string, CorsInfo>,
-                    headerBlocks: Map<string, HeaderInfo>): RouteInfo {
+/** An entry's `service`: one route - never the A/B pair, the HTTP relay or a flow binding (the scope fence). */
+function parseService(index: number, entry: Mapping): string {
   const serviceValue = lookup(entry, 'service');
   if (Array.isArray(serviceValue)) {
     throw new AppException(400,
@@ -510,10 +514,11 @@ function parseRoute(index: number, entry: Mapping, corsBlocks: Map<string, CorsI
     throw new AppException(400,
       `rest[${index}] flow binding is not available in a language pack - flows run in the engines (${binding})`);
   }
-  const url = text(lookup(entry, 'url'));
-  if (url === undefined) {
-    throw new AppException(400, `rest[${index}] missing 'url'`);
-  }
+  return service;
+}
+
+/** An entry's `methods`: a list of the allowed names, in upper case. */
+function parseMethods(index: number, entry: Mapping): string[] {
   const rawMethods = lookup(entry, 'methods');
   if (!Array.isArray(rawMethods)) {
     throw new AppException(400, `rest[${index}] missing 'methods' list`);
@@ -531,6 +536,21 @@ function parseRoute(index: number, entry: Mapping, corsBlocks: Map<string, CorsI
     }
     methods.push(upper);
   }
+  return methods;
+}
+
+/**
+ * One `rest` entry. Its faults are reported in this order, the first one found failing the load:
+ * the service, the url, the methods, then the cors and the headers reference.
+ */
+function parseRoute(index: number, entry: Mapping, corsBlocks: Map<string, CorsInfo>,
+                    headerBlocks: Map<string, HeaderInfo>): RouteInfo {
+  const service = parseService(index, entry);
+  const url = text(lookup(entry, 'url'));
+  if (url === undefined) {
+    throw new AppException(400, `rest[${index}] missing 'url'`);
+  }
+  const methods = parseMethods(index, entry);
   let cors: CorsInfo | undefined;
   const corsId = text(lookup(entry, 'cors'));
   if (corsId !== undefined) {
@@ -936,41 +956,44 @@ export interface MappedResponse {
 }
 
 /**
- * The engines' mapping of a function's reply to the HTTP response. A failure - an error status
- * with a text body and no headers of its own, the shape of a thrown `AppException` - renders as the
- * standard error body unless the text already looks like JSON or XML. The reserved `my_*` metadata
- * and the streaming handles never reach the wire; a function-set `content-type` wins over the
- * `Accept` negotiation (not for HEAD); `set-cookie` values separated by `|` become one header each;
- * the entry's response transform filters the headers (content type and cookies bypass it); the
- * correlation id is echoed under its header name unless the function set one; the CORS headers come
- * last; a HEAD response carries no body.
+ * The body to render, and whether it is the standard error body: a failure - an error status with
+ * a text body and no headers of its own, the shape of a thrown `AppException` - becomes that body
+ * unless the text already looks like JSON or XML.
  */
-export function mapResponse(args: {
-  status: number; replyHeaders: Record<string, string>; body: unknown; accept: string | undefined;
-  isHead: boolean; transform: HeaderTransform | undefined; cors: CorsInfo | undefined; cid: string; cidHeader: string;
-}): MappedResponse {
-  const { status, replyHeaders, accept, isHead, transform, cors, cid, cidHeader } = args;
-  let body = args.body;
-  let standardError = false;
+function failureBody(status: number, body: unknown, replyHeaders: Record<string, string>):
+    { body: unknown; standardError: boolean } {
   if (status >= 400 && typeof body === 'string' && !Object.keys(replyHeaders).length) {
     const message = body.trim();
     if (!(message.startsWith('{') || message.startsWith('[') || message.startsWith('<'))) {
-      body = errorBody(status, message);
-      standardError = true;
+      return { body: errorBody(status, message), standardError: true };
     }
   }
+  return { body, standardError: false };
+}
+
+/** The reserved `my_*` metadata and the streaming handles, which never reach the wire. */
+function isReservedHeader(key: string, value: string): boolean {
+  if (key.startsWith(PROTECTED_PREFIX)) {
+    return true;
+  }
+  if (key === 'x-stream-id' && value.startsWith('stream.') && value.includes('.in')) {
+    return true;
+  }
+  return key === 'x-ttl';
+}
+
+/**
+ * A reply's headers apart, the reserved ones left out: the function-set content type (not for
+ * HEAD), the `set-cookie` values split at `|`, and the other headers under lowercased names.
+ */
+function splitReplyHeaders(replyHeaders: Record<string, string>, isHead: boolean):
+    { contentType: string | undefined; cookies: string[]; headers: Record<string, string> } {
   let contentType: string | undefined;
   const cookies: string[] = [];
-  let headers: Record<string, string> = {};
+  const headers: Record<string, string> = {};
   for (const [name, value] of Object.entries(replyHeaders)) {
     const key = name.toLowerCase();
-    if (key.startsWith(PROTECTED_PREFIX)) {
-      continue;
-    }
-    if (key === 'x-stream-id' && value.startsWith('stream.') && value.includes('.in')) {
-      continue;
-    }
-    if (key === 'x-ttl') {
+    if (isReservedHeader(key, value)) {
       continue;
     }
     if (key === 'content-type') {
@@ -983,13 +1006,18 @@ export function mapResponse(args: {
       headers[key] = value;
     }
   }
-  if (contentType === undefined && !isHead) {
-    contentType = acceptFallbackType(accept);
-  }
-  if (standardError && contentType === undefined && !isHead) {
-    contentType = 'application/json';
-  }
-  const payload = isHead ? Buffer.alloc(0) : renderPayload(body, contentType);
+  return { contentType, cookies, headers };
+}
+
+/**
+ * The header map of the response: the entry's transform over the function's headers, the
+ * correlation id unless the function set one, the content type, and the CORS headers last.
+ */
+function wireHeaders(functionHeaders: Record<string, string>, contentType: string | undefined, entry: {
+  transform: HeaderTransform | undefined; cors: CorsInfo | undefined; cid: string; cidHeader: string;
+}): Record<string, string> {
+  const { transform, cors, cid, cidHeader } = entry;
+  let headers = functionHeaders;
   if (transform !== undefined) {
     headers = transform.apply(headers);
   }
@@ -1004,8 +1032,37 @@ export function mapResponse(args: {
       headers[name.toLowerCase()] = value;
     }
   }
+  return headers;
+}
+
+/**
+ * The engines' mapping of a function's reply to the HTTP response. A failure - an error status
+ * with a text body and no headers of its own, the shape of a thrown `AppException` - renders as the
+ * standard error body unless the text already looks like JSON or XML. The reserved `my_*` metadata
+ * and the streaming handles never reach the wire; a function-set `content-type` wins over the
+ * `Accept` negotiation (not for HEAD); `set-cookie` values separated by `|` become one header each;
+ * the entry's response transform filters the headers (content type and cookies bypass it); the
+ * correlation id is echoed under its header name unless the function set one; the CORS headers come
+ * last; a HEAD response carries no body.
+ */
+export function mapResponse(args: {
+  status: number; replyHeaders: Record<string, string>; body: unknown; accept: string | undefined;
+  isHead: boolean; transform: HeaderTransform | undefined; cors: CorsInfo | undefined; cid: string; cidHeader: string;
+}): MappedResponse {
+  const { status, replyHeaders, accept, isHead } = args;
+  const { body, standardError } = failureBody(status, args.body, replyHeaders);
+  const reply = splitReplyHeaders(replyHeaders, isHead);
+  let contentType = reply.contentType;
+  if (contentType === undefined && !isHead) {
+    contentType = acceptFallbackType(accept);
+  }
+  if (standardError && contentType === undefined && !isHead) {
+    contentType = 'application/json';
+  }
+  const payload = isHead ? Buffer.alloc(0) : renderPayload(body, contentType);
+  const headers = wireHeaders(reply.headers, contentType, args);
   const lines: Pair[] = Object.entries(headers);
-  for (const cookie of cookies) {
+  for (const cookie of reply.cookies) {
     if (cookie) {
       lines.push(['set-cookie', cookie]);
     }

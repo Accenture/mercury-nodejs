@@ -75,8 +75,10 @@ import {
   parseYaml,
   ParsedBody,
   prettyJson,
+  QueryValues,
   RouteInfo,
   RoutingTable,
+  SimpleHttpFilter,
   streamText,
   substituteValues
 } from './rest-routing.js';
@@ -257,6 +259,120 @@ function chunkBytes(body: unknown): Buffer {
   return Buffer.from(`${compactJson(body)}\n`, 'utf-8');
 }
 
+/**
+ * The head of a stream, read from its first segment: the headers for the wire, the cookies, the
+ * content type and the idle allowance - the entry's timeout, or the head's `x-ttl` in seconds. The
+ * stream's own markers never reach the wire.
+ */
+function streamHead(first: EventEnvelope, timeoutMs: number):
+    { headers: Record<string, string>; cookies: string[]; contentType: string | undefined; idleMs: number } {
+  const headers: Record<string, string> = {};
+  const cookies: string[] = [];
+  let contentType: string | undefined;
+  let idleMs = timeoutMs;
+  for (const [name, value] of Object.entries(first.headers)) {
+    const key = name.toLowerCase();
+    if (key === X_EVENT_STREAM || key === X_EVENT_NAME || key === 'x-stream-id') {
+      continue;
+    }
+    if (key === X_TTL) {
+      const seconds = Number.parseInt(value.trim(), 10);
+      if (Number.isFinite(seconds) && seconds > 0) {
+        idleMs = seconds * 1000;
+      }
+    } else if (key === 'content-type') {
+      contentType = value.toLowerCase();
+    } else if (key === 'set-cookie') {
+      cookies.push(...value.split('|').map((c) => c.trim()).filter((c) => c.length > 0));
+    } else {
+      headers[key] = value;
+    }
+  }
+  return { headers, cookies, contentType, idleMs };
+}
+
+/** A stream's outcome for the edge's record: the status and, at a failure, its message. */
+type StreamOutcome = [number, string | undefined];
+
+/** A data segment as a Server-Sent Event; a segment without a body writes nothing. */
+function writeEvent(res: http.ServerResponse, event: EventEnvelope): void {
+  if (event.body !== null && event.body !== undefined) {
+    res.write(sseFrame(streamEventName(event), streamText(event.body)));
+  }
+}
+
+/** A data segment as a chunk of the body, when it has any bytes. */
+function writeChunk(res: http.ServerResponse, event: EventEnvelope): void {
+  const chunk = chunkBytes(event.body);
+  if (chunk.length) {
+    res.write(chunk);
+  }
+}
+
+/**
+ * One segment on the wire by its marker: the data, and for Server-Sent Events the `done` frame at
+ * `eof` and the `error` frame at an `exception`. Returns the stream's outcome at a terminal,
+ * undefined while the stream goes on.
+ */
+function writeSegment(res: http.ServerResponse, event: EventEnvelope, marker: string, sse: boolean,
+                      headStatus: number): StreamOutcome | undefined {
+  if (marker === DATA) {
+    if (sse) {
+      writeEvent(res, event);
+    } else {
+      writeChunk(res, event);
+    }
+    return undefined;
+  }
+  if (marker === EOF) {
+    if (sse) {
+      const body = event.body !== null && event.body !== undefined ? streamText(event.body) : '{}';
+      res.write(sseFrame('done', body));
+    }
+    return [headStatus, undefined];
+  }
+  const status = event.hasError() ? event.getStatus() : 500;
+  const message = streamErrorMessage(event);
+  if (sse) {
+    res.write(sseFrame('error', compactJson(errorBody(status, message))));
+  }
+  return [status, message];
+}
+
+/**
+ * Wait for the next segment of a stream that has begun and put it on the wire. Returns the
+ * stream's outcome when it ends here - the client gone, the idle allowance spent (its 408 in band)
+ * or a terminal segment - and undefined while it goes on, a dropped event included.
+ */
+async function renderNext(res: http.ServerResponse, queue: Mailbox<EventEnvelope>, sse: boolean, idleMs: number,
+                          pingMs: number, headStatus: number): Promise<StreamOutcome | undefined> {
+  const waited = await nextSegment(res, queue, idleMs, pingMs);
+  if (waited === CLIENT_GONE) {
+    // a keep-alive that cannot be written means the client is gone: the stream ends here and
+    // its sink is closed, instead of waiting out the idle allowance
+    log.debug('Client disconnected from event stream');
+    return [headStatus, undefined];
+  }
+  if (!waited) {
+    const seconds = Math.trunc(idleMs / 1000);
+    const message = `Timeout for ${seconds} seconds`;
+    if (sse) {
+      res.write(sseFrame('error', compactJson(errorBody(408, message))));
+    }
+    return [408, message];
+  }
+  const found = streamSignal(waited);
+  if (found === undefined) {
+    log.warn('Single-shot reply dropped - its streaming response has already started');
+    return undefined;
+  }
+  if (found !== DATA && found !== EOF && found !== EXCEPTION) {
+    log.warn(`Dropping event - invalid ${X_EVENT_STREAM} signal`);
+    return undefined;
+  }
+  return writeSegment(res, waited, found, sse, headStatus);
+}
+
 /** A reply's body as an HTTP payload with its own content type - the filter pass-through. */
 export function envelopePayload(reply: EventEnvelope): [string | undefined, Buffer] {
   const body = reply.body;
@@ -292,6 +408,46 @@ function readBody(req: http.IncomingMessage): Promise<Buffer> {
 }
 
 const uuidHex = (): string => randomUUID().replaceAll('-', '');
+
+/**
+ * The request model a function receives, built from what the edge read of the request: the method,
+ * path, caller and headers, the path and query parameters, an upload's files or else the body (a
+ * form has none - its fields are query parameters), the query string and the cookies.
+ */
+function requestModel(req: http.IncomingMessage, info: RouteInfo, read: {
+  method: string; path: string; headers: Record<string, string>; pathParams: Record<string, string>;
+  query: QueryValues; queryText: string; cookies: Record<string, string>; parsed: ParsedBody; files: UploadedFile[];
+}): AsyncHttpRequest {
+  const { method, path, headers, parsed } = read;
+  const httpRequest = new AsyncHttpRequest().setMethod(method).setUrl(path)
+    .setRemoteIp(req.socket?.remoteAddress ?? 'unknown')
+    .setSecure(headers['x-forwarded-proto'] === 'https')
+    .setTargetHost(headers.host ?? '')
+    .setTimeoutSeconds(info.timeoutSeconds);
+  for (const [name, value] of Object.entries(headers)) {
+    httpRequest.setHeader(name, value);
+  }
+  for (const [name, value] of Object.entries(read.pathParams)) {
+    httpRequest.setPathParameter(name, value);
+  }
+  for (const [name, value] of Object.entries(read.query)) {
+    httpRequest.setQueryParameter(name, value);
+  }
+  if (parsed.kind === 'upload') {
+    for (const uploaded of read.files) {
+      httpRequest.addFile(uploaded.name, uploaded.contentType, uploaded.content, uploaded.tag);
+    }
+  } else {
+    httpRequest.setBody(parsed.kind === 'form' ? null : parsed.value);
+  }
+  if (read.queryText) {
+    httpRequest.setQueryString(read.queryText);
+  }
+  for (const [name, value] of Object.entries(read.cookies)) {
+    httpRequest.setCookie(name, value);
+  }
+  return httpRequest;
+}
 
 /**
  * The trace records of one traced call through a REST entry - what the engines leave: the edge's
@@ -351,6 +507,63 @@ interface Prepared {
 async function within<T>(work: Promise<T>, timeoutMs: number): Promise<T | null> {
   work.catch(() => {}); // a handler that fails after the deadline has nobody waiting for it
   return raceMs(work, timeoutMs);
+}
+
+/**
+ * The wait for a built-in service: the entry's timeout, unless the caller sent an `x-ttl` that is a
+ * number - then that many milliseconds, a second at least.
+ */
+function callerTtlMs(req: http.IncomingMessage, timeoutMs: number): number {
+  let ttlMs = timeoutMs;
+  const header = req.headers[X_TTL];
+  if (header !== undefined) {
+    const sent = Number.parseInt(String(header).trim(), 10);
+    if (Number.isFinite(sent)) {
+      ttlMs = Math.max(1000, sent);
+    }
+  }
+  return ttlMs;
+}
+
+/**
+ * A single-shot reply written as the response under the engines' mapping, the cookies as one
+ * `set-cookie` header each. Returns the status, for the edge's record.
+ */
+function writeResponse(res: http.ServerResponse, info: RouteInfo, prepared: Prepared, reply: EventEnvelope): number {
+  const mapped = mapResponse({
+    status: reply.getStatus(), replyHeaders: reply.headers, body: reply.body, accept: prepared.accept,
+    isHead: prepared.isHead, transform: info.headers?.response, cors: info.cors, cid: prepared.cid,
+    cidHeader: prepared.cidHeader
+  });
+  const cookies: string[] = [];
+  for (const [name, value] of mapped.headers) {
+    if (name === 'set-cookie') {
+      cookies.push(value);
+    } else {
+      res.setHeader(name, value);
+    }
+  }
+  if (cookies.length) {
+    res.setHeader('set-cookie', cookies);
+  }
+  res.setHeader('content-length', mapped.body.length);
+  res.writeHead(mapped.status);
+  res.end(mapped.body);
+  return mapped.status;
+}
+
+/** The entry's CORS headers and added response headers, for a response the host's own handler writes. */
+function setEntryHeaders(res: http.ServerResponse, info: RouteInfo): void {
+  if (info.cors !== undefined) {
+    for (const [name, value] of info.cors.headers) {
+      res.setHeader(name, value);
+    }
+  }
+  if (info.headers !== undefined) {
+    for (const [name, value] of info.headers.response.add) {
+      res.setHeader(name, value);
+    }
+  }
 }
 
 /** The REST automation edge of one host. */
@@ -442,7 +655,7 @@ export class RestAutomation {
 
   /** The CORS preflight: the `options` lines with 204; no CORS block means 405. */
   private static preflight(res: http.ServerResponse, info: RouteInfo): void {
-    if (info.cors === undefined || !info.cors.options.length) {
+    if (!info.cors?.options.length) {
       restError(res, 405, 'Method not allowed');
       return;
     }
@@ -468,6 +681,36 @@ export class RestAutomation {
     }
     const traceHeader = (info.traceIdHeader ?? this.traceHeader).toLowerCase();
     const cidHeader = (info.correlationIdHeader ?? this.cidHeader).toLowerCase();
+    const [traceId, parentSpan] = this.resolveTrace(info, headers, traceHeader);
+    // a business correlation id is always ensured; one header name serving both roles yields one
+    // id, not two
+    let cid = headers[cidHeader];
+    if (!cid) {
+      cid = cidHeader === traceHeader && traceId ? traceId : uuidHex();
+    }
+    headers[cidHeader] = cid;
+    headers[X_TTL] ??= String(info.timeoutSeconds * 1000);
+    const queryText = decodeQueryString(url.search.startsWith('?') ? url.search.slice(1) : url.search);
+    const query = parseQuery(queryText);
+    const cookies = parseCookies(headers.cookie);
+    delete headers.cookie;
+    const accept = headers.accept;
+    const { parsed, files, raw } = await this.readEntryBody(req, info, method, headers, query);
+    const httpRequest = requestModel(req, info, {
+      method, path, headers, pathParams: assigned.pathParams, query, queryText, cookies, parsed, files
+    });
+    const tracePath = queryText ? `${method} ${path}?${queryText}` : `${method} ${path}`;
+    const edge = traceId ? new RestEdge(this.bus, traceId, tracePath, parentSpan) : undefined;
+    return { httpRequest, cid, cidHeader, traceId, tracePath, accept, edge, isHead: method === 'HEAD', raw };
+  }
+
+  /**
+   * The trace of a request as `[trace id, the caller's span]`: the traceparent first, the trace-id
+   * header next; the id is undefined unless the entry traces, and a fresh one when the caller sent
+   * none.
+   */
+  private resolveTrace(info: RouteInfo, headers: Record<string, string>,
+                       traceHeader: string): [string | undefined, string | undefined] {
     // a well-formed standard traceparent wins; the custom name is read only when it is absent
     let traceparent = parseTraceparent(headers[TRACEPARENT]);
     if (traceparent === undefined) {
@@ -484,71 +727,35 @@ export class RestAutomation {
       traceId = headers[traceHeader];
     }
     traceId = info.tracing ? (traceId || uuidHex()) : undefined;
-    // a business correlation id is always ensured; one header name serving both roles yields one
-    // id, not two
-    let cid = headers[cidHeader];
-    if (!cid) {
-      cid = cidHeader === traceHeader && traceId ? traceId : uuidHex();
-    }
-    headers[cidHeader] = cid;
-    headers[X_TTL] ??= String(info.timeoutSeconds * 1000);
-    const queryText = decodeQueryString(url.search.startsWith('?') ? url.search.slice(1) : url.search);
-    const query = parseQuery(queryText);
-    const cookies = parseCookies(headers.cookie);
-    delete headers.cookie;
-    const accept = headers.accept;
-    let files: UploadedFile[] = [];
-    let parsed: ParsedBody;
-    let raw: Buffer = Buffer.alloc(0);
+    return [traceId, parentSpan];
+  }
+
+  /**
+   * The body of a request by the entry's rules: the files and fields of a multipart upload, or the
+   * body parsed by its content type, with the bytes as they arrived. Form fields - an upload's
+   * text fields, a url-encoded body - join `query`.
+   */
+  private async readEntryBody(req: http.IncomingMessage, info: RouteInfo, method: string,
+                              headers: Record<string, string>, query: QueryValues):
+      Promise<{ parsed: ParsedBody; files: UploadedFile[]; raw: Buffer }> {
     const declared = (baseContentType(headers['content-type']) ?? '').toLowerCase();
     if (info.upload && method === 'POST' && declared === MULTIPART_FORM_DATA) {
       // the engines' upload, bounded: the files' bytes ride the request map, a form's text fields
       // become query parameters, the body stays absent
       const read = await this.readMultipart(req);
-      files = read.files;
       for (const [name, value] of Object.entries(read.fields)) {
         query[name] = value;
       }
-      parsed = { kind: 'upload', value: null };
-    } else {
-      raw = await readBody(req);
-      parsed = parseBody(headers['content-type'], raw);
-      if (parsed.kind === 'form') {
-        for (const [name, value] of Object.entries(parsed.value as Record<string, string>)) {
-          query[name] = value;
-        }
+      return { parsed: { kind: 'upload', value: null }, files: read.files, raw: Buffer.alloc(0) };
+    }
+    const raw = await readBody(req);
+    const parsed = parseBody(headers['content-type'], raw);
+    if (parsed.kind === 'form') {
+      for (const [name, value] of Object.entries(parsed.value as Record<string, string>)) {
+        query[name] = value;
       }
     }
-    const httpRequest = new AsyncHttpRequest().setMethod(method).setUrl(path)
-      .setRemoteIp(req.socket?.remoteAddress ?? 'unknown')
-      .setSecure(headers['x-forwarded-proto'] === 'https')
-      .setTargetHost(headers.host ?? '')
-      .setTimeoutSeconds(info.timeoutSeconds);
-    for (const [name, value] of Object.entries(headers)) {
-      httpRequest.setHeader(name, value);
-    }
-    for (const [name, value] of Object.entries(assigned.pathParams)) {
-      httpRequest.setPathParameter(name, value);
-    }
-    for (const [name, value] of Object.entries(query)) {
-      httpRequest.setQueryParameter(name, value);
-    }
-    if (parsed.kind === 'upload') {
-      for (const uploaded of files) {
-        httpRequest.addFile(uploaded.name, uploaded.contentType, uploaded.content, uploaded.tag);
-      }
-    } else {
-      httpRequest.setBody(parsed.kind === 'form' ? null : parsed.value);
-    }
-    if (queryText) {
-      httpRequest.setQueryString(queryText);
-    }
-    for (const [name, value] of Object.entries(cookies)) {
-      httpRequest.setCookie(name, value);
-    }
-    const tracePath = queryText ? `${method} ${path}?${queryText}` : `${method} ${path}`;
-    const edge = traceId ? new RestEdge(this.bus, traceId, tracePath, parentSpan) : undefined;
-    return { httpRequest, cid, cidHeader, traceId, tracePath, accept, edge, isHead: method === 'HEAD', raw };
+    return { parsed, files: [], raw };
   }
 
   /**
@@ -595,7 +802,7 @@ export class RestAutomation {
         fields[name] = value;
         continue;
       }
-      const content = Buffer.from(await value.arrayBuffer());
+      const content = Buffer.from(await value.arrayBuffer()); // NOSONAR - sequential: the bound is a running total
       total += content.length;
       if (total > bound) {
         throw exceeded();
@@ -698,6 +905,38 @@ export class RestAutomation {
     }
   }
 
+  /**
+   * An interceptor's reply through its sink: undefined once a multi-shot reply was rendered as a
+   * stream, which completes the response; else its first event, taken as the whole reply.
+   */
+  private async interceptorReply(res: http.ServerResponse, info: RouteInfo, prepared: Prepared,
+                                 service: ServiceDef): Promise<EventEnvelope | undefined> {
+    const event = RestAutomation.event(info.service, prepared);
+    const { first, marker, sinkRoute, queue } = await this.firstReply(service, event, info.timeoutMs);
+    if (marker !== undefined && info.stream && !prepared.isHead) {
+      // the multi-shot reply: the first segment commits the head, the renderer owns the
+      // round-trip record from here
+      await this.stream(res, info, prepared, first, marker, sinkRoute, queue);
+      return undefined;
+    }
+    this.bus.closeSink(sinkRoute);
+    if (marker === EXCEPTION) {
+      const status = first.hasError() ? first.getStatus() : 500;
+      throw new AppException(status, streamErrorMessage(first));
+    }
+    // a single-shot reply (a marked segment taken as the whole reply - the first event
+    // completes the exchange, the engines' rule)
+    const kept: Record<string, string> = {};
+    for (const [name, value] of Object.entries(first.headers)) {
+      const key = name.toLowerCase();
+      if (key !== X_EVENT_STREAM && key !== X_EVENT_NAME) {
+        kept[name] = value;
+      }
+    }
+    first.headers = kept;
+    return first;
+  }
+
   private async process(req: http.IncomingMessage, res: http.ServerResponse, url: URL,
                         assigned: AssignedRoute): Promise<void> {
     const info = assigned.info;
@@ -722,29 +961,11 @@ export class RestAutomation {
         throw new AppException(503, `Service ${info.service} not reachable`);
       }
       if (service.interceptor) {
-        const event = RestAutomation.event(info.service, prepared);
-        const { first, marker, sinkRoute, queue } = await this.firstReply(service, event, info.timeoutMs);
-        if (marker !== undefined && info.stream && !prepared.isHead) {
-          // the multi-shot reply: the first segment commits the head, the renderer owns the
-          // round-trip record from here
-          await this.stream(res, info, prepared, first, marker, sinkRoute, queue);
+        const first = await this.interceptorReply(res, info, prepared, service);
+        if (first === undefined) {
+          // the reply was rendered as a stream: the response is complete and the edge recorded
           return;
         }
-        this.bus.closeSink(sinkRoute);
-        if (marker === EXCEPTION) {
-          const status = first.hasError() ? first.getStatus() : 500;
-          throw new AppException(status, streamErrorMessage(first));
-        }
-        // a single-shot reply (a marked segment taken as the whole reply - the first event
-        // completes the exchange, the engines' rule)
-        const kept: Record<string, string> = {};
-        for (const [name, value] of Object.entries(first.headers)) {
-          const key = name.toLowerCase();
-          if (key !== X_EVENT_STREAM && key !== X_EVENT_NAME) {
-            kept[name] = value;
-          }
-        }
-        first.headers = kept;
         reply = first;
       } else {
         reply = await this.rpc(info.service, service, prepared, info.timeoutMs);
@@ -757,26 +978,8 @@ export class RestAutomation {
       }
       throw e;
     }
-    const mapped = mapResponse({
-      status: reply.getStatus(), replyHeaders: reply.headers, body: reply.body, accept: prepared.accept,
-      isHead: prepared.isHead, transform: info.headers?.response, cors: info.cors, cid: prepared.cid,
-      cidHeader: prepared.cidHeader
-    });
-    const cookies: string[] = [];
-    for (const [name, value] of mapped.headers) {
-      if (name === 'set-cookie') {
-        cookies.push(value);
-      } else {
-        res.setHeader(name, value);
-      }
-    }
-    if (cookies.length) {
-      res.setHeader('set-cookie', cookies);
-    }
-    res.setHeader('content-length', mapped.body.length);
-    res.writeHead(mapped.status);
-    res.end(mapped.body);
-    edge?.record(mapped.status);
+    const status = writeResponse(res, info, prepared, reply);
+    edge?.record(status);
   }
 
   /**
@@ -787,28 +990,9 @@ export class RestAutomation {
    */
   private async stream(res: http.ServerResponse, info: RouteInfo, prepared: Prepared, first: EventEnvelope,
                        marker: string, sinkRoute: string, queue: Mailbox<EventEnvelope>): Promise<void> {
-    let headers: Record<string, string> = {};
-    const cookies: string[] = [];
-    let contentType: string | undefined;
-    let idleMs = info.timeoutMs;
-    for (const [name, value] of Object.entries(first.headers)) {
-      const key = name.toLowerCase();
-      if (key === X_EVENT_STREAM || key === X_EVENT_NAME || key === 'x-stream-id') {
-        continue;
-      }
-      if (key === X_TTL) {
-        const seconds = Number.parseInt(value.trim(), 10);
-        if (Number.isFinite(seconds) && seconds > 0) {
-          idleMs = seconds * 1000;
-        }
-      } else if (key === 'content-type') {
-        contentType = value.toLowerCase();
-      } else if (key === 'set-cookie') {
-        cookies.push(...value.split('|').map((c) => c.trim()).filter((c) => c.length > 0));
-      } else {
-        headers[key] = value;
-      }
-    }
+    const head = streamHead(first, info.timeoutMs);
+    const { cookies, idleMs } = head;
+    let { headers, contentType } = head;
     if (info.headers !== undefined) {
       headers = info.headers.response.apply(headers);
     }
@@ -833,7 +1017,7 @@ export class RestAutomation {
     }
     res.setHeader('content-type', contentType);
     res.writeHead(first.getStatus());
-    let status = first.getStatus();
+    let status: number;
     let error: string | undefined;
     try {
       [status, error] = await this.render(res, queue, first, marker, sse, idleMs);
@@ -857,63 +1041,16 @@ export class RestAutomation {
         log.debug('Client disconnected from event stream');
         return [headStatus, undefined];
       }
-      let event: EventEnvelope;
-      let marker: string;
+      let outcome: StreamOutcome | undefined;
       if (pending !== undefined) {
-        ({ event, marker } = pending);
+        const { event, marker } = pending;
         pending = undefined;
+        outcome = writeSegment(res, event, marker, sse, headStatus);
       } else {
-        const waited = await nextSegment(res, queue, idleMs, pingMs);
-        if (waited === CLIENT_GONE) {
-          // a keep-alive that cannot be written means the client is gone: the stream ends here and
-          // the caller closes the sink, instead of waiting out the idle allowance
-          log.debug('Client disconnected from event stream');
-          return [headStatus, undefined];
-        }
-        if (!waited) {
-          const seconds = Math.trunc(idleMs / 1000);
-          const message = `Timeout for ${seconds} seconds`;
-          if (sse) {
-            res.write(sseFrame('error', compactJson(errorBody(408, message))));
-          }
-          return [408, message];
-        }
-        const found = streamSignal(waited);
-        if (found === undefined) {
-          log.warn('Single-shot reply dropped - its streaming response has already started');
-          continue;
-        }
-        if (found !== DATA && found !== EOF && found !== EXCEPTION) {
-          log.warn(`Dropping event - invalid ${X_EVENT_STREAM} signal`);
-          continue;
-        }
-        event = waited;
-        marker = found;
+        outcome = await renderNext(res, queue, sse, idleMs, pingMs, headStatus);
       }
-      if (marker === DATA) {
-        if (sse) {
-          if (event.body !== null && event.body !== undefined) {
-            res.write(sseFrame(streamEventName(event), streamText(event.body)));
-          }
-        } else {
-          const chunk = chunkBytes(event.body);
-          if (chunk.length) {
-            res.write(chunk);
-          }
-        }
-      } else if (marker === EOF) {
-        if (sse) {
-          const body = event.body !== null && event.body !== undefined ? streamText(event.body) : '{}';
-          res.write(sseFrame('done', body));
-        }
-        return [headStatus, undefined];
-      } else {
-        const status = event.hasError() ? event.getStatus() : 500;
-        const message = streamErrorMessage(event);
-        if (sse) {
-          res.write(sseFrame('error', compactJson(errorBody(status, message))));
-        }
-        return [status, message];
+      if (outcome !== undefined) {
+        return outcome;
       }
     }
   }
@@ -941,25 +1078,9 @@ export class RestAutomation {
       }
       throw e;
     }
-    let ttlMs = info.timeoutMs;
-    const header = req.headers[X_TTL];
-    if (header !== undefined) {
-      const sent = Number.parseInt(String(header).trim(), 10);
-      if (Number.isFinite(sent)) {
-        ttlMs = Math.max(1000, sent);
-      }
-    }
+    const ttlMs = callerTtlMs(req, info.timeoutMs);
     // the host writes the response itself, so the entry's headers are set ahead of it
-    if (info.cors !== undefined) {
-      for (const [name, value] of info.cors.headers) {
-        res.setHeader(name, value);
-      }
-    }
-    if (info.headers !== undefined) {
-      for (const [name, value] of info.headers.response.add) {
-        res.setHeader(name, value);
-      }
-    }
+    setEntryHeaders(res, info);
     if (info.service === EVENT_API_SERVICE) {
       // the Event API service bounds its own execution with the event's x-ttl
       await this.server.handleEvent(req, res, prepared.raw);
@@ -993,35 +1114,9 @@ export class RestAutomation {
     const config = this.table.staticContent;
     const extra: Record<string, string> = {};
     const filter = config.filter;
-    if (filter !== undefined && matchedElement(filter.pathList, path) && !matchedElement(filter.exclusionList, path)) {
-      const service = this.registry.get(filter.service);
-      if (service === undefined) {
-        log.warn(`Static content filter ${filter.service} ignored because it does not exist`);
-      } else {
-        try {
-          const filtered = await this.runFilter(req, url, service, path);
-          Object.assign(extra, filtered.headers);
-          if (filtered.getStatus() !== 200) {
-            const [kind, payload] = envelopePayload(filtered);
-            for (const [name, value] of Object.entries(filtered.headers)) {
-              res.setHeader(name, value);
-            }
-            if (kind !== undefined && !res.hasHeader('content-type')) {
-              res.setHeader('content-type', kind);
-            }
-            res.setHeader('content-length', payload.length);
-            res.writeHead(filtered.getStatus());
-            res.end(payload);
-            return true;
-          }
-        } catch (e) {
-          if (!(e instanceof AppException || e instanceof DeliveryTimeout)) {
-            throw e;
-          }
-          // the Rust port's resilient divergence: log and serve the file anyway
-          log.error(`Unable to filter static content HTTP-GET ${filter.service} - ${e.message}`);
-        }
-      }
+    if (filter !== undefined && matchedElement(filter.pathList, path) && !matchedElement(filter.exclusionList, path)
+        && await this.filterStatic(req, res, url, path, filter, extra)) {
+      return true;
     }
     if (matchedElement(config.noCachePages, path)) {
       for (const [name, value] of NO_CACHE_HEADERS) {
@@ -1029,6 +1124,44 @@ export class RestAutomation {
       }
     }
     return files.serve(req, res, url.pathname, extra);
+  }
+
+  /**
+   * The filter function over a static request it claims: its headers join `extra`, to ride the
+   * response; true when its status was not 200 and its reply passed through as the response. A
+   * filter that is missing, fails or times out is logged and the file is served.
+   */
+  private async filterStatic(req: http.IncomingMessage, res: http.ServerResponse, url: URL, path: string,
+                             filter: SimpleHttpFilter, extra: Record<string, string>): Promise<boolean> {
+    const service = this.registry.get(filter.service);
+    if (service === undefined) {
+      log.warn(`Static content filter ${filter.service} ignored because it does not exist`);
+      return false;
+    }
+    try {
+      const filtered = await this.runFilter(req, url, service, path);
+      Object.assign(extra, filtered.headers);
+      if (filtered.getStatus() !== 200) {
+        const [kind, payload] = envelopePayload(filtered);
+        for (const [name, value] of Object.entries(filtered.headers)) {
+          res.setHeader(name, value);
+        }
+        if (kind !== undefined && !res.hasHeader('content-type')) {
+          res.setHeader('content-type', kind);
+        }
+        res.setHeader('content-length', payload.length);
+        res.writeHead(filtered.getStatus());
+        res.end(payload);
+        return true;
+      }
+    } catch (e) {
+      if (!(e instanceof AppException || e instanceof DeliveryTimeout)) {
+        throw e;
+      }
+      // the Rust port's resilient divergence: log and serve the file anyway
+      log.error(`Unable to filter static content HTTP-GET ${filter.service} - ${e.message}`);
+    }
+    return false;
   }
 
   /** The filter receives an `AsyncHttpRequest`-shaped event without a body. */

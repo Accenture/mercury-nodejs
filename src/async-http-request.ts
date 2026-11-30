@@ -62,6 +62,15 @@ function textMap(value: unknown): Record<string, string> {
   return result;
 }
 
+/** A copy of the query values, a repeated key's list copied too: a change to it never reaches the request. */
+function copyQuery(values: QueryValues): QueryValues {
+  const result: QueryValues = {};
+  for (const [key, value] of Object.entries(values)) {
+    result[key] = Array.isArray(value) ? [...value] : value;
+  }
+  return result;
+}
+
 /** The engines' request model over the map a REST entry delivers. */
 export class AsyncHttpRequest {
   private _method?: string;
@@ -170,6 +179,13 @@ export class AsyncHttpRequest {
     if (Object.keys(this._session).length) {
       result.session = { ...this._session };
     }
+    this.putUpload(result);
+    result.parameters = { query: copyQuery(this._query), path: { ...this._path } };
+    return result;
+  }
+
+  /** The upload keys of `toMap`, in the engines' order: the file lists, `size`, the tags and the bytes. */
+  private putUpload(result: Record<string, unknown>): void {
     if (this._fileNames.length) {
       result.filename = [...this._fileNames];
       result.file_type = [...this._fileTypes];
@@ -184,12 +200,6 @@ export class AsyncHttpRequest {
     if (this._contents.length) {
       result.contents = [...this._contents];
     }
-    const query: QueryValues = {};
-    for (const [key, value] of Object.entries(this._query)) {
-      query[key] = Array.isArray(value) ? [...value] : value;
-    }
-    result.parameters = { query, path: { ...this._path } };
-    return result;
   }
 
   // ---- reading ----
@@ -233,11 +243,7 @@ export class AsyncHttpRequest {
   }
 
   get queryParametersMap(): QueryValues {
-    const result: QueryValues = {};
-    for (const [key, value] of Object.entries(this._query)) {
-      result[key] = Array.isArray(value) ? [...value] : value;
-    }
-    return result;
+    return copyQuery(this._query);
   }
 
   /** The first value of a query parameter. */

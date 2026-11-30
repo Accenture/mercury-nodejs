@@ -41,7 +41,6 @@
  * Python twin (mercury-python extensions/agent-tools) carries.
  */
 import { lookup as dnsLookup } from 'node:dns/promises';
-import { createReadStream } from 'node:fs';
 import { mkdir, open, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
@@ -97,7 +96,9 @@ export const CRAWL_DEPTH_CAP = 5;
 export const DEFAULT_CRAWL_DELAY_MS = 500;
 export const DEFAULT_PAGE_MAX_CHARS = 20000;
 // a crawl's whole text budget, under the loop's default result limit (llm.run.result.limit, 65536)
-export let CRAWL_RESULT_MAX_CHARS = 60000;
+export const CRAWL_RESULT_MAX_CHARS = 60000;
+// the budget a crawl runs with: the constant, until a test lowers it (setCrawlResultMaxChars)
+let crawlResultMaxChars = CRAWL_RESULT_MAX_CHARS;
 export const MAX_REDIRECTS = 5;
 export const REDIRECT_STATUSES = [301, 302, 303, 307, 308];
 export const FETCH_MODES = ['text', 'markdown', 'raw'];
@@ -124,13 +125,20 @@ export const INGEST_RELATIONSHIPS_PER_NODE = 4;
 // (IDENTIFIER), so it can never be this one
 export const INGEST_LABEL = '_Ingested';
 export const INGEST_CONSTRAINT = 'mercury_ingested_key';
-const IDENTIFIER = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
-const PROPERTY_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
+const IDENTIFIER = /^[A-Za-z]\w{0,63}$/;
+const PROPERTY_NAME = /^[A-Za-z_]\w{0,63}$/;
 // the clauses a read-only query may not carry, and the ones the delete gate guards
 const WRITE_CLAUSES = /\b(CREATE|MERGE|SET|DELETE|REMOVE|DROP|LOAD\s+CSV)\b/i;
 const DELETE_CLAUSES = /\b(DELETE|DROP)\b/i;
-// string literals, quoted identifiers and comments, blanked before a query is scanned for clauses
-const CYPHER_LITERALS = /'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`[^`]*`|\/\/[^\n]*|\/\*[\s\S]*?\*\//g;
+// string literals, quoted identifiers and comments, blanked before a query is scanned for clauses -
+// one expression, the alternatives in this order, written as its five parts
+const CYPHER_LITERALS = new RegExp([
+  /'(?:\\.|[^'\\])*'/, // a string in single quotes, with its escapes
+  /"(?:\\.|[^"\\])*"/, // a string in double quotes
+  /`[^`]*`/, // a quoted identifier
+  /\/\/[^\n]*/, // a comment to the end of the line
+  /\/\*[\s\S]*?\*\// // a block comment
+].map((part) => part.source).join('|'), 'g');
 export const KEY_MAX_CHARS = 512;
 export const COUNTER_NAMES = ['nodes_created', 'nodes_deleted', 'relationships_created', 'relationships_deleted',
   'properties_set', 'labels_added', 'labels_removed', 'indexes_added', 'constraints_added'];
@@ -605,7 +613,7 @@ function listSetting(key) {
   const raw = setting(key);
   if (raw === undefined) return [];
   const items = Array.isArray(raw) ? raw : String(raw).split(',');
-  return items.map((item) => String(item).trim()).filter((item) => item);
+  return items.map((item) => String(item).trim()).filter(Boolean);
 }
 
 // --- argument helpers - a tool's body is a map of the row's properties ------------------------
@@ -683,7 +691,7 @@ export async function loadFileSandbox({ log = defaultLog } = {}) {
   } catch {
     info = undefined;
   }
-  if (!info || !info.isDirectory()) {
+  if (!info?.isDirectory()) {
     throw new ToolsError(`${FILE_ROOT} is not a directory - ${root}`);
   }
   const extensions = listSetting(FILE_WRITE_EXTENSIONS).map((ext) => (ext.startsWith('.') ? ext.toLowerCase() : `.${ext.toLowerCase()}`));
@@ -754,7 +762,7 @@ async function realpathLenient(path) {
   for (;;) {
     try {
       const real = await realpath(current);
-      return missing.length ? join(real, ...missing.reverse()) : real;
+      return missing.length ? join(real, ...missing.toReversed()) : real;
     } catch (e) {
       if (e.code !== 'ENOENT' && e.code !== 'ENOTDIR') throw e;
       const parent = dirname(current);
@@ -769,6 +777,24 @@ function modifiedOf(info) {
   return new Date(info.mtimeMs).toISOString().replace(/\.\d{3}Z$/, 'Z');
 }
 
+// what a list calls an entry: a directory, a file, or anything else the workspace holds
+function entryType(info) {
+  if (info.isDirectory()) return 'directory';
+  return info.isFile() ? 'file' : 'other';
+}
+
+/**
+ * The `[...]` of a glob that starts at an index of a segment, as a class of the regular expression, with the
+ * index of its `]`; a `[` that never closes is a literal, and ends where it stands.
+ */
+function globClass(segment, at) {
+  const close = segment.indexOf(']', at + 1);
+  if (close < 0) return [String.raw`\[`, at];
+  let body = segment.slice(at + 1, close);
+  if (body.startsWith('!')) body = '^' + body.slice(1);
+  return ['[' + body.replaceAll('\\', '\\\\') + ']', close];
+}
+
 /**
  * A glob pattern as Python's Path.glob reads it - `*` within a segment, `?` one character, `[...]` a class,
  * `**` any number of segments - compiled to a matcher over slash-separated relative paths, with the depth the
@@ -779,32 +805,28 @@ export function compileGlob(pattern) {
     throw new AppException(400, 'glob is not a valid pattern (a pattern is relative to path)');
   }
   const segments = pattern.split('/').filter((part) => part && part !== '.');
-  if (segments.some((part) => part === '..')) {
+  if (segments.includes('..')) {
     throw new AppException(400, 'glob is not a valid pattern (no .. in a pattern)');
   }
   const recursive = segments.includes('**');
   const parts = segments.map((segment) => {
     if (segment === '**') return '(?:[^/]+/)*';
     let out = '';
-    for (let i = 0; i < segment.length; i++) {
+    let i = 0;
+    while (i < segment.length) {
       const ch = segment[i];
       if (ch === '*') {
         out += '[^/]*';
       } else if (ch === '?') {
         out += '[^/]';
       } else if (ch === '[') {
-        const close = segment.indexOf(']', i + 1);
-        if (close < 0) {
-          out += '\\[';
-          continue;
-        }
-        let body = segment.slice(i + 1, close);
-        if (body.startsWith('!')) body = '^' + body.slice(1);
-        out += '[' + body.replace(/\\/g, '\\\\') + ']';
-        i = close;
+        const [piece, last] = globClass(segment, i);
+        out += piece;
+        i = last;
       } else {
         out += ch.replace(/[.+^$(){}|\\]/g, (c) => '\\' + c);
       }
+      i++;
     }
     return out + '/';
   });
@@ -818,28 +840,75 @@ export function compileGlob(pattern) {
   return { test: (relativePath) => regex.test(relativePath), depth: recursive ? undefined : segments.length };
 }
 
+/**
+ * One entry of a walk, in the directory the walk is at: it joins `found` when the glob matches it,
+ * and the queue when it is a directory the glob reaches into. True when the scan limit is passed.
+ */
+function scanEntry(entry, { dir, relativeDir, level }, matcher, found, queue) {
+  const relativePath = relativeDir ? `${relativeDir}/${entry.name}` : entry.name;
+  if (matcher.test(relativePath)) found.push(join(dir, entry.name));
+  if (found.length > SCAN_LIMIT) return true;
+  if (entry.isDirectory() && !entry.isSymbolicLink() && (matcher.depth === undefined || level < matcher.depth)) {
+    queue.push({ dir: join(dir, entry.name), relativeDir: relativePath, level: level + 1 });
+  }
+  return false;
+}
+
 /** Every entry under a directory that matches a compiled glob, as absolute paths, bounded by the scan limit; a symbolic link is an entry, never descended into. */
 async function globWalk(base, matcher) {
   const found = [];
   const queue = [{ dir: base, relativeDir: '', level: 1 }];
   while (queue.length && found.length <= SCAN_LIMIT) {
-    const { dir, relativeDir, level } = queue.shift();
+    const here = queue.shift();
     let entries;
     try {
-      entries = await readdir(dir, { withFileTypes: true });
+      entries = await readdir(here.dir, { withFileTypes: true });
     } catch {
       continue;
     }
     for (const entry of entries) {
-      const relativePath = relativeDir ? `${relativeDir}/${entry.name}` : entry.name;
-      if (matcher.test(relativePath)) found.push(join(dir, entry.name));
-      if (found.length > SCAN_LIMIT) break;
-      if (entry.isDirectory() && !entry.isSymbolicLink() && (matcher.depth === undefined || level < matcher.depth)) {
-        queue.push({ dir: join(dir, entry.name), relativeDir: relativePath, level: level + 1 });
-      }
+      if (scanEntry(entry, here, matcher, found, queue)) break;
     }
   }
   return found;
+}
+
+/** The pattern of a search as a regular expression: a literal unless it is said to be one, case-insensitive unless told otherwise. */
+function searchMatcher(pattern, { regex, caseSensitive }) {
+  if (!pattern) {
+    throw new AppException(400, 'pattern must not be empty');
+  }
+  try {
+    return new RegExp(regex ? pattern : pattern.replace(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`), caseSensitive ? '' : 'i');
+  } catch (e) {
+    throw new AppException(400, `pattern is not a valid regular expression (${e.message})`);
+  }
+}
+
+// the lines of a text file; the newline that ends the file starts no line
+function linesOf(data) {
+  const lines = new TextDecoder('utf-8').decode(data).split(/\r?\n/);
+  if (lines.length && lines.at(-1) === '') lines.pop();
+  return lines;
+}
+
+/**
+ * The lines of one file that match, added to the matches with the lines around them, each cut to
+ * the width. True when a match was left out because the result is full.
+ */
+function matchLines(lines, matcher, shown, matches, { context, width, maxResults }) {
+  for (let index = 0; index < lines.length; index++) {
+    if (!matcher.test(lines[index])) continue;
+    if (matches.length >= maxResults) return true;
+    matches.push({
+      path: shown,
+      line: index + 1,
+      text: lines[index].slice(0, width),
+      before: lines.slice(Math.max(0, index - context), index).map((t) => t.slice(0, width)),
+      after: lines.slice(index + 1, index + 1 + context).map((t) => t.slice(0, width))
+    });
+  }
+  return false;
 }
 
 /** The four file tools (five with the documents libraries) over one workspace; every path goes through resolvePath first. */
@@ -885,6 +954,27 @@ export function createFileTools(sandbox, { log = defaultLog, documents = undefin
   }
 
   /**
+   * A walked entry as the workspace shows it - its relative path, its real path and what it is - or
+   * undefined for one that is hidden, escapes the workspace, is gone, or is not a file when only
+   * files count.
+   */
+  async function exposedEntry(entry, filesOnly) {
+    const shown = relative(root, entry).split(sep).join('/');
+    if (!shown || shown.startsWith('..')) return undefined;
+    if (!sandbox.hidden && isHidden(shown)) return undefined;
+    let resolved;
+    try {
+      resolved = await realpath(entry);
+    } catch {
+      return undefined;
+    }
+    if (!insideRoot(resolved)) return undefined;
+    const info = await statOrUndefined(resolved);
+    if (!info || (filesOnly && !info.isFile())) return undefined;
+    return { shown, resolved, info };
+  }
+
+  /**
    * The entries under a directory, sorted by their workspace-relative path; hidden entries and
    * entries that escape the workspace are left out. `bounded` says the walk hit the scan bound.
    */
@@ -902,19 +992,8 @@ export function createFileTools(sandbox, { log = defaultLog, documents = undefin
         bounded = true;
         break;
       }
-      const shown = relative(root, entry).split(sep).join('/');
-      if (!shown || shown.startsWith('..')) continue;
-      if (!sandbox.hidden && isHidden(shown)) continue;
-      let resolved;
-      try {
-        resolved = await realpath(entry);
-      } catch {
-        continue;
-      }
-      if (!insideRoot(resolved)) continue;
-      const info = await statOrUndefined(resolved);
-      if (!info || (filesOnly && !info.isFile())) continue;
-      found.push({ shown, resolved, info });
+      const exposed = await exposedEntry(entry, filesOnly); // NOSONAR - sequential: the scan bound counts the entries found so far
+      if (exposed) found.push(exposed);
     }
     found.sort((a, b) => byCodeUnit(a.shown, b.shown));
     return { found, bounded };
@@ -1012,7 +1091,7 @@ export function createFileTools(sandbox, { log = defaultLog, documents = undefin
     const { base } = await directoryOf(args, FILE_LIST_ROW);
     const { found, bounded } = await walk(base, pattern || undefined, { filesOnly: false });
     const entries = found.slice(0, maxEntries).map(({ shown, info }) => {
-      const type = info.isDirectory() ? 'directory' : info.isFile() ? 'file' : 'other';
+      const type = entryType(info);
       return { path: shown, type, bytes: type === 'file' ? info.size : 0, modified: modifiedOf(info) };
     });
     const truncated = bounded || found.length > maxEntries;
@@ -1028,18 +1107,10 @@ export function createFileTools(sandbox, { log = defaultLog, documents = undefin
     const caseSensitive = flagArg(args, 'case_sensitive', { defaultValue: false });
     const context = integerArg(args, 'context', { defaultValue: 0, floor: 0, cap: CONTEXT_CAP });
     const maxResults = integerArg(args, 'max_results', { defaultValue: SEARCH_DEFAULT, floor: 1, cap: SEARCH_CAP });
-    if (!pattern) {
-      throw new AppException(400, 'pattern must not be empty');
-    }
-    let matcher;
-    try {
-      matcher = new RegExp(regex ? pattern : pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), caseSensitive ? '' : 'i');
-    } catch (e) {
-      throw new AppException(400, `pattern is not a valid regular expression (${e.message})`);
-    }
+    const matcher = searchMatcher(pattern, { regex, caseSensitive });
     const { base } = await directoryOf(args, FILE_SEARCH_ROW);
     const { found, bounded } = await walk(base, fileGlob, { filesOnly: true });
-    const width = sandbox.lineMaxChars;
+    const limits = { context, width: sandbox.lineMaxChars, maxResults };
     const matches = [];
     let searched = 0;
     let truncated = bounded;
@@ -1053,22 +1124,7 @@ export function createFileTools(sandbox, { log = defaultLog, documents = undefin
       }
       if (binaryKind(data.subarray(0, 8192)) !== undefined) continue;
       searched += 1;
-      const lines = new TextDecoder('utf-8').decode(data).split(/\r?\n/);
-      if (lines.length && lines[lines.length - 1] === '') lines.pop();
-      for (let index = 0; index < lines.length; index++) {
-        if (!matcher.test(lines[index])) continue;
-        if (matches.length >= maxResults) {
-          truncated = true;
-          break;
-        }
-        matches.push({
-          path: shown,
-          line: index + 1,
-          text: lines[index].slice(0, width),
-          before: lines.slice(Math.max(0, index - context), index).map((t) => t.slice(0, width)),
-          after: lines.slice(index + 1, index + 1 + context).map((t) => t.slice(0, width))
-        });
-      }
+      if (matchLines(linesOf(data), matcher, shown, matches, limits)) truncated = true;
       if (truncated && matches.length >= maxResults) break;
     }
     log.info(`file.search 200 ${matches.length} matches in ${searched} files${truncated ? ' (cut)' : ''}`);
@@ -1150,25 +1206,36 @@ export function documentKind(data, suffix) {
   return 'text';
 }
 
+// every page of a document, counted from 1
+function everyPage(total) {
+  return Array.from({ length: total }, (_, i) => i + 1);
+}
+
+/** One part of a page selection, `7` or `1-3`, as its first and its last page. */
+function pageSpan(part) {
+  const match = /^(\d+)(?:-(\d+))?$/.exec(part);
+  if (!match) {
+    throw new AppException(400, 'pages must be page numbers and ranges such as 1-3,7');
+  }
+  const start = Number(match[1]);
+  const end = match[2] === undefined ? start : Number(match[2]);
+  if (start < 1 || end < start) {
+    throw new AppException(400, 'pages must be page numbers and ranges such as 1-3,7, counted from 1');
+  }
+  return [start, end];
+}
+
 /** `1-3,7` to the 1-based page numbers inside the document, in order and without repeats; an empty selection means every page. */
 export function pageRange(spec, total) {
   if (total <= 0) return [];
-  if (spec === undefined || spec === null || !spec.trim()) {
-    return Array.from({ length: total }, (_, i) => i + 1);
-  }
+  // no selection, or a blank one, is every page
+  if (spec === undefined || spec === null) return everyPage(total);
+  if (!spec.trim()) return everyPage(total);
   const wanted = [];
   for (const token of spec.split(',')) {
     const part = token.trim();
     if (!part) continue;
-    const match = /^(\d+)(?:-(\d+))?$/.exec(part);
-    if (!match) {
-      throw new AppException(400, 'pages must be page numbers and ranges such as 1-3,7');
-    }
-    const start = Number(match[1]);
-    const end = match[2] === undefined ? start : Number(match[2]);
-    if (start < 1 || end < start) {
-      throw new AppException(400, 'pages must be page numbers and ranges such as 1-3,7, counted from 1');
-    }
+    const [start, end] = pageSpan(part);
     for (let number = start; number <= Math.min(end, total); number++) {
       if (!wanted.includes(number)) wanted.push(number);
     }
@@ -1196,8 +1263,8 @@ async function pdfPages(documents, data, relativePath) {
   try {
     const pages = [];
     for (let number = 1; number <= document.numPages; number++) {
-      const page = await document.getPage(number);
-      const content = await page.getTextContent();
+      const page = await document.getPage(number); // NOSONAR - sequential: one page at a time, the first failure stops
+      const content = await page.getTextContent(); // NOSONAR - sequential: one page at a time, the first failure stops
       pages.push(content.items.map((item) => (item.str ?? '') + (item.hasEOL ? '\n' : '')).join(''));
     }
     return pages;
@@ -1248,7 +1315,7 @@ const ENTITIES = {
 export function decodeEntities(text) {
   return text.replace(/&(#x[0-9a-fA-F]+|#\d+|[A-Za-z][A-Za-z0-9]*);/g, (whole, body) => {
     if (body[0] === '#') {
-      const code = body[1] === 'x' || body[1] === 'X' ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
+      const code = body[1] === 'x' || body[1] === 'X' ? Number.parseInt(body.slice(2), 16) : Number.parseInt(body.slice(1), 10);
       if (Number.isNaN(code) || code <= 0 || code > 0x10ffff) return whole;
       try {
         return String.fromCodePoint(code);
@@ -1260,7 +1327,11 @@ export function decodeEntities(text) {
   });
 }
 
-const ATTRIBUTE = /([^\s"'<>\/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+// an attribute: its name, then perhaps = and a value in double quotes, in single quotes or bare -
+// one expression, written as its two parts
+const ATTRIBUTE_NAME = /([^\s"'<>/=]+)/;
+const ATTRIBUTE_VALUE = /"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)/;
+const ATTRIBUTE = new RegExp(String.raw`${ATTRIBUTE_NAME.source}(?:\s*=\s*(?:${ATTRIBUTE_VALUE.source}))?`, 'g');
 
 function parseAttributes(text) {
   const attrs = [];
@@ -1269,6 +1340,15 @@ function parseAttributes(text) {
     attrs.push([match[1].toLowerCase(), value === undefined ? undefined : decodeEntities(value)]);
   }
   return attrs;
+}
+
+// a text without the newlines at its start and at its end - the lines in between stay as they are
+function trimNewlines(text) {
+  let start = 0;
+  let end = text.length;
+  while (start < end && text[start] === '\n') start++;
+  while (end > start && text[end - 1] === '\n') end--;
+  return text.slice(start, end);
 }
 
 function isChrome(attrs) {
@@ -1306,7 +1386,7 @@ class HtmlText {
     const text = this.current.join('');
     this.current = [];
     if (this.pre) {
-      const body = text.replace(/^\n+|\n+$/g, '');
+      const body = trimNewlines(text);
       if (body.trim()) {
         this.blocks.push(this.markdown ? '```\n' + body + '\n```' : body);
       }
@@ -1354,37 +1434,43 @@ class HtmlText {
       this.inTitle = true;
       return;
     }
+    if (this.startStructure(tag)) return;
+    this.startContent(tag, attrs);
+  }
+
+  /** A heading, a list, a list item or preformatted text opens a block and sets its mark; true when the tag was one of them. */
+  startStructure(tag) {
     if (tag in HEADINGS) {
       this.openBlock();
       this.heading = HEADINGS[tag];
-      return;
+      return true;
     }
     if (tag === 'ul' || tag === 'ol') {
       this.openBlock();
       this.listDepth += 1;
-      return;
+      return true;
     }
     if (tag === 'li') {
       this.openBlock();
       this.itemPrefix = '  '.repeat(Math.max(0, this.listDepth - 1)) + '- ';
-      return;
+      return true;
     }
     if (tag === 'pre') {
       this.openBlock();
       this.pre += 1;
-      return;
+      return true;
     }
+    return false;
+  }
+
+  /** The rest: a line break, a link, inline code and a table cell stay in the current block; any other block element opens a new one. */
+  startContent(tag, attrs) {
     if (tag === 'br') {
       this.current.push(this.pre ? '\n' : ' ');
       return;
     }
     if (tag === 'a') {
-      const href = attrs.find(([name]) => name === 'href')?.[1];
-      if (href && !/^(#|javascript:|mailto:|tel:)/i.test(href)) {
-        this.endLink();
-        this.href = this.baseUrl ? safeJoin(this.baseUrl, href) : href;
-        this.linkText = [];
-      }
+      this.startLink(attrs);
       return;
     }
     if (tag === 'code' && !this.pre) {
@@ -1396,6 +1482,16 @@ class HtmlText {
       return;
     }
     if (BLOCK_TAGS.has(tag)) this.openBlock();
+  }
+
+  /** Open a link when the element has a target a reader can follow; the link that was open is closed first. */
+  startLink(attrs) {
+    const href = attrs.find(([name]) => name === 'href')?.[1];
+    if (href && !/^(#|javascript:|mailto:|tel:)/i.test(href)) {
+      this.endLink();
+      this.href = this.baseUrl ? safeJoin(this.baseUrl, href) : href;
+      this.linkText = [];
+    }
   }
 
   endTag(tag) {
@@ -1473,6 +1569,86 @@ function safeJoin(base, href) {
   }
 }
 
+// how a tag starts: `<`, a slash when it closes an element, and the name
+const TAG_START = /^<(\/?)([A-Za-z][A-Za-z0-9:-]*)/;
+
+/**
+ * The tag a text starts with, as [the tag, its closing slash, its name, its attributes, its
+ * self-closing slash], or undefined when the text starts with none that ends inside it. A tag ends
+ * at the first `>` after its name; a slash right before that `>` closes the element itself.
+ */
+function tagAt(text) {
+  const head = TAG_START.exec(text);
+  if (!head) return undefined;
+  const [start, closing, name] = head;
+  const end = text.indexOf('>', start.length);
+  if (end < 0) return undefined;
+  const selfClosing = end > start.length && text[end - 1] === '/' ? '/' : '';
+  return [text.slice(0, end + 1), closing, name, text.slice(start.length, end - selfClosing.length), selfClosing];
+}
+
+/**
+ * Where the comment, the doctype or the processing instruction that starts at a `<` ends - the end
+ * of the document when it never closes - or undefined when the `<` starts none of them.
+ */
+function skipMarkup(html, lt) {
+  if (html.startsWith('<!--', lt)) {
+    const end = html.indexOf('-->', lt + 4);
+    return end < 0 ? html.length : end + 3;
+  }
+  if (html.startsWith('<!', lt) || html.startsWith('<?', lt)) {
+    const end = html.indexOf('>', lt);
+    return end < 0 ? html.length : end + 1;
+  }
+  return undefined;
+}
+
+/**
+ * The content of a raw-text element, which starts at an index, given to the reader whole - with its
+ * entities decoded in a title and a textarea - and the index after its closing tag, or the end of
+ * the document when it has none.
+ */
+function readRawText(html, start, tag, reader) {
+  const close = new RegExp(String.raw`</${tag}\s*>`, 'i');
+  const rest = html.slice(start);
+  const found = close.exec(rest);
+  const raw = found ? rest.slice(0, found.index) : rest;
+  reader.text(tag === 'title' || tag === 'textarea' ? decodeEntities(raw) : raw);
+  return found ? start + found.index + found[0].length : html.length;
+}
+
+/**
+ * The tag at a `<`, given to the reader - an end tag, or a start tag with its attributes, followed
+ * by its end when it closes itself and by its content when it is raw text - and the index after it.
+ * A `<` that starts no tag is text.
+ */
+function readTag(html, lt, reader) {
+  const match = tagAt(html.slice(lt, lt + 4096));
+  if (!match) {
+    reader.text('<');
+    return lt + 1;
+  }
+  const [whole, closing, rawName, attrText, selfClosing] = match;
+  const tag = rawName.toLowerCase();
+  const next = lt + whole.length;
+  if (closing) {
+    reader.endTag(tag);
+    return next;
+  }
+  const attrs = parseAttributes(attrText);
+  reader.startTag(tag, attrs);
+  if (selfClosing && !VOID_TAGS.has(tag)) {
+    reader.endTag(tag);
+    return next;
+  }
+  if (RAW_TEXT_TAGS.has(tag) && !selfClosing) {
+    const after = readRawText(html, next, tag, reader);
+    reader.endTag(tag);
+    return after;
+  }
+  return next;
+}
+
 /** Feed an HTML document to a reader: comments and doctype skipped, raw-text elements kept whole, tags with their attributes. */
 export function tokenizeHtml(html, reader) {
   let i = 0;
@@ -1484,44 +1660,7 @@ export function tokenizeHtml(html, reader) {
       break;
     }
     if (lt > i) reader.text(decodeEntities(html.slice(i, lt)));
-    if (html.startsWith('<!--', lt)) {
-      const end = html.indexOf('-->', lt + 4);
-      i = end < 0 ? n : end + 3;
-      continue;
-    }
-    if (html.startsWith('<!', lt) || html.startsWith('<?', lt)) {
-      const end = html.indexOf('>', lt);
-      i = end < 0 ? n : end + 1;
-      continue;
-    }
-    const match = /^<(\/?)([A-Za-z][A-Za-z0-9:-]*)([^>]*?)(\/?)>/.exec(html.slice(lt, lt + 4096));
-    if (!match) {
-      reader.text('<');
-      i = lt + 1;
-      continue;
-    }
-    const [whole, closing, rawName, attrText, selfClosing] = match;
-    const tag = rawName.toLowerCase();
-    i = lt + whole.length;
-    if (closing) {
-      reader.endTag(tag);
-      continue;
-    }
-    const attrs = parseAttributes(attrText);
-    reader.startTag(tag, attrs);
-    if (selfClosing && !VOID_TAGS.has(tag)) {
-      reader.endTag(tag);
-      continue;
-    }
-    if (RAW_TEXT_TAGS.has(tag) && !selfClosing) {
-      const close = new RegExp(`</${tag}\\s*>`, 'i');
-      const rest = html.slice(i);
-      const found = close.exec(rest);
-      const raw = found ? rest.slice(0, found.index) : rest;
-      reader.text(tag === 'title' || tag === 'textarea' ? decodeEntities(raw) : raw);
-      i = found ? i + found.index + found[0].length : n;
-      reader.endTag(tag);
-    }
+    i = skipMarkup(html, lt) ?? readTag(html, lt, reader);
   }
   reader.close();
 }
@@ -1542,41 +1681,57 @@ export function htmlToText(html, baseUrl = '', { markdown = false } = {}) {
 
 // --- the web, inside an allowlist -------------------------------------------------------------
 
+// a host name without the dots at its end - read from the end, so dots inside the name cost nothing
+function withoutTrailingDots(host) {
+  let end = host.length;
+  while (end > 0 && host[end - 1] === '.') end--;
+  return host.slice(0, end);
+}
+
 /**
  * docs.example.com, *.example.com, http://127.0.0.1, docs.example.com:8443: a host pattern with an
  * optional scheme and port; a path, a query or credentials are refused.
  */
 export function parseHostRules(entries) {
   const rules = [];
-  for (const entry of entries) {
-    let text = entry.trim();
-    let scheme = 'https';
-    if (text.includes('://')) {
-      [scheme, text] = [text.slice(0, text.indexOf('://')).toLowerCase(), text.slice(text.indexOf('://') + 3)];
-      if (scheme !== 'http' && scheme !== 'https') {
-        throw new ToolsError(`${WEB_ALLOW}: ${entry} - the scheme must be http or https`);
-      }
-    }
-    if (text.includes('/') || text.includes('?') || text.includes('@') || !text) {
-      throw new ToolsError(`${WEB_ALLOW}: ${entry} is not a host pattern (a host, a *.pattern, optionally with http:// or a :port)`);
-    }
-    let port;
-    let host = text;
-    if (text.startsWith('[')) {
-      const close = text.indexOf(']');
-      host = text.slice(1, close < 0 ? undefined : close);
-      const rest = close < 0 ? '' : text.slice(close + 1);
-      if (rest.startsWith(':')) port = portOf(entry, rest.slice(1));
-    } else if ((text.match(/:/g) ?? []).length === 1) {
-      [host, port] = [text.slice(0, text.indexOf(':')), portOf(entry, text.slice(text.indexOf(':') + 1))];
-    }
-    rules.push({ pattern: host.toLowerCase().replace(/\.+$/, ''), scheme, port });
-  }
+  for (const entry of entries) rules.push(hostRule(entry));
   return rules;
 }
 
+// one entry as a rule: its scheme - https unless it names one - its host pattern in lower case, and its port
+function hostRule(entry) {
+  let text = entry.trim();
+  let scheme = 'https';
+  if (text.includes('://')) {
+    [scheme, text] = [text.slice(0, text.indexOf('://')).toLowerCase(), text.slice(text.indexOf('://') + 3)];
+    if (scheme !== 'http' && scheme !== 'https') {
+      throw new ToolsError(`${WEB_ALLOW}: ${entry} - the scheme must be http or https`);
+    }
+  }
+  if (text.includes('/') || text.includes('?') || text.includes('@') || !text) {
+    throw new ToolsError(`${WEB_ALLOW}: ${entry} is not a host pattern (a host, a *.pattern, optionally with http:// or a :port)`);
+  }
+  const { host, port } = hostAndPort(entry, text);
+  return { pattern: withoutTrailingDots(host.toLowerCase()), scheme, port };
+}
+
+// the host of a pattern, and its port when it names one: [::1]:8080 for an address in brackets, host:8443 when there is one colon
+function hostAndPort(entry, text) {
+  let port;
+  let host = text;
+  if (text.startsWith('[')) {
+    const close = text.indexOf(']');
+    host = text.slice(1, close < 0 ? undefined : close);
+    const rest = close < 0 ? '' : text.slice(close + 1);
+    if (rest.startsWith(':')) port = portOf(entry, rest.slice(1));
+  } else if ((text.match(/:/g) ?? []).length === 1) {
+    [host, port] = [text.slice(0, text.indexOf(':')), portOf(entry, text.slice(text.indexOf(':') + 1))];
+  }
+  return { host, port };
+}
+
 function portOf(entry, text) {
-  const port = /^\d+$/.test(text) ? Number(text) : NaN;
+  const port = /^\d+$/.test(text) ? Number(text) : Number.NaN;
   if (Number.isNaN(port)) {
     throw new ToolsError(`${WEB_ALLOW}: ${entry} - the port must be a number`);
   }
@@ -1594,7 +1749,7 @@ export function ruleText(rule) {
 
 /** fnmatch's `*`, `?` and `[seq]` over a host name, case-sensitively on the lower-cased host. */
 function hostMatches(host, pattern) {
-  const source = pattern.replace(/[.+^${}()|\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.');
+  const source = pattern.replace(/[.+^${}()|\\]/g, String.raw`\$&`).replaceAll('*', '.*').replaceAll('?', '.');
   return new RegExp(`^${source}$`).test(host);
 }
 
@@ -1605,30 +1760,36 @@ export function addressKind(address) {
     const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(text);
     if (mapped) text = mapped[1];
   }
-  if (isIP(text) === 4) {
-    const [a, b] = text.split('.').map(Number);
-    if (a === 127) return 'loopback';
-    if (a === 169 && b === 254) return 'link-local';
-    if (a >= 224 && a <= 239) return 'multicast';
-    if (a === 0) return 'unspecified';
-    if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) return 'private';
-    if (a === 100 && b >= 64 && b <= 127) return 'private';
-    if (a >= 240) return 'reserved';
-    return undefined;
-  }
-  if (isIP(text) === 6) {
-    const groups = expandIpv6(text);
-    if (groups === undefined) return 'reserved';
-    const first = groups[0];
-    if (groups.every((g) => g === 0)) return 'unspecified';
-    if (groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1) return 'loopback';
-    if ((first & 0xffc0) === 0xfe80) return 'link-local';
-    if ((first & 0xff00) === 0xff00) return 'multicast';
-    if ((first & 0xfe00) === 0xfc00) return 'private';
-    if (first === 0x2001 && groups[1] === 0x0db8) return 'reserved';
-    return undefined;
-  }
+  if (isIP(text) === 4) return ipv4Kind(text);
+  if (isIP(text) === 6) return ipv6Kind(text);
   return 'reserved';
+}
+
+// the same for an IPv4 address, by its first two numbers
+function ipv4Kind(text) {
+  const [a, b] = text.split('.').map(Number);
+  if (a === 127) return 'loopback';
+  if (a === 169 && b === 254) return 'link-local';
+  if (a >= 224 && a <= 239) return 'multicast';
+  if (a === 0) return 'unspecified';
+  if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) return 'private';
+  if (a === 100 && b >= 64 && b <= 127) return 'private';
+  if (a >= 240) return 'reserved';
+  return undefined;
+}
+
+// the same for an IPv6 address, by its groups; an address that does not expand is reserved
+function ipv6Kind(text) {
+  const groups = expandIpv6(text);
+  if (groups === undefined) return 'reserved';
+  const first = groups[0];
+  if (groups.every((g) => g === 0)) return 'unspecified';
+  if (groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1) return 'loopback';
+  if ((first & 0xffc0) === 0xfe80) return 'link-local';
+  if ((first & 0xff00) === 0xff00) return 'multicast';
+  if ((first & 0xfe00) === 0xfc00) return 'private';
+  if (first === 0x2001 && groups[1] === 0x0db8) return 'reserved';
+  return undefined;
 }
 
 function expandIpv6(text) {
@@ -1638,8 +1799,13 @@ function expandIpv6(text) {
   const tail = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
   const missing = 8 - head.length - tail.length;
   if (missing < 0 || (halves.length === 1 && missing !== 0)) return undefined;
-  const groups = [...head, ...Array(missing).fill('0'), ...tail].map((g) => parseInt(g || '0', 16));
+  const groups = [...head, ...new Array(missing).fill('0'), ...tail].map((g) => Number.parseInt(g || '0', 16));
   return groups.some((g) => Number.isNaN(g)) ? undefined : groups;
+}
+
+// the port a URL means when it names none
+function defaultPortOf(scheme) {
+  return scheme === 'https' ? 443 : 80;
 }
 
 /** The allowlist and the limits of the web tools. */
@@ -1689,11 +1855,11 @@ export class WebSandbox {
     if (parsed.username || parsed.password) {
       throw new AppException(400, 'url must not carry credentials');
     }
-    const host = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.+$/, '');
+    const host = withoutTrailingDots(parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase());
     if (!host) {
       throw new AppException(400, 'url has no host');
     }
-    const port = parsed.port ? Number(parsed.port) : scheme === 'https' ? 443 : 80;
+    const port = parsed.port ? Number(parsed.port) : defaultPortOf(scheme);
     const { listed, allowed } = this.matches(host, scheme, port);
     if (!allowed) {
       if (listed && scheme === 'http') {
@@ -1766,7 +1932,7 @@ function isTextType(type) {
   return type.startsWith('text/') || TEXT_TYPES.has(type) || type.endsWith('+json') || type.endsWith('+xml');
 }
 
-const META_CHARSET = /<meta[^>]+charset=["']?\s*([A-Za-z0-9_.:-]+)/i;
+const META_CHARSET = /<meta[^>]+charset=["']?\s*([\w.:-]+)/i;
 
 /** The body as text: the charset of the content type, else the one a meta tag names, else UTF-8; undecodable bytes are replaced, never an error. */
 export function decodeBody(fetched) {
@@ -1860,12 +2026,22 @@ function requestOnce(target, pinned, { timeoutMs, maxBytes }) {
   });
 }
 
+/**
+ * A line of robots.txt without its comment, which runs from a `#` to the end of the line. A `#` that a
+ * line break of another kind follows - a lone carriage return, a Unicode separator - starts none.
+ */
+function withoutComment(line) {
+  const lastBreak = Math.max(line.lastIndexOf('\n'), line.lastIndexOf('\r'), line.lastIndexOf('\u2028'), line.lastIndexOf('\u2029'));
+  const hash = line.indexOf('#', lastBreak + 1);
+  return hash < 0 ? line : line.slice(0, hash);
+}
+
 /** A minimal robots.txt: the rules of the group for our token, else the `*` group; the longest matching rule wins, Allow over Disallow on a tie. */
 export function parseRobots(text) {
   const groups = [];
   let current;
   for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.replace(/#.*$/, '').trim();
+    const line = withoutComment(rawLine).trim();
     if (!line) continue;
     const colon = line.indexOf(':');
     if (colon < 0) continue;
@@ -1889,7 +2065,7 @@ export function parseRobots(text) {
       let best;
       for (const rule of group.rules) {
         if (!rule.path) continue;
-        const pattern = '^' + rule.path.split('*').map((p) => p.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*').replace(/\\\$$/, '$');
+        const pattern = '^' + rule.path.split('*').map((p) => p.replace(/[.+?^${}()|[\]\\]/g, String.raw`\$&`)).join('.*').replace(/\\\$$/, '$');
         if (!new RegExp(pattern).test(path)) continue;
         if (!best || rule.path.length > best.path.length || (rule.path.length === best.path.length && rule.allow && !best.allow)) {
           best = rule;
@@ -1903,6 +2079,28 @@ export function parseRobots(text) {
 /** Whether a link's path is inside the crawl's include: a prefix when the include starts with a slash, else anywhere in the path - a model names a section as `guides/` as often as `/guides/`. */
 function under(path, include) {
   return include.startsWith('/') ? path.startsWith(include) : path.includes(include);
+}
+
+/** The links of a page that a crawl goes on to: on its own site and inside its include, each once and without its fragment, one link deeper. */
+function followLinks(links, depth, crawl) {
+  for (const link of links) {
+    let candidate;
+    try {
+      candidate = new URL(link);
+    } catch {
+      continue;
+    }
+    const scheme = candidate.protocol.replace(/:$/, '').toLowerCase();
+    const port = candidate.port ? Number(candidate.port) : defaultPortOf(scheme);
+    if (`${scheme}://${candidate.hostname.toLowerCase()}:${port}` !== crawl.site) continue;
+    if (crawl.include && !under(candidate.pathname, crawl.include)) continue;
+    candidate.hash = '';
+    const normalized = candidate.href;
+    if (!crawl.seen.has(normalized)) {
+      crawl.seen.add(normalized);
+      crawl.queue.push([normalized, depth + 1]);
+    }
+  }
 }
 
 /** The two web tools over one allowlist. */
@@ -1980,6 +2178,46 @@ export function createWebTools(sandbox, { log = defaultLog } = {}) {
     return parseRobots(decodeBody(fetched));
   }
 
+  /**
+   * One page of a crawl, fetched after the crawl's delay: its text joins the pages, inside the page
+   * limit and what is left of the crawl's budget, and its links join the queue while the depth
+   * allows. A page that cannot be fetched or read is passed over. True when the budget is spent.
+   */
+  async function visitPage(crawl, current, depth) {
+    if (crawl.visited && sandbox.crawlDelayMs) await new Promise((r) => setTimeout(r, sandbox.crawlDelayMs));
+    let fetched;
+    try {
+      fetched = await fetch(current);
+    } catch (e) {
+      log.info(`web.crawl ${crawl.host} skipped a page (${e?.status ?? 'error'})`);
+      return false;
+    }
+    crawl.visited += 1;
+    if (fetched.status !== 200 || !(isHtmlType(fetched.contentType) || isTextType(fetched.contentType))) return false;
+    const page = decodeBody(fetched);
+    let title = '';
+    let text = page;
+    let links = [];
+    if (isHtmlType(fetched.contentType)) ({ title, text, links } = htmlToText(page, fetched.url));
+    if (text.length > sandbox.pageMaxChars) {
+      text = text.slice(0, sandbox.pageMaxChars);
+      crawl.truncated = true;
+    }
+    if (text.length > crawl.budget) {
+      text = text.slice(0, crawl.budget);
+      crawl.truncated = true;
+    }
+    crawl.budget -= text.length;
+    crawl.pages.push({ url: fetched.url, title, text, bytes: fetched.data.length });
+    if (crawl.budget <= 0) {
+      crawl.truncated = true;
+      return true;
+    }
+    if (depth >= crawl.maxDepth) return false;
+    followLinks(links, depth, crawl);
+    return false;
+  }
+
   async function webCrawl(_headers, body) {
     const args = argumentsOf(body, WEB_CRAWL_ROW);
     const url = stringArg(args, 'url');
@@ -1992,67 +2230,19 @@ export function createWebTools(sandbox, { log = defaultLog } = {}) {
     const start = sandbox.checkUrl(url);
     const site = `${start.scheme}://${start.host}:${start.port}`;
     const rules = await robots(start);
-    const queue = [[start.url, 0]];
-    const seen = new Set([start.url]);
-    const pages = [];
-    let visited = 0;
-    let truncated = false;
-    let budget = CRAWL_RESULT_MAX_CHARS;
-    while (queue.length && pages.length < maxPages) {
-      const [current, depth] = queue.shift();
+    const crawl = {
+      host: start.host, site, include, maxDepth, queue: [[start.url, 0]], seen: new Set([start.url]), pages: [],
+      visited: 0, truncated: false, budget: crawlResultMaxChars
+    };
+    while (crawl.queue.length && crawl.pages.length < maxPages) {
+      const [current, depth] = crawl.queue.shift();
       if (rules && !rules.canFetch(new URL(current).pathname)) continue;
-      if (visited && sandbox.crawlDelayMs) await new Promise((r) => setTimeout(r, sandbox.crawlDelayMs));
-      let fetched;
-      try {
-        fetched = await fetch(current);
-      } catch (e) {
-        log.info(`web.crawl ${start.host} skipped a page (${e?.status ?? 'error'})`);
-        continue;
-      }
-      visited += 1;
-      if (fetched.status !== 200 || !(isHtmlType(fetched.contentType) || isTextType(fetched.contentType))) continue;
-      const page = decodeBody(fetched);
-      let title = '';
-      let text = page;
-      let links = [];
-      if (isHtmlType(fetched.contentType)) ({ title, text, links } = htmlToText(page, fetched.url));
-      if (text.length > sandbox.pageMaxChars) {
-        text = text.slice(0, sandbox.pageMaxChars);
-        truncated = true;
-      }
-      if (text.length > budget) {
-        text = text.slice(0, budget);
-        truncated = true;
-      }
-      budget -= text.length;
-      pages.push({ url: fetched.url, title, text, bytes: fetched.data.length });
-      if (budget <= 0) {
-        truncated = true;
-        break;
-      }
-      if (depth >= maxDepth) continue;
-      for (const link of links) {
-        let candidate;
-        try {
-          candidate = new URL(link);
-        } catch {
-          continue;
-        }
-        const scheme = candidate.protocol.replace(/:$/, '').toLowerCase();
-        const port = candidate.port ? Number(candidate.port) : scheme === 'https' ? 443 : 80;
-        if (`${scheme}://${candidate.hostname.toLowerCase()}:${port}` !== site) continue;
-        if (include && !under(candidate.pathname, include)) continue;
-        candidate.hash = '';
-        const normalized = candidate.href;
-        if (!seen.has(normalized)) {
-          seen.add(normalized);
-          queue.push([normalized, depth + 1]);
-        }
-      }
+      const spent = await visitPage(crawl, current, depth);
+      if (spent) break;
     }
-    if (queue.length && pages.length >= maxPages) truncated = true;
-    log.info(`web.crawl ${start.host} 200 ${pages.length} pages, ${visited} fetched${truncated ? ' (cut)' : ''}`);
-    return { pages, visited, truncated };
+    if (crawl.queue.length && crawl.pages.length >= maxPages) crawl.truncated = true;
+    log.info(`web.crawl ${start.host} 200 ${crawl.pages.length} pages, ${crawl.visited} fetched${crawl.truncated ? ' (cut)' : ''}`);
+    return { pages: crawl.pages, visited: crawl.visited, truncated: crawl.truncated };
   }
 
   return { sandbox, fetch, webFetch, webCrawl, close: async () => undefined };
@@ -2189,6 +2379,48 @@ export function graphError(error, { timeoutMs }) {
 
 const TEMPORAL_TYPES = new Set(['Date', 'DateTime', 'LocalDateTime', 'Time', 'LocalTime', 'Duration']);
 
+// the driver's 64-bit integer: a number when it is safe as one, else its digits
+function renderInteger(value) {
+  return typeof value.inSafeRange === 'function' && !value.inSafeRange() ? value.toString() : value.toNumber();
+}
+
+// a path: its nodes and relationships in order - its start node alone when it has no segment
+function renderPath(value) {
+  const rendered = [];
+  value.segments.forEach((segment, index) => {
+    if (index === 0) rendered.push(renderValue(segment.start));
+    rendered.push(renderValue(segment.relationship), renderValue(segment.end));
+  });
+  return rendered.length ? rendered : [renderValue(value.start)];
+}
+
+// a point: its reference system and its coordinates, the third when it has one
+function renderPoint(value) {
+  const coordinates = [Number(value.x), Number(value.y)];
+  if (value.z !== undefined && value.z !== null) coordinates.push(Number(value.z));
+  return { srid: renderValue(value.srid), coordinates };
+}
+
+// an object, told by its fields: the driver's integer, a path, a relationship, a node, a point, a
+// temporal value or a date - anything else is a map
+function renderObject(value) {
+  if (typeof value.toNumber === 'function' && 'low' in value && 'high' in value) return renderInteger(value);
+  if (Array.isArray(value.segments) && 'start' in value && 'end' in value) return renderPath(value);
+  if ('type' in value && 'startNodeElementId' in value && 'elementId' in value) {
+    return {
+      id: String(value.elementId), type: String(value.type), start: String(value.startNodeElementId), end: String(value.endNodeElementId),
+      properties: renderProperties(value.properties)
+    };
+  }
+  if (Array.isArray(value.labels) && 'elementId' in value) {
+    return { id: String(value.elementId), labels: [...value.labels].map(String).sort(byCodeUnit), properties: renderProperties(value.properties) };
+  }
+  if ('srid' in value && 'x' in value && 'y' in value) return renderPoint(value);
+  if (TEMPORAL_TYPES.has(value.constructor?.name)) return value.toString();
+  if (value instanceof Date) return value.toISOString();
+  return renderProperties(value);
+}
+
 /**
  * A driver value as JSON for the model: a node {id, labels, properties}, a relationship
  * {id, type, start, end, properties}, a path as the list of its nodes and relationships in order,
@@ -2200,35 +2432,7 @@ export function renderValue(value) {
   if (typeof value !== 'object') return value;
   if (Buffer.isBuffer(value) || value instanceof Uint8Array) return Buffer.from(value).toString('base64');
   if (Array.isArray(value)) return value.map(renderValue);
-  if (typeof value.toNumber === 'function' && 'low' in value && 'high' in value) {
-    return typeof value.inSafeRange === 'function' && !value.inSafeRange() ? value.toString() : value.toNumber();
-  }
-  if (Array.isArray(value.segments) && 'start' in value && 'end' in value) {
-    const rendered = [];
-    value.segments.forEach((segment, index) => {
-      if (index === 0) rendered.push(renderValue(segment.start));
-      rendered.push(renderValue(segment.relationship));
-      rendered.push(renderValue(segment.end));
-    });
-    return rendered.length ? rendered : [renderValue(value.start)];
-  }
-  if ('type' in value && 'startNodeElementId' in value && 'elementId' in value) {
-    return {
-      id: String(value.elementId), type: String(value.type), start: String(value.startNodeElementId), end: String(value.endNodeElementId),
-      properties: renderProperties(value.properties)
-    };
-  }
-  if (Array.isArray(value.labels) && 'elementId' in value) {
-    return { id: String(value.elementId), labels: [...value.labels].map(String).sort(byCodeUnit), properties: renderProperties(value.properties) };
-  }
-  if ('srid' in value && 'x' in value && 'y' in value) {
-    const coordinates = [Number(value.x), Number(value.y)];
-    if (value.z !== undefined && value.z !== null) coordinates.push(Number(value.z));
-    return { srid: renderValue(value.srid), coordinates };
-  }
-  if (TEMPORAL_TYPES.has(value.constructor?.name)) return value.toString();
-  if (value instanceof Date) return value.toISOString();
-  return renderProperties(value);
+  return renderObject(value);
 }
 
 function renderProperties(properties) {
@@ -2255,6 +2459,23 @@ function isScalar(value) {
   return value === null || value === undefined || ['boolean', 'number', 'string'].includes(typeof value);
 }
 
+// one property: a name that is an identifier and not the tool's own, a value that is a scalar or a list of scalars
+function checkProperty(name, item, where) {
+  if (!PROPERTY_NAME.test(name)) {
+    throw new AppException(400, `${where}.properties has a name that is not an identifier: ${JSON.stringify(name)}`);
+  }
+  if (name === 'key' || name === 'source') {
+    throw new AppException(400, `${where}.properties must not set ${name} - the tool writes it`);
+  }
+  if (Array.isArray(item)) {
+    if (!item.every((element) => isScalar(element) && element !== null && element !== undefined)) {
+      throw new AppException(400, `${where}.properties.${name} must be a list of scalars`);
+    }
+  } else if (!isScalar(item)) {
+    throw new AppException(400, `${where}.properties.${name} must be a scalar or a list of scalars`);
+  }
+}
+
 /** The properties of a node or a relationship to ingest: names that are identifiers, values that are scalars or lists of scalars; key and source are the tool's. */
 function propertiesOf(value, where) {
   if (value === undefined || value === null) return {};
@@ -2263,19 +2484,7 @@ function propertiesOf(value, where) {
   }
   const checked = {};
   for (const [name, item] of Object.entries(value)) {
-    if (!PROPERTY_NAME.test(name)) {
-      throw new AppException(400, `${where}.properties has a name that is not an identifier: ${JSON.stringify(name)}`);
-    }
-    if (name === 'key' || name === 'source') {
-      throw new AppException(400, `${where}.properties must not set ${name} - the tool writes it`);
-    }
-    if (Array.isArray(item)) {
-      if (!item.every((element) => isScalar(element) && element !== null && element !== undefined)) {
-        throw new AppException(400, `${where}.properties.${name} must be a list of scalars`);
-      }
-    } else if (!isScalar(item)) {
-      throw new AppException(400, `${where}.properties.${name} must be a scalar or a list of scalars`);
-    }
+    checkProperty(name, item, where);
     if (item !== null && item !== undefined) checked[name] = item;
   }
   return checked;
@@ -2296,6 +2505,59 @@ function identifierOf(value, where) {
     throw new AppException(400, `${where} must be an identifier - letters, digits and underscore, starting with a letter`);
   }
   return value;
+}
+
+// one node of an ingest, checked and put under its label; a key names one node of a call
+function planNode(node, index, byLabel, seen) {
+  const where = `nodes[${index}]`;
+  if (!isMap(node)) {
+    throw new AppException(400, `${where} must be a map`);
+  }
+  const unknown = Object.keys(node).filter((k) => !['key', 'label', 'properties'].includes(k)).sort(byCodeUnit);
+  if (unknown.length) {
+    throw new AppException(400, `${where} does not take ${unknown.join(', ')} - a node has key, label and properties`);
+  }
+  const key = keyOf(node.key, `${where}.key`);
+  const label = identifierOf(node.label, `${where}.label`);
+  if (seen.has(key)) {
+    throw new AppException(400, `${where}.key ${JSON.stringify(key)} appears twice in this call`);
+  }
+  seen.add(key);
+  if (!byLabel.has(label)) byLabel.set(label, []);
+  byLabel.get(label).push({ key, properties: propertiesOf(node.properties, where) });
+}
+
+// one relationship of an ingest, checked and put under its type
+function planRelationship(relationship, index, byType) {
+  const where = `relationships[${index}]`;
+  if (!isMap(relationship)) {
+    throw new AppException(400, `${where} must be a map`);
+  }
+  const unknown = Object.keys(relationship).filter((k) => !['from', 'to', 'type', 'properties'].includes(k)).sort(byCodeUnit);
+  if (unknown.length) {
+    throw new AppException(400, `${where} does not take ${unknown.join(', ')} - a relationship has from, to, type and properties`);
+  }
+  const row = {
+    from: keyOf(relationship.from, `${where}.from`),
+    to: keyOf(relationship.to, `${where}.to`),
+    properties: propertiesOf(relationship.properties, where)
+  };
+  const type = identifierOf(relationship.type, `${where}.type`);
+  if (!byType.has(type)) byType.set(type, []);
+  byType.get(type).push(row);
+}
+
+// the keys the relationships start and end at, each once, in the order they appear
+function endpointKeysOf(byType) {
+  const endpointKeys = [];
+  for (const rows of byType.values()) {
+    for (const row of rows) {
+      for (const key of [row.from, row.to]) {
+        if (!endpointKeys.includes(key)) endpointKeys.push(key);
+      }
+    }
+  }
+  return endpointKeys;
 }
 
 /**
@@ -2324,51 +2586,10 @@ export function planIngest(args, { maxNodes }) {
   }
   const byLabel = new Map();
   const seen = new Set();
-  nodes.forEach((node, index) => {
-    const where = `nodes[${index}]`;
-    if (!isMap(node)) {
-      throw new AppException(400, `${where} must be a map`);
-    }
-    const unknown = Object.keys(node).filter((k) => !['key', 'label', 'properties'].includes(k)).sort(byCodeUnit);
-    if (unknown.length) {
-      throw new AppException(400, `${where} does not take ${unknown.join(', ')} - a node has key, label and properties`);
-    }
-    const key = keyOf(node.key, `${where}.key`);
-    const label = identifierOf(node.label, `${where}.label`);
-    if (seen.has(key)) {
-      throw new AppException(400, `${where}.key ${JSON.stringify(key)} appears twice in this call`);
-    }
-    seen.add(key);
-    if (!byLabel.has(label)) byLabel.set(label, []);
-    byLabel.get(label).push({ key, properties: propertiesOf(node.properties, where) });
-  });
+  nodes.forEach((node, index) => planNode(node, index, byLabel, seen));
   const byType = new Map();
-  relationships.forEach((relationship, index) => {
-    const where = `relationships[${index}]`;
-    if (!isMap(relationship)) {
-      throw new AppException(400, `${where} must be a map`);
-    }
-    const unknown = Object.keys(relationship).filter((k) => !['from', 'to', 'type', 'properties'].includes(k)).sort(byCodeUnit);
-    if (unknown.length) {
-      throw new AppException(400, `${where} does not take ${unknown.join(', ')} - a relationship has from, to, type and properties`);
-    }
-    const row = {
-      from: keyOf(relationship.from, `${where}.from`),
-      to: keyOf(relationship.to, `${where}.to`),
-      properties: propertiesOf(relationship.properties, where)
-    };
-    const type = identifierOf(relationship.type, `${where}.type`);
-    if (!byType.has(type)) byType.set(type, []);
-    byType.get(type).push(row);
-  });
-  const endpointKeys = [];
-  for (const rows of byType.values()) {
-    for (const row of rows) {
-      for (const key of [row.from, row.to]) {
-        if (!endpointKeys.includes(key)) endpointKeys.push(key);
-      }
-    }
-  }
+  relationships.forEach((relationship, index) => planRelationship(relationship, index, byType));
+  const endpointKeys = endpointKeysOf(byType);
   return { nodes: byLabel, relationships: byType, source: source ?? undefined, nodeCount: nodes.length, relationshipCount: relationships.length, endpointKeys };
 }
 
@@ -2435,7 +2656,7 @@ async function firstAvailable(tx, queries) {
   let failure;
   for (const query of queries) {
     try {
-      return await tx.run(query);
+      return await tx.run(query); // NOSONAR - sequential: the next procedure is tried only when this one is missing
     } catch (e) {
       const text = String(e?.message ?? e).toLowerCase();
       const code = String(e?.code ?? '');
@@ -2449,6 +2670,78 @@ async function firstAvailable(tx, queries) {
     }
   }
   throw failure;
+}
+
+// the schema, folded from the rows of its four queries into the labels and the relationship types
+// by name. The schema is the domain's: the ingest label is on every node and says nothing about it.
+
+function countLabels(labels, rows) {
+  for (const [label, count] of rows) {
+    if (label === INGEST_LABEL) continue;
+    labels.set(String(label), { label: String(label), count: Number(renderValue(count)), properties: [] });
+  }
+}
+
+// a label's entry - one without a count when the graph holds no node of it
+function labelEntry(labels, label) {
+  if (!labels.has(String(label))) labels.set(String(label), { label: String(label), count: 0, properties: [] });
+  return labels.get(String(label));
+}
+
+function schemaProperty(name, types) {
+  return { name: String(name), types: (types ?? []).map(String) };
+}
+
+function addNodeProperties(labels, rows) {
+  for (const [nodeLabels, name, types] of rows) {
+    for (const label of nodeLabels ?? []) {
+      if (label === INGEST_LABEL) continue;
+      const entry = labelEntry(labels, label);
+      if (name !== null && name !== undefined) entry.properties.push(schemaProperty(name, types));
+    }
+  }
+}
+
+function kindEntry(kinds, type) {
+  if (!kinds.has(type)) kinds.set(type, { type, count: 0, from: [], to: [], properties: [] });
+  return kinds.get(type);
+}
+
+// the labels at one end of a relationship type, each once
+function addEndLabels(known, labels) {
+  for (const label of labels ?? []) {
+    if (label !== INGEST_LABEL && !known.includes(String(label))) known.push(String(label));
+  }
+}
+
+function countRelationships(kinds, rows) {
+  for (const [type, fromLabels, toLabels, count] of rows) {
+    const entry = kindEntry(kinds, String(type));
+    entry.count += Number(renderValue(count));
+    addEndLabels(entry.from, fromLabels);
+    addEndLabels(entry.to, toLabels);
+  }
+}
+
+function addRelationshipProperties(kinds, rows) {
+  for (const [type, name, types] of rows) {
+    const entry = kindEntry(kinds, relationshipTypeName(type));
+    if (name !== null && name !== undefined) entry.properties.push(schemaProperty(name, types));
+  }
+}
+
+// the schema as the tool returns it: everything in the order of its name
+function sortedSchema(labels, kinds) {
+  for (const entry of labels.values()) entry.properties.sort((a, b) => byCodeUnit(a.name, b.name));
+  for (const entry of kinds.values()) {
+    entry.properties.sort((a, b) => byCodeUnit(a.name, b.name));
+    entry.from.sort(byCodeUnit);
+    entry.to.sort(byCodeUnit);
+  }
+  return {
+    labels: [...labels.keys()].sort(byCodeUnit).map((name) => labels.get(name)),
+    relationship_types: [...kinds.keys()].sort(byCodeUnit).map((name) => kinds.get(name))
+  };
 }
 
 /** The four knowledge-graph tools over one database; the backend is the driver, or a fake in the tests. */
@@ -2535,47 +2828,12 @@ export function createGraphTools(sandbox, { backend = undefined, log = defaultLo
     argumentsOf(body, GRAPH_SCHEMA_ROW);
     const result = await run(async (tx) => {
       const labels = new Map();
-      // the schema is the domain's: the ingest label is on every node and says nothing about it
-      for (const [label, count] of (await tx.run(LABEL_COUNTS_QUERY)).values) {
-        if (label === INGEST_LABEL) continue;
-        labels.set(String(label), { label: String(label), count: Number(renderValue(count)), properties: [] });
-      }
-      for (const [nodeLabels, name, types] of (await firstAvailable(tx, NODE_PROPERTIES_QUERIES)).values) {
-        for (const label of nodeLabels ?? []) {
-          if (label === INGEST_LABEL) continue;
-          if (!labels.has(String(label))) labels.set(String(label), { label: String(label), count: 0, properties: [] });
-          if (name !== null && name !== undefined) {
-            labels.get(String(label)).properties.push({ name: String(name), types: (types ?? []).map(String) });
-          }
-        }
-      }
+      countLabels(labels, (await tx.run(LABEL_COUNTS_QUERY)).values);
+      addNodeProperties(labels, (await firstAvailable(tx, NODE_PROPERTIES_QUERIES)).values);
       const kinds = new Map();
-      const kindOf = (type) => {
-        if (!kinds.has(type)) kinds.set(type, { type, count: 0, from: [], to: [], properties: [] });
-        return kinds.get(type);
-      };
-      for (const [type, fromLabels, toLabels, count] of (await tx.run(RELATIONSHIP_COUNTS_QUERY)).values) {
-        const entry = kindOf(String(type));
-        entry.count += Number(renderValue(count));
-        for (const label of fromLabels ?? []) if (label !== INGEST_LABEL && !entry.from.includes(String(label))) entry.from.push(String(label));
-        for (const label of toLabels ?? []) if (label !== INGEST_LABEL && !entry.to.includes(String(label))) entry.to.push(String(label));
-      }
-      for (const [type, name, types] of (await firstAvailable(tx, RELATIONSHIP_PROPERTIES_QUERIES)).values) {
-        const entry = kindOf(relationshipTypeName(type));
-        if (name !== null && name !== undefined) {
-          entry.properties.push({ name: String(name), types: (types ?? []).map(String) });
-        }
-      }
-      for (const entry of labels.values()) entry.properties.sort((a, b) => byCodeUnit(a.name, b.name));
-      for (const entry of kinds.values()) {
-        entry.properties.sort((a, b) => byCodeUnit(a.name, b.name));
-        entry.from.sort(byCodeUnit);
-        entry.to.sort(byCodeUnit);
-      }
-      return {
-        labels: [...labels.keys()].sort(byCodeUnit).map((name) => labels.get(name)),
-        relationship_types: [...kinds.keys()].sort(byCodeUnit).map((name) => kinds.get(name))
-      };
+      countRelationships(kinds, (await tx.run(RELATIONSHIP_COUNTS_QUERY)).values);
+      addRelationshipProperties(kinds, (await firstAvailable(tx, RELATIONSHIP_PROPERTIES_QUERIES)).values);
+      return sortedSchema(labels, kinds);
     }, { write: false });
     log.info(`graph.schema 200 ${result.labels.length} labels, ${result.relationship_types.length} relationship types`);
     return result;
@@ -2624,14 +2882,18 @@ export function createGraphTools(sandbox, { backend = undefined, log = defaultLo
     const nodeStatements = plan.nodes.size;
     await prepareIngest();
     const result = await run(async (tx) => {
-      for (const [statement, parameters] of statements.slice(0, nodeStatements)) await tx.run(statement, parameters);
+      for (const [statement, parameters] of statements.slice(0, nodeStatements)) {
+        await tx.run(statement, parameters); // NOSONAR - sequential: one transaction runs its statements in order
+      }
       if (plan.endpointKeys.length) {
         const missing = await tx.run(ENDPOINTS_QUERY, { keys: plan.endpointKeys }, { limit: 20 });
         if (missing.values.length) {
           throw new AppException(400, `relationship endpoints not found in the graph or in this call: ${missing.values.map((row) => String(row[0])).join(', ')}`);
         }
       }
-      for (const [statement, parameters] of statements.slice(nodeStatements)) await tx.run(statement, parameters);
+      for (const [statement, parameters] of statements.slice(nodeStatements)) {
+        await tx.run(statement, parameters); // NOSONAR - sequential: one transaction runs its statements in order
+      }
       return { nodes: plan.nodeCount, relationships: plan.relationshipCount };
     }, { write: true });
     log.info(`graph.ingest 200 ${result.nodes} nodes, ${result.relationships} relationships`);
@@ -2672,6 +2934,50 @@ export async function timeNow(_headers, body) {
 
 // --- the application: register what is configured, before the host listens -------------------
 
+// whether a group of tools registers under the current configuration, and why not - what describe prints
+
+async function fileToolsState(log) {
+  try {
+    const files = await loadFileSandbox({ log });
+    return files ? `registers (workspace ${files.root})` : `NOT registered (${FILE_ROOT} is not set)`;
+  } catch (e) {
+    return `NOT registered (${e.message})`;
+  }
+}
+
+function webToolsState(log) {
+  try {
+    const web = loadWebSandbox({ log });
+    return web ? `registers (${web.rules.length} allowed site pattern(s))` : `NOT registered (${WEB_ALLOW} is empty)`;
+  } catch (e) {
+    return `NOT registered (${e.message})`;
+  }
+}
+
+// the graph tools are two groups: the two that read, and the two that write behind their gate
+async function graphToolsStates(log, driver) {
+  try {
+    const graph = await loadGraphSandbox({ log, driver });
+    if (!graph) {
+      const unset = `NOT registered (${GRAPH_URI} is not set)`;
+      return { readState: unset, writeState: unset };
+    }
+    const readState = `registers (${graph.address})`;
+    return { readState, writeState: graph.write ? readState : `NOT registered (${GRAPH_WRITE} is false)` };
+  } catch (e) {
+    const refused = `NOT registered (${e.message})`;
+    return { readState: refused, writeState: refused };
+  }
+}
+
+function clockState() {
+  try {
+    return boolSetting(TIME_ENABLED, true) ? 'registers' : `NOT registered (${TIME_ENABLED} is false)`;
+  } catch (e) {
+    return `NOT registered (${e.message})`;
+  }
+}
+
 /**
  * The built-in tools of a process, wired to their dependencies: registry the function registry the
  * tools register with, log the logger, out(line) prints describe's output, and the libraries and
@@ -2697,60 +3003,80 @@ export function createAgentTools({
     if (state.graph) await state.graph.close();
   }
 
+  /** The file tools, when a workspace is configured; file.extract only with the documents libraries. */
+  async function registerFiles() {
+    const fileSandbox = await loadFileSandbox({ log });
+    if (!fileSandbox) {
+      log.info(`File tools not registered - ${FILE_ROOT} is not set`);
+      return;
+    }
+    const libraries = documents ?? (await loadDocuments());
+    state.files = createFileTools(fileSandbox, { log, documents: libraries });
+    for (const [route, handler] of [['file.read', state.files.read], ['file.write', state.files.write],
+      ['file.list', state.files.list], ['file.search', state.files.search]]) {
+      register(route, handler);
+    }
+    if (libraries) {
+      register('file.extract', state.files.extract);
+    } else {
+      log.info(`file.extract not registered - ${DOCUMENTS_EXTRA}`);
+    }
+    log.info(`File tools registered - workspace ${fileSandbox.root}`);
+  }
+
+  /** The web tools, when sites are allowed. */
+  function registerWeb() {
+    const webSandbox = loadWebSandbox({ log });
+    if (!webSandbox) {
+      log.info(`Web tools not registered - ${WEB_ALLOW} is empty`);
+      return;
+    }
+    state.web = createWebTools(webSandbox, { log });
+    register('web.fetch', state.web.webFetch);
+    register('web.crawl', state.web.webCrawl);
+    log.info(`Web tools registered - ${webSandbox.rules.length} allowed site pattern(s)${webSandbox.allowPrivate ? ', private addresses allowed' : ''}`);
+  }
+
+  /** The graph tools, when a database is configured - the two that write only behind their gate; a database that does not answer yet is logged, not fatal. */
+  async function registerGraph() {
+    const graphSandbox = await loadGraphSandbox({ log, driver });
+    if (!graphSandbox) {
+      log.info(`Graph tools not registered - ${GRAPH_URI} is not set`);
+      return;
+    }
+    state.graph = createGraphTools(graphSandbox, { log, backend: graphBackend ? graphBackend(graphSandbox) : undefined });
+    register('graph.schema', state.graph.schema);
+    register('graph.query', state.graph.query);
+    if (graphSandbox.write) {
+      register('graph.write', state.graph.write);
+      register('graph.ingest', state.graph.ingest);
+    } else {
+      log.info(`graph.write and graph.ingest not registered - ${GRAPH_WRITE} is false`);
+    }
+    try {
+      await state.graph.backend.verify();
+      log.info(`Graph tools registered - ${graphSandbox.address}${graphSandbox.write ? ', writes allowed' : ''}${graphSandbox.delete ? ', deletion allowed' : ''}`);
+    } catch (e) {
+      log.warn(`Graph tools registered - ${graphSandbox.address} does not answer yet (${e?.name ?? 'Error'}); calls fail until it does`);
+    }
+  }
+
+  /** The clock, unless it is switched off. */
+  function registerClock() {
+    if (boolSetting(TIME_ENABLED, true)) {
+      register('time.now', timeNow);
+    } else {
+      log.info(`time.now not registered - ${TIME_ENABLED} is false`);
+    }
+  }
+
   /** Read the sandboxes and register the tools - before the host listens; a configuration failure stops the application by name. */
   async function boot() {
     try {
-      const fileSandbox = await loadFileSandbox({ log });
-      if (!fileSandbox) {
-        log.info(`File tools not registered - ${FILE_ROOT} is not set`);
-      } else {
-        const libraries = documents ?? (await loadDocuments());
-        state.files = createFileTools(fileSandbox, { log, documents: libraries });
-        for (const [route, handler] of [['file.read', state.files.read], ['file.write', state.files.write],
-          ['file.list', state.files.list], ['file.search', state.files.search]]) {
-          register(route, handler);
-        }
-        if (libraries) {
-          register('file.extract', state.files.extract);
-        } else {
-          log.info(`file.extract not registered - ${DOCUMENTS_EXTRA}`);
-        }
-        log.info(`File tools registered - workspace ${fileSandbox.root}`);
-      }
-      const webSandbox = loadWebSandbox({ log });
-      if (!webSandbox) {
-        log.info(`Web tools not registered - ${WEB_ALLOW} is empty`);
-      } else {
-        state.web = createWebTools(webSandbox, { log });
-        register('web.fetch', state.web.webFetch);
-        register('web.crawl', state.web.webCrawl);
-        log.info(`Web tools registered - ${webSandbox.rules.length} allowed site pattern(s)${webSandbox.allowPrivate ? ', private addresses allowed' : ''}`);
-      }
-      const graphSandbox = await loadGraphSandbox({ log, driver });
-      if (!graphSandbox) {
-        log.info(`Graph tools not registered - ${GRAPH_URI} is not set`);
-      } else {
-        state.graph = createGraphTools(graphSandbox, { log, backend: graphBackend ? graphBackend(graphSandbox) : undefined });
-        register('graph.schema', state.graph.schema);
-        register('graph.query', state.graph.query);
-        if (graphSandbox.write) {
-          register('graph.write', state.graph.write);
-          register('graph.ingest', state.graph.ingest);
-        } else {
-          log.info(`graph.write and graph.ingest not registered - ${GRAPH_WRITE} is false`);
-        }
-        try {
-          await state.graph.backend.verify();
-          log.info(`Graph tools registered - ${graphSandbox.address}${graphSandbox.write ? ', writes allowed' : ''}${graphSandbox.delete ? ', deletion allowed' : ''}`);
-        } catch (e) {
-          log.warn(`Graph tools registered - ${graphSandbox.address} does not answer yet (${e?.name ?? 'Error'}); calls fail until it does`);
-        }
-      }
-      if (boolSetting(TIME_ENABLED, true)) {
-        register('time.now', timeNow);
-      } else {
-        log.info(`time.now not registered - ${TIME_ENABLED} is false`);
-      }
+      await registerFiles();
+      registerWeb();
+      await registerGraph();
+      registerClock();
       log.info(`Built-in tools ready - ${state.registered.join(', ') || 'none registered'}`);
     } catch (e) {
       if (e instanceof ToolsError) {
@@ -2779,39 +3105,10 @@ export function createAgentTools({
 
   /** For each route, whether it registers under the current configuration, and why not. */
   async function states() {
-    let fileState;
-    try {
-      const files = await loadFileSandbox({ log });
-      fileState = files ? `registers (workspace ${files.root})` : `NOT registered (${FILE_ROOT} is not set)`;
-    } catch (e) {
-      fileState = `NOT registered (${e.message})`;
-    }
-    let webState;
-    try {
-      const web = loadWebSandbox({ log });
-      webState = web ? `registers (${web.rules.length} allowed site pattern(s))` : `NOT registered (${WEB_ALLOW} is empty)`;
-    } catch (e) {
-      webState = `NOT registered (${e.message})`;
-    }
-    let readState;
-    let writeState;
-    try {
-      const graph = await loadGraphSandbox({ log, driver });
-      if (!graph) {
-        readState = writeState = `NOT registered (${GRAPH_URI} is not set)`;
-      } else {
-        readState = `registers (${graph.address})`;
-        writeState = graph.write ? readState : `NOT registered (${GRAPH_WRITE} is false)`;
-      }
-    } catch (e) {
-      readState = writeState = `NOT registered (${e.message})`;
-    }
-    let timeState;
-    try {
-      timeState = boolSetting(TIME_ENABLED, true) ? 'registers' : `NOT registered (${TIME_ENABLED} is false)`;
-    } catch (e) {
-      timeState = `NOT registered (${e.message})`;
-    }
+    const fileState = await fileToolsState(log);
+    const webState = webToolsState(log);
+    const { readState, writeState } = await graphToolsStates(log, driver);
+    const timeState = clockState();
     let extractState = fileState;
     if (fileState.startsWith('registers') && !(documents ?? (await loadDocuments()))) {
       extractState = `NOT registered (${DOCUMENTS_EXTRA})`;
@@ -2869,7 +3166,7 @@ if (isMain) {
   platform.onCleanup(agentTools.shutdown);
 }
 
-/** A test hook: the crawl's text budget (the module constant) may be lowered to prove the cut. */
+/** A test hook: the crawl's text budget (the module constant, until this is called) may be lowered to prove the cut. */
 export function setCrawlResultMaxChars(value) {
-  CRAWL_RESULT_MAX_CHARS = value;
+  crawlResultMaxChars = value;
 }

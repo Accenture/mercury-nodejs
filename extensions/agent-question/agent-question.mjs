@@ -97,6 +97,8 @@ export const PAGE_TITLE = 'question.page.title';
 export const MISSING_POSTGRES = 'question.store is postgres but the pg driver is not installed - npm install pg';
 const DURATION = /^(\d+)\s*(ms|s|m|h|d)?$/;
 const UNIT_MS = { ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 };
+// the slashes a base URL ends with; the lookbehind starts a match only at a run's first slash, so the scan stays linear
+const TRAILING_SLASHES = /(?<!\/)\/+$/;
 
 /** A configuration the application cannot start with - the boot fails by name. */
 export class QuestionError extends Error {}
@@ -158,7 +160,7 @@ export function loadSettings(config) {
   if (!['memory', 'postgres'].includes(store)) throw new QuestionError(`${STORE} must be memory or postgres`);
   const auth = text(config, AUTH, 'none').toLowerCase();
   if (!AUTH_MODES.includes(auth)) throw new QuestionError(`${AUTH} must be one of ${AUTH_MODES.join(', ')}`);
-  const issuer = text(config, OAUTH2_ISSUER).replace(/\/+$/, '');
+  const issuer = text(config, OAUTH2_ISSUER).replace(TRAILING_SLASHES, '');
   const jwksUrl = text(config, OAUTH2_JWKS_URL);
   const clientId = text(config, OAUTH2_CLIENT_ID);
   if (auth === 'oauth2') {
@@ -224,6 +226,17 @@ export function publicRow(row) {
   };
 }
 
+/** What a wait carries beyond an advice - its turn, its ticket, link and expiry, its calls - or an AppException(400). */
+function validateWait(event, turn) {
+  if (turn === undefined || turn === null) throw new AppException(400, 'turn is required for an approval or a question');
+  for (const name of ['ticket', 'link', 'expires_at']) {
+    if (!isText(event[name]) || !event[name]) throw new AppException(400, `${name} is required for an approval or a question`);
+  }
+  if (!Array.isArray(event.calls) || event.calls.length === 0) {
+    throw new AppException(400, 'calls must be a non-empty list for an approval or a question');
+  }
+}
+
 /** The message event the main flow sends, checked for what a channel needs - or an AppException(400). */
 export function validateEvent(event) {
   if (!isMap(event)) throw new AppException(400, 'the inbox takes the message event as a map');
@@ -235,15 +248,7 @@ export function validateEvent(event) {
   }
   const turn = event.turn;
   if (turn !== undefined && turn !== null && (!isWhole(turn) || turn < 0)) throw new AppException(400, 'turn must be a whole number >= 0');
-  if (WAIT_KINDS.includes(kind)) {
-    if (turn === undefined || turn === null) throw new AppException(400, 'turn is required for an approval or a question');
-    for (const name of ['ticket', 'link', 'expires_at']) {
-      if (!isText(event[name]) || !event[name]) throw new AppException(400, `${name} is required for an approval or a question`);
-    }
-    if (!Array.isArray(event.calls) || event.calls.length === 0) {
-      throw new AppException(400, 'calls must be a non-empty list for an approval or a question');
-    }
-  }
+  if (WAIT_KINDS.includes(kind)) validateWait(event, turn);
   for (const name of ['details', 'requested_at']) {
     if (event[name] !== undefined && event[name] !== null && !isText(event[name])) throw new AppException(400, `${name} must be text`);
   }
@@ -287,9 +292,13 @@ export class MemoryReader {
     this.turnRows = new Map();
   }
 
-  async open() {}
+  async open() {
+    // nothing to open: the rows are held in this process
+  }
 
-  async close() {}
+  async close() {
+    // nothing to close: no connection is held
+  }
 
   put(row) {
     this.rows.set(row.id, row);
@@ -562,13 +571,11 @@ export class Wakeups {
  * wake-up from the intake or a click, whichever comes first.
  */
 export class Feed {
-  constructor() {
-    this.cursor = 0;
-    this.wake = null;
-    this.pending = false;
-    this.loop = null;
-    this.stopped = false;
-  }
+  cursor = 0;
+  wake = null;
+  pending = false;
+  loop = null;
+  stopped = false;
 
   kick() {
     if (this.wake) {
@@ -610,12 +617,12 @@ export class Feed {
       }
       this.pending = false;
       if (this.stopped) break;
-      await this.pollOnce();
+      await this.pollOnce(); // NOSONAR - sequential: each poll reads from the cursor the last one moved
     }
   }
 
   start(pollMs) {
-    if (this.loop) return;
+    if (this.loop !== null) return;
     this.stopped = false;
     this.loop = this.run(pollMs);
   }
@@ -623,7 +630,7 @@ export class Feed {
   async stop() {
     this.stopped = true;
     this.kick();
-    if (this.loop) await this.loop;
+    if (this.loop !== null) await this.loop;
     this.loop = null;
   }
 
@@ -633,8 +640,8 @@ export class Feed {
 }
 
 let theReader = null;
-export let wakeups = new Wakeups();
-export let feed = new Feed();
+export let wakeups = new Wakeups(); // NOSONAR - reset() replaces it, and an importer reads the live binding
+export let feed = new Feed(); // NOSONAR - reset() replaces it, and an importer reads the live binding
 
 export function reader() {
   theReader ??= new MemoryReader();
@@ -850,8 +857,7 @@ export function keepAliveMs() {
   if (['0', '0s', '0ms', '0m'].includes(raw)) return 0;
   const match = /^(\d+)(ms|s|m)?$/.exec(raw);
   if (!match) return 30_000;
-  const unit = match[2] ?? 's';
-  return Number.parseInt(match[1], 10) * (unit === 'ms' ? 1 : unit === 'm' ? 60_000 : 1000);
+  return Number.parseInt(match[1], 10) * UNIT_MS[match[2] ?? 's'];
 }
 
 /** A changed row as the `question` event's data: serialized here, so a null stays a null. */

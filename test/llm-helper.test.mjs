@@ -25,7 +25,7 @@ import { delta, fakeBackend, FakeStream, FakeWriter, settings, silent, statusErr
 
 const VECTORS_FILE = new URL('./vectors/llm-helper-vectors.json', import.meta.url);
 // the Python twin pins the same digest: change the file in both packs or in neither
-const VECTORS_SHA256 = '7bfffbf36c52488c246f250f36afc4e8012f119fd56c93e9de1cbe93bf5988b6';
+const VECTORS_SHA256 = 'eff1bfef426d6ac815f9a14ffc8de962eeac1894cbef0015b517b61c42b20b78';
 const VECTORS = JSON.parse(readFileSync(VECTORS_FILE, 'utf8'));
 const CHAT_CASES = VECTORS.cases.filter((c) => c.route === 'llm.chat');
 const STREAM_CASES = VECTORS.cases.filter((c) => c.route === 'llm.stream');
@@ -288,6 +288,129 @@ for (const c of LOOP_CASES_ON_REDIS) {
         await client.close();
       }
     });
+}
+
+// --- the shared contract: how a number is read ----------------------------------------------
+//
+// llm-helper-vectors.json carries one list of values under "numbers", and for each what it
+// spells as a whole number, as a duration and as the pages of a PDF. Both packs must give the
+// same answer for every value: the number, or the one refusal of the field.
+
+const NUMBERS = VECTORS.numbers;
+const ABSENT = 'absent'; // what a null spells: a field left out
+const MISSING = Symbol('the field left out of the request');
+const REPLY = {
+  kind: 'message', model: 'claude-opus-5-5', stop_reason: 'end_turn', deltas: ['ok'],
+  usage: { input_tokens: 1, output_tokens: 1 }
+};
+
+/** The one refusal of a field: a 400 and the kind's shared text, naming the field. */
+const refusalOf = (kind, name, minimum) => [400,
+  NUMBERS.refusals[kind].replace('{name}', name).replace('{minimum}', String(minimum))];
+
+/** What a field answers a probe with: the number the value spells, or the field's refusal for a
+ * value that spells none and for a number below the field's minimum. */
+const spelled = (wanted, minimum, refusal) => (wanted === null || wanted < minimum ? refusal : wanted);
+
+function refusalFrom(error) {
+  assert.ok(error instanceof AppException, String(error));
+  return [error.status, error.message];
+}
+
+/** params.max_tokens as the SDK call carries it, or the refusal - then with no call. */
+async function maxTokens(value) {
+  const { helper, ledger } = helperFor({ provider: REPLY });
+  try {
+    await helper.chat({}, { prompt: 'x', params: value === MISSING ? {} : { max_tokens: value } });
+  } catch (error) {
+    assert.equal(ledger.calls.length, 0, 'a refused request must not reach the provider');
+    return refusalFrom(error);
+  }
+  return ledger.calls[0].params.max_tokens;
+}
+
+/** The setting llm.max.retries as the SDK call's options carry it, or the refusal. */
+async function maxRetries(value) {
+  const { helper, ledger } = helperFor({ provider: REPLY, config: { 'llm.max.retries': value } });
+  try {
+    await helper.chat({}, { prompt: 'x' });
+  } catch (error) {
+    assert.equal(ledger.calls.length, 0, 'a refused request must not reach the provider');
+    return refusalFrom(error);
+  }
+  return ledger.calls[0].options.maxRetries;
+}
+
+/** A first loop turn that carries the duration: what the stored record then holds - the seconds
+ * it lives for ttl, its retention for retention - or the refusal, then with no call and no
+ * record. */
+async function durationTurn(field, value) {
+  const store = new MemoryStore({ clock: () => 0 }); // a clock at zero: the expiry is the seconds to live
+  const { helper, ledger } = loopHelper(TURN, { store: async () => store });
+  let reply;
+  try {
+    reply = await helper.chat({}, { prompt: 'x', tools: [TOOL], ...(value === MISSING ? {} : { [field]: value }) });
+  } catch (error) {
+    assert.equal(ledger.calls.length, 0, 'a refused turn must not reach the provider');
+    assert.equal(store.records.size, 0, 'a refused turn stores nothing');
+    return refusalFrom(error);
+  }
+  const [expiry, , record] = store.records.get(reply.conversation);
+  return field === 'ttl' ? expiry : recordFrom(record).retention;
+}
+
+/** attachments[0].pages as the request check reads it: the ranges, null for the whole document,
+ * or the refusal. */
+function pagesRead(value) {
+  const { helper } = helperFor({});
+  const entry = value === MISSING ? { path: 'form.pdf' } : { path: 'form.pdf', pages: value };
+  try {
+    return helper.prepare({ prompt: 'x', attachments: [entry] }, { streaming: false }).attachments[0].pages ?? null;
+  } catch (error) {
+    return refusalFrom(error);
+  }
+}
+
+for (const probe of NUMBERS.probes) {
+  // params.max_tokens (minimum 1) and, for a string, the setting llm.max.retries (minimum 0)
+  test(`a whole number is read as the python twin reads it: ${probe.name}`, async () => {
+    const answer = await maxTokens(probe.value);
+    if (probe.whole === ABSENT) {
+      assert.deepEqual(answer, await maxTokens(MISSING));
+      return;
+    }
+    assert.deepEqual(answer, spelled(probe.whole, 1, refusalOf('whole', 'params.max_tokens', 1)));
+    if (typeof probe.value === 'string') {
+      const setting = await maxRetries(probe.value);
+      assert.deepEqual(setting, spelled(probe.whole, 0, refusalOf('whole', 'llm.max.retries', 0)));
+    }
+  });
+}
+
+for (const [field, minimum] of [['ttl', 1], ['retention', 0]]) {
+  for (const probe of NUMBERS.probes) {
+    // the ttl (minimum 1) and the retention (minimum 0) of a first loop turn
+    test(`a duration is read as the python twin reads it: ${field} ${probe.name}`, async () => {
+      const answer = await durationTurn(field, probe.value);
+      if (probe.duration === ABSENT) {
+        assert.deepEqual(answer, await durationTurn(field, MISSING));
+        return;
+      }
+      assert.deepEqual(answer, spelled(probe.duration, minimum, refusalOf('duration', field, minimum)));
+    });
+  }
+}
+
+for (const probe of NUMBERS.probes) {
+  // attachments[0].pages, whose shape the request check decides before any file is read
+  test(`pages are read as the python twin reads them: ${probe.name}`, () => {
+    const answer = pagesRead(probe.value);
+    if (probe.pages === ABSENT) {
+      assert.deepEqual(answer, pagesRead(MISSING));
+      return;
+    }
+    assert.deepEqual(answer, probe.pages ?? refusalOf('pages', 'attachments[0].pages', 1));
+  });
 }
 
 // --- the loop turn: what a vector cannot pin -----------------------------------------------

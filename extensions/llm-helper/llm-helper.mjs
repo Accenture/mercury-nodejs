@@ -86,6 +86,17 @@ const CREDENTIAL_ERROR = 'Could not resolve authentication method';
 // the AWS credential chain's own error when it resolves nothing (while the Bedrock SDK signs)
 const AWS_CREDENTIAL_ERROR = 'CredentialsProviderError';
 
+// --- how a number is read: the same in both packs -------------------------------------------
+// the white space ignored around a number, and anywhere in pages: the characters JavaScript's
+// trim() and Python's str.strip() both take for white space, so neither pack accepts a character
+// the other refuses
+const SPACE = String.raw`[\t-\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]`;
+const SPACES = new RegExp(`${SPACE}+`, 'g');
+// the digits 0 to 9 and no other: \d here, where the Python twin asks for them by flag. A number is at
+// most Number.MAX_SAFE_INTEGER (2**53 - 1), the largest whole number both packs hold exactly: above
+// it this pack's numbers round, and the twins would read two different numbers from one request
+const WHOLE = new RegExp(String.raw`^${SPACE}*(\d+)${SPACE}*$`);
+
 // --- the loop contract's defaults and limits (RFC-0011) -----------------------------------
 // a request that carries tools is one turn of an agent loop; the other loop fields need tools
 export const LOOP_FIELDS = ['conversation', 'turn', 'results', 'ttl', 'retention'];
@@ -95,7 +106,7 @@ export const TOOL_KEYS = ['name', 'description', 'input_schema', 'strict'];
 // loop's catalog to an API-safe name, never advertised
 const TOOL_NAME = /^[a-zA-Z0-9_-]{1,128}$/;
 const CONVERSATION_ID = /^[0-9a-f]{32}$/;
-const DURATION = /^(\d+)([smhd]?)$/;
+const DURATION = new RegExp(String.raw`^${SPACE}*(\d+)([smhd]?)${SPACE}*$`);
 const DURATION_SECONDS = { '': 1, s: 1, m: 60, h: 3600, d: 86400 };
 export const DEFAULT_TRANSCRIPT_TTL = '7d';
 export const DEFAULT_TRANSCRIPT_RETENTION = '0';
@@ -171,14 +182,30 @@ function byCodeUnit(a, b) {
   return a > b ? 1 : 0;
 }
 
+/** What a number is read from: a string as written, or the digits of a JSON number with a whole
+ * value - an integer, which is all this pack sees of a float such as 16000.0. Undefined for
+ * anything else: a boolean, a fraction, a number beyond Number.MAX_SAFE_INTEGER. */
+function numberText(value) {
+  if (typeof value === 'string') {
+    return value;
+  }
+  return typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : undefined;
+}
+
+/** The whole number a run of ASCII digits spells, or undefined above Number.MAX_SAFE_INTEGER. */
+function whole(digits) {
+  const number = Number(digits);
+  return Number.isSafeInteger(number) ? number : undefined;
+}
+
 /** A whole number from a JSON number or a config string, or a 400 naming the field. */
 function wholeNumber(name, value, minimum) {
-  const valid = (typeof value === 'number' && Number.isInteger(value))
-    || (typeof value === 'string' && /^\d+$/.test(value.trim()));
-  if (!valid || Number(value) < minimum) {
+  const match = WHOLE.exec(numberText(value) ?? '');
+  const number = match ? whole(match[1]) : undefined;
+  if (number === undefined || number < minimum) {
     throw new AppException(400, `${name} must be a whole number >= ${minimum}`);
   }
-  return Number(value);
+  return number;
 }
 
 // --- provider failures as the portable error contract ----------------------------------
@@ -1038,12 +1065,7 @@ function schemaOf(body, streaming) {
  * mapping may carry a page number as a number. Whether a page exists is the document's to say,
  * when it is read. */
 function pagesOf(index, raw) {
-  let text;
-  if (typeof raw === 'string') {
-    text = raw.replace(/\s+/g, '');
-  } else if (typeof raw === 'number' && Number.isInteger(raw)) {
-    text = String(raw);
-  }
+  const text = numberText(raw)?.replace(SPACES, '');
   const malformed = () => new AppException(400,
     `attachments[${index}].pages must name pages from 1, such as 13 or 1-3,7`);
   if (text === undefined || !PAGES.test(text)) {
@@ -1052,9 +1074,9 @@ function pagesOf(index, raw) {
   const ranges = [];
   for (const part of text.split(',')) {
     const [first, last] = part.split('-');
-    const low = Number(first);
-    const high = Number(last ?? first);
-    if (low < 1 || high < low) {
+    const low = whole(first);
+    const high = whole(last ?? first);
+    if (low === undefined || high === undefined || low < 1 || high < low) {
       throw malformed();
     }
     if (ranges.some(([heldLow, heldHigh]) => low <= heldHigh && heldLow <= high)) {
@@ -1125,15 +1147,10 @@ function resultsOf(raw) {
 
 /** Seconds from a whole number or a duration such as 30m, 12h or 2d, or a 400 naming it. */
 function durationOf(name, value, minimum) {
-  let text;
-  if (typeof value === 'string') {
-    text = value.trim();
-  } else if (typeof value === 'number' && Number.isInteger(value)) {
-    text = String(value);
-  }
-  const match = text === undefined ? null : DURATION.exec(text);
-  const seconds = match ? Number(match[1]) * DURATION_SECONDS[match[2]] : -1;
-  if (seconds < minimum) {
+  const match = DURATION.exec(numberText(value) ?? '');
+  const count = match ? whole(match[1]) : undefined;
+  const seconds = count === undefined ? -1 : count * DURATION_SECONDS[match[2]];
+  if (!Number.isSafeInteger(seconds) || seconds < minimum) {
     throw new AppException(400, `${name} must be a duration such as 30m, 12h or 2d (seconds, s, m, h, d) `
       + `>= ${minimum}`);
   }
@@ -2240,14 +2257,18 @@ export function createLlmHelper({
   let auditStoreOpened; // the store the boot built, closed at shutdown
 
   /** Start the audit when llm.transcript.audit is configured: register transcript.audit with one
-   * instance, open the store and start the sweep. A driver that is not installed stops the
-   * application by name (a deployment error); a database that does not answer is logged, and the
-   * sweep repairs what the outage defers. */
+   * instance, open the store and start the sweep. A driver that is not installed, and a grace or a
+   * retention that is not a duration, stops the application by name (a deployment error); a
+   * database that does not answer is logged, and the sweep repairs what the outage defers. */
   async function auditBoot() {
     if (!auditConfigured()) {
       return;
     }
     try {
+      // read here, not first on a turn's save or in the audit function, where a malformed one
+      // would surface after the model was called
+      auditGraceS();
+      auditRetentionS();
       auditStoreOpened = await audit();
     } catch (error) {
       log.error(`transcript audit store cannot start - ${error.message}`);

@@ -102,6 +102,8 @@ const UNIT_MS = { ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 };
 const DURATION_RULE = 'a duration such as 30m, 12h or 2d (seconds, s, m, h, d)';
 // the base64url alphabet without padding - a ticket part outside it is malformed, never decoded leniently
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
+// the slashes a base URL ends with; the lookbehind starts a match only at a run's first slash, so the scan stays linear
+const TRAILING_SLASHES = /(?<!\/)\/+$/;
 
 /** A configuration the extension cannot start with - the boot fails by name. */
 export class AskError extends Error {}
@@ -125,6 +127,12 @@ export class ReplyError extends Error {
 const isMap = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
 const isText = (value) => typeof value === 'string';
 const isWhole = (value) => typeof value === 'number' && Number.isInteger(value);
+
+/** The order sort() takes by default, written out: by UTF-16 code unit, never by locale - a ticket's payload is signed in it. */
+function byCodeUnit(a, b) {
+  if (a < b) return -1;
+  return a > b ? 1 : 0;
+}
 
 // --- durations and times ----------------------------------------------------------------------
 
@@ -164,23 +172,25 @@ function flag(config, key, defaultValue) {
 function names(value) {
   if (value === undefined || value === null) return [];
   const items = Array.isArray(value) ? value : String(value).split(',');
-  return items.map((item) => String(item).trim()).filter((item) => item);
+  return items.map((item) => String(item).trim()).filter(Boolean);
 }
 
-/** A mapping from a YAML list of {keyName, valueName} maps or a comma-separated key=value text. */
-function pairs(value, keyName, valueName, setting) {
+/** The mapping a YAML list of {keyName, valueName} maps gives. */
+function pairsOfList(items, keyName, valueName, setting) {
   const result = {};
-  if (value === undefined || value === null) return result;
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      if (!isMap(item) || !item[keyName] || !item[valueName]) {
-        throw new AskError(`${setting} entries need ${keyName} and ${valueName}`);
-      }
-      result[String(item[keyName]).trim()] = String(item[valueName]).trim();
+  for (const item of items) {
+    if (!isMap(item) || !item[keyName] || !item[valueName]) {
+      throw new AskError(`${setting} entries need ${keyName} and ${valueName}`);
     }
-    return result;
+    result[String(item[keyName]).trim()] = String(item[valueName]).trim();
   }
-  for (const part of String(value).split(',')) {
+  return result;
+}
+
+/** The mapping a comma-separated key=value text gives (a -D override). */
+function pairsOfText(given, keyName, valueName, setting) {
+  const result = {};
+  for (const part of given.split(',')) {
     if (!part.trim()) continue;
     const at = part.indexOf('=');
     const key = at < 0 ? '' : part.slice(0, at).trim();
@@ -189,6 +199,13 @@ function pairs(value, keyName, valueName, setting) {
     result[key] = target;
   }
   return result;
+}
+
+/** A mapping from a YAML list of {keyName, valueName} maps or a comma-separated key=value text. */
+function pairs(value, keyName, valueName, setting) {
+  if (value === undefined || value === null) return {};
+  if (Array.isArray(value)) return pairsOfList(value, keyName, valueName, setting);
+  return pairsOfText(String(value), keyName, valueName, setting);
 }
 
 function timeout(config, key, defaultValue) {
@@ -235,8 +252,8 @@ export function loadSettings(config) {
   const enabled = flag(config, ENABLED, true);
   const currentKey = text(config, TICKET_KEY);
   // the current key signs; the previous one only verifies, so it never stands in for the current
-  const keys = [currentKey, text(config, PREVIOUS_KEY)].filter((k) => k).map((k) => Buffer.from(k, 'utf8'));
-  const replyUrl = text(config, REPLY_URL).replace(/\/+$/, '');
+  const keys = [currentKey, text(config, PREVIOUS_KEY)].filter(Boolean).map((k) => Buffer.from(k, 'utf8'));
+  const replyUrl = text(config, REPLY_URL).replace(TRAILING_SLASHES, '');
   const auth = text(config, REPLY_AUTH, 'none').toLowerCase();
   const audit = text(config, AUDIT, 'memory').toLowerCase();
   const postgresTimeoutMs = whole(config, `${AUDIT_POSTGRES_PREFIX}timeout.ms`, 5000, 1);
@@ -248,7 +265,7 @@ export function loadSettings(config) {
     keys,
     replyUrl,
     auth,
-    oauth2Issuer: text(config, OAUTH2_ISSUER).replace(/\/+$/, ''),
+    oauth2Issuer: text(config, OAUTH2_ISSUER).replace(TRAILING_SLASHES, ''),
     oauth2Audience: text(config, OAUTH2_AUDIENCE),
     oauth2JwksUrl: text(config, OAUTH2_JWKS_URL),
     oauth2ClientId: text(config, OAUTH2_CLIENT_ID),
@@ -303,7 +320,8 @@ const b64u = (buffer) => Buffer.from(buffer).toString('base64url');
 export function canonicalJson(value) {
   if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
   if (isMap(value)) {
-    return `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(',')}}`;
+    const members = Object.keys(value).sort(byCodeUnit).map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`);
+    return `{${members.join(',')}}`;
   }
   return JSON.stringify(value);
 }
@@ -318,7 +336,7 @@ export function issueTicket(payload, key) {
 
 function payloadIsValid(payload) {
   if (!isMap(payload)) return false;
-  const keys = Object.keys(payload).sort().join(',');
+  const keys = Object.keys(payload).sort(byCodeUnit).join(',');
   if (keys !== 'c,e,g,k,t') return false;
   return isText(payload.g) && payload.g.length > 0 && isText(payload.c) && payload.c.length > 0
     && isWhole(payload.t) && payload.t >= 0 && WAIT_KINDS.includes(payload.k) && isWhole(payload.e);
@@ -435,7 +453,7 @@ export function buildEvent(message, key, replyUrl) {
     const ticket = issueTicket(ticketPayload(message, expiresAt), key);
     event.expires_at = isoUtc(expiresAt);
     event.ticket = ticket;
-    event.link = `${replyUrl.replace(/\/+$/, '')}/ask/${ticket}`;
+    event.link = `${replyUrl.replace(TRAILING_SLASHES, '')}/ask/${ticket}`;
   }
   return event;
 }
@@ -453,23 +471,26 @@ export function readviceRequest(payload, graphs) {
   return { url: entryOf(payload, graphs), headers: { [CORRELATION_HEADER]: String(payload.c) }, body: { turn: payload.t } };
 }
 
+/** One decision - {id, approved, note?} or {id, answer} - checked in a fixed order and copied, or a ReplyError(400). */
+function validateDecision(decision) {
+  if (!isMap(decision) || !isText(decision.id) || !decision.id) throw new ReplyError(400, 'each decision needs the id of its call');
+  const hasApproved = 'approved' in decision;
+  const hasAnswer = 'answer' in decision;
+  if (hasApproved && hasAnswer) throw new ReplyError(400, 'each decision carries approved (with an optional note) or answer, not both');
+  if (!hasApproved && !hasAnswer) throw new ReplyError(400, 'each decision carries approved (with an optional note) or answer');
+  if (hasApproved && typeof decision.approved !== 'boolean') throw new ReplyError(400, 'approved must be true or false');
+  if ('note' in decision && decision.note !== null && !isText(decision.note)) throw new ReplyError(400, 'note must be text');
+  if (hasAnswer && 'note' in decision) throw new ReplyError(400, "a question's decision carries an answer and no note");
+  return { ...decision };
+}
+
 /** The person's decisions, one per waiting call - {id, approved, note?} or {id, answer} - or a ReplyError(400). */
 export function validateDecisions(decisions) {
   if (!Array.isArray(decisions) || decisions.length === 0) {
     throw new ReplyError(400, 'decisions must be a non-empty list, one per waiting call');
   }
   const result = [];
-  for (const decision of decisions) {
-    if (!isMap(decision) || !isText(decision.id) || !decision.id) throw new ReplyError(400, 'each decision needs the id of its call');
-    const hasApproved = 'approved' in decision;
-    const hasAnswer = 'answer' in decision;
-    if (hasApproved && hasAnswer) throw new ReplyError(400, 'each decision carries approved (with an optional note) or answer, not both');
-    if (!hasApproved && !hasAnswer) throw new ReplyError(400, 'each decision carries approved (with an optional note) or answer');
-    if (hasApproved && typeof decision.approved !== 'boolean') throw new ReplyError(400, 'approved must be true or false');
-    if ('note' in decision && decision.note !== null && !isText(decision.note)) throw new ReplyError(400, 'note must be text');
-    if (hasAnswer && 'note' in decision) throw new ReplyError(400, "a question's decision carries an answer and no note");
-    result.push({ ...decision });
-  }
+  for (const decision of decisions) result.push(validateDecision(decision));
   return result;
 }
 
@@ -571,9 +592,13 @@ export class MemoryQuestionStore {
     this.seq = 0;
   }
 
-  async open() {}
+  async open() {
+    // nothing to open: the rows are held in this process
+  }
 
-  async close() {}
+  async close() {
+    // nothing to close: the rows go with the process
+  }
 
   bump() {
     this.seq += 1;
@@ -610,7 +635,7 @@ export class MemoryQuestionStore {
 
   async expire(now) {
     const changed = [];
-    for (const row of [...this.rows.values()]) {
+    for (const row of this.rows.values()) {
       if (row.state === 'open' && WAIT_KINDS.includes(row.kind) && row.expires_at && row.expires_at < now) {
         const updated = { ...row, seq: this.bump(), state: 'expired', updated_at: now };
         this.rows.set(updated.id, updated);
@@ -908,7 +933,7 @@ export async function askHealth(headers) {
     }
     return {
       service: ROUTE, href: 'http://127.0.0.1', enabled: config.enabled, channels: [...config.channels],
-      graphs: Object.keys(config.graphs).sort(), reply_url: config.replyUrl, auth: config.auth,
+      graphs: Object.keys(config.graphs).sort(byCodeUnit), reply_url: config.replyUrl, auth: config.auth,
       audit: questionStore().name, rows
     };
   }
@@ -1211,7 +1236,8 @@ const notice = (status, title, message) => htmlReply(status, page(title, `<p>${e
  * is rendered, so its characters are base64url and dots.
  */
 export function shellPage(ticket, payload) {
-  const constants = `const TICKET = ${JSON.stringify(ticket)}; const WAIT = ${JSON.stringify(`${SHOW_PREFIX}${ticket}${WAIT_SUFFIX}`)}; `
+  const waitPath = `${SHOW_PREFIX}${ticket}${WAIT_SUFFIX}`;
+  const constants = `const TICKET = ${JSON.stringify(ticket)}; const WAIT = ${JSON.stringify(waitPath)}; `
     + `const REPLY = ${JSON.stringify(REPLY_PATH)}; const CONFIG = ${JSON.stringify(CONFIG_PATH)};`;
   const body = '<div id="wait"><p class="meta">Loading the wait...</p></div>\n<div id="outcome"></div>';
   const kind = String(payload.k);

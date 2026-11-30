@@ -421,6 +421,27 @@
     write after that is dropped as any write after `close()`. Beside it, `connected` (above) asks the question
     before a write.
 
+12. **Code quality: the findings of a local SonarQube round (2026-11-29) on this release's code, with no behaviour
+    change** - in lockstep with the Python pack. The 29 functions above the cognitive-complexity threshold of 15 are
+    split along their natural seams, every check in the order it ran and with the message it wrote, so the shared
+    vector files pass unchanged: in the built-in agent tools the glob walk, the file search, the page ranges, the
+    HTML reader's start tag and tokenizer, the host rules, the address ranges, the crawl, the value renderer, the
+    ingest plan, the schema, the boot and `describe`'s states; in REST automation the stages of a request (its
+    trace, its body, its request model), an interceptor's reply, a stream's head and segments, a built-in's wait and
+    headers, the static-content filter, an entry's service and methods and the response mapping;
+    `AsyncHttpRequest.toMap`; the attachments loader; the ask-person and agent-question validators. The 21 functions
+    of the LLM helper that use nothing of the helper they were nested in are functions of the module. Five
+    expressions whose time could grow with the square of their input are linear and answer the same on every input:
+    the trailing slashes of a base URL (ask-person, agent-question) and, in the agent tools, the trailing dots of a
+    host name, the newlines around preformatted text, a robots.txt comment and the tag at a `<`. The sorts of
+    ask-person take the explicit code-unit comparator the other extensions use, so a ticket's canonical JSON is byte
+    for byte what it was. The idiom findings are taken where they mean the same (`Number.parseInt`, `String.raw`,
+    `replaceAll`, `toReversed`, `.at()`, an optional chain, class fields). A finding kept on purpose says why on its
+    line (`// NOSONAR - ...`): an `await` that is sequential by design - a running total, the statements of one
+    transaction, a paced scan, a cursor - the helper's JSON form of a content block, and the two bindings `reset()`
+    replaces in agent-question. **Upgrade note:** none - `CRAWL_RESULT_MAX_CHARS` of the agent tools is a constant
+    now; its test hook `setCrawlResultMaxChars` works as before.
+
 ### Documentation
 
 1. **The documentation site gains the REST Automation guide, and the references follow, in lockstep with the Python

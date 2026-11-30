@@ -210,6 +210,20 @@ async function pdfOf(index, data, pages, library) {
   }
 }
 
+/** What an image must pass to go as it is, or a 400 that names the rule: it has no pages, and
+ * base64-encoded, as the provider counts it, it is within the backend's limit. */
+function checkImage(index, spec, kind, data, imageMaxEncoded) {
+  const where = `attachments[${index}]`;
+  if (spec.pages !== undefined) {
+    throw refuse(400, `${where}.pages needs a PDF - the file is ${kind}`);
+  }
+  const encoded = 4 * Math.floor((data.length + 2) / 3);
+  if (encoded > imageMaxEncoded) {
+    throw refuse(400, `${where}: an image of ${encoded} bytes base64-encoded - the backend's `
+      + `limit is ${imageMaxEncoded}`);
+  }
+}
+
 /**
  * Read the files: the blocks the model gets, the references the audit keeps - the path, the kind,
  * the size and the SHA-256 of the source file as it was read, never its bytes - and the bytes
@@ -224,11 +238,11 @@ export async function loadAttachments({ specs, root, maxBytes, imageMaxEncoded, 
     `attachments: more than ${maxBytes} bytes of files - ${ATTACHMENTS_MAX_BYTES} (${maxBytes})`);
   for (const [index, spec] of specs.entries()) {
     const where = `attachments[${index}]`;
-    const { file, size } = await attachmentFile(root, index, spec.path);
+    const { file, size } = await attachmentFile(root, index, spec.path); // NOSONAR - sequential: in list order
     if (total + size > maxBytes) {
       throw over();
     }
-    const data = await readUpTo(file, maxBytes - total + 1);
+    const data = await readUpTo(file, maxBytes - total + 1); // NOSONAR - sequential: one running total
     total += data.length;
     if (total > maxBytes) {
       throw over();
@@ -246,16 +260,9 @@ export async function loadAttachments({ specs, root, maxBytes, imageMaxEncoded, 
     });
     let sent = data;
     if (kind === PDF_MEDIA_TYPE) {
-      sent = await pdfOf(index, data, spec.pages, library);
+      sent = await pdfOf(index, data, spec.pages, library); // NOSONAR - sequential: in list order
     } else {
-      if (spec.pages !== undefined) {
-        throw refuse(400, `${where}.pages needs a PDF - the file is ${kind}`);
-      }
-      const encoded = 4 * Math.floor((data.length + 2) / 3);
-      if (encoded > imageMaxEncoded) {
-        throw refuse(400, `${where}: an image of ${encoded} bytes base64-encoded - the backend's `
-          + `limit is ${imageMaxEncoded}`);
-      }
+      checkImage(index, spec, kind, data, imageMaxEncoded);
     }
     blocks.push({
       type: kind === PDF_MEDIA_TYPE ? 'document' : 'image',

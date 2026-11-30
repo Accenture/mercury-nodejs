@@ -467,7 +467,8 @@ export class MemoryStore {
   /** The conversations whose audited mark is below their turn count - the sweep's work. */
   async unaudited() {
     const lagging = [];
-    for (const conversation of [...this.records.keys()]) {
+    // live() may drop the record being visited, which a Map's iterator allows
+    for (const conversation of this.records.keys()) {
       const entry = this.live(conversation);
       if (entry !== undefined && entry[3] < entry[1]) {
         lagging.push(conversation);
@@ -590,7 +591,7 @@ export class RedisStore {
         if (!CONVERSATION_ID.test(conversation)) {
           continue;
         }
-        const [turn, audited] = await this.client.hmGet(key, ['turn', 'audited']);
+        const [turn, audited] = await this.client.hmGet(key, ['turn', 'audited']); // NOSONAR - sequential: a paced scan
         if (turn !== null && turn !== undefined && Number(audited ?? 0) < Number(turn)) {
           lagging.push(conversation);
         }
@@ -666,7 +667,7 @@ const storeFailure = (error) => new AppException(503,
 
 /** A content block as JSON, the way the SDK sends a returned block back: its enumerable fields
  * (the SDK keeps its tool-input buffer out of them). Stored, and later sent, exactly so. */
-export const blockOf = (block) => JSON.parse(JSON.stringify(block));
+export const blockOf = (block) => JSON.parse(JSON.stringify(block)); // NOSONAR - the JSON form by contract, not a clone
 
 // --- the transcript audit store (RFC-0012) --------------------------------------------------
 //
@@ -808,7 +809,7 @@ export class PostgresAuditStore {
       await client.query('BEGIN');
       await client.query(SQL_UPSERT_CONVERSATION, conversationParams(conversation));
       for (const row of turns) {
-        await client.query(SQL_INSERT_TURN, turnParams(row));
+        await client.query(SQL_INSERT_TURN, turnParams(row)); // NOSONAR - sequential: the statements of one transaction
       }
       await client.query(SQL_TOTALS, [key, key]);
       await client.query('COMMIT');
@@ -880,7 +881,10 @@ export function defaultAudit(prop, options = {}) {
 
 let localPostOffice;
 /** A local send over the in-process bus: no endpoint, the caller's trace inherited. */
-const localSend = (route, body) => (localPostOffice ??= new PostOffice()).send(route, body);
+const localSend = (route, body) => {
+  localPostOffice ??= new PostOffice();
+  return localPostOffice.send(route, body);
+};
 
 /** An ISO-8601 UTC stamp moved by seconds (the conversation row's expires_at). */
 export const plusSeconds = (stamp, seconds) => new Date(Date.parse(stamp) + seconds * 1000).toISOString();
@@ -963,17 +967,422 @@ export function auditFailure(error) {
 /** A tool's output or error as tool_result text; JSON is written compactly, keys in order. */
 const resultText = (value) => (typeof value === 'string' ? value : JSON.stringify(value));
 
+// --- what the helper calls that needs none of its dependencies ---------------------------
+//
+// The checks of a request and of a loop turn, the plan of an SDK call, the verdict on a reply, the
+// record a turn or a single call leaves and the deadline over a piece of work. None of them reads
+// a setting, a store, a log or anything else the helper is given, so they are functions of the
+// module and not of the helper below.
+
+function paramsOf(body) {
+  if (body.params !== undefined && body.params !== null && !isMap(body.params)) {
+    throw new AppException(400, 'params must be a map');
+  }
+  const params = { ...body.params };
+  const unknown = Object.keys(params).filter((key) => !PARAMS.includes(key)).sort(byCodeUnit);
+  if (unknown.length) {
+    throw new AppException(400,
+      `unsupported params: ${unknown.join(', ')} - supported: ${PARAMS.join(', ')}`);
+  }
+  return params;
+}
+
+function turnsOf(body) {
+  if (!Array.isArray(body.messages) || !body.messages.length) {
+    return [{ role: 'user', content: String(body.prompt) }];
+  }
+  return body.messages.map((turn, index) => {
+    if (!isMap(turn) || !ROLES.includes(turn.role)) {
+      throw new AppException(400, `messages[${index}].role must be one of: ${ROLES.join(', ')}`);
+    }
+    if (typeof turn.content !== 'string' || !turn.content) {
+      throw new AppException(400, `messages[${index}].content must be a non-empty string`);
+    }
+    return { role: turn.role, content: turn.content };
+  });
+}
+
+function systemOf(body) {
+  if (body.system !== undefined && body.system !== null && typeof body.system !== 'string') {
+    throw new AppException(400, 'system must be a string');
+  }
+  return body.system || undefined;
+}
+
+function stopSequencesOf(params) {
+  const stops = params.stop_sequences;
+  if (stops === undefined || stops === null) {
+    return undefined;
+  }
+  if (!Array.isArray(stops) || !stops.every((stop) => typeof stop === 'string')) {
+    throw new AppException(400, 'params.stop_sequences must be a list of strings');
+  }
+  return stops.length ? stops : undefined;
+}
+
+function schemaOf(body, streaming) {
+  if (body.schema === undefined || body.schema === null) {
+    return undefined;
+  }
+  if (streaming) {
+    throw new AppException(400, 'schema is not part of the streaming contract - use llm.chat');
+  }
+  if (!isMap(body.schema)) {
+    throw new AppException(400, 'schema must be a JSON schema map');
+  }
+  // a closed schema is what a bounded verdict wants
+  return { additionalProperties: false, ...body.schema };
+}
+
+/** The pages of a PDF to send, as ranges in the order named, with the text as written. A
+ * mapping may carry a page number as a number. Whether a page exists is the document's to say,
+ * when it is read. */
+function pagesOf(index, raw) {
+  let text;
+  if (typeof raw === 'string') {
+    text = raw.replace(/\s+/g, '');
+  } else if (typeof raw === 'number' && Number.isInteger(raw)) {
+    text = String(raw);
+  }
+  const malformed = () => new AppException(400,
+    `attachments[${index}].pages must name pages from 1, such as 13 or 1-3,7`);
+  if (text === undefined || !PAGES.test(text)) {
+    throw malformed();
+  }
+  const ranges = [];
+  for (const part of text.split(',')) {
+    const [first, last] = part.split('-');
+    const low = Number(first);
+    const high = Number(last ?? first);
+    if (low < 1 || high < low) {
+      throw malformed();
+    }
+    if (ranges.some(([heldLow, heldHigh]) => low <= heldHigh && heldLow <= high)) {
+      throw new AppException(400, `attachments[${index}].pages names a page twice`);
+    }
+    ranges.push([low, high]);
+  }
+  return { pages: ranges, pagesText: text };
+}
+
+/** One attachment: a path, or a map with a path and the pages of a PDF. */
+function attachmentOf(index, entry) {
+  let named = entry;
+  let pages;
+  if (isMap(entry)) {
+    const unknown = Object.keys(entry).filter((key) => !ATTACHMENT_KEYS.includes(key)).sort(byCodeUnit);
+    if (unknown.length) {
+      throw new AppException(400, `attachments[${index}]: unsupported keys: ${unknown.join(', ')} - `
+        + `supported: ${ATTACHMENT_KEYS.join(', ')}`);
+    }
+    named = entry.path;
+    pages = entry.pages;
+  } else if (typeof entry !== 'string') {
+    throw new AppException(400, `attachments[${index}] must be a path or {path, pages}`);
+  }
+  if (typeof named !== 'string' || !named.trim()) {
+    throw new AppException(400, `attachments[${index}].path must be a path inside ${ATTACHMENTS_ROOT}`);
+  }
+  return pages === undefined || pages === null ? { path: named } : { path: named, ...pagesOf(index, pages) };
+}
+
+function conversationOf(raw) {
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
+  if (typeof raw !== 'string' || !CONVERSATION_ID.test(raw)) {
+    throw new AppException(400, 'conversation must be the reference a previous turn returned');
+  }
+  return raw;
+}
+
+/** The answers to the previous turn's calls: {id, output} or {id, error}. */
+function resultsOf(raw) {
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
+  if (!Array.isArray(raw)) {
+    throw new AppException(400, 'results must be a list of {id, output} or {id, error}');
+  }
+  raw.forEach((result, index) => {
+    if (!isMap(result)) {
+      throw new AppException(400, `results[${index}] must be a map`);
+    }
+    const unknown = Object.keys(result).filter((key) => !['id', 'output', 'error'].includes(key)).sort(byCodeUnit);
+    if (unknown.length) {
+      throw new AppException(400,
+        `results[${index}]: unsupported keys: ${unknown.join(', ')} - supported: id, output, error`);
+    }
+    if (typeof result.id !== 'string' || !result.id) {
+      throw new AppException(400, `results[${index}].id must be a call id`);
+    }
+    if (Object.hasOwn(result, 'output') === Object.hasOwn(result, 'error')) {
+      throw new AppException(400, `results[${index}] must carry either output or error`);
+    }
+  });
+  return raw;
+}
+
+/** Seconds from a whole number or a duration such as 30m, 12h or 2d, or a 400 naming it. */
+function durationOf(name, value, minimum) {
+  let text;
+  if (typeof value === 'string') {
+    text = value.trim();
+  } else if (typeof value === 'number' && Number.isInteger(value)) {
+    text = String(value);
+  }
+  const match = text === undefined ? null : DURATION.exec(text);
+  const seconds = match ? Number(match[1]) * DURATION_SECONDS[match[2]] : -1;
+  if (seconds < minimum) {
+    throw new AppException(400, `${name} must be a duration such as 30m, 12h or 2d (seconds, s, m, h, d) `
+      + `>= ${minimum}`);
+  }
+  return seconds;
+}
+
+/** The SDK call for a request: the messages namespace, its params and request options.
+ * llm.chat gets a deadline for the whole call (an abort signal); llm.stream does not. */
+function plan(request, provider, { deadline }) {
+  const params = {
+    model: provider.providerModel(request.model),
+    max_tokens: request.maxTokens,
+    messages: request.messages
+  };
+  if (request.system) {
+    params.system = request.system;
+  }
+  if (request.tools !== undefined) {
+    // a loop turn: tools and system render first and stay the same across turns, so one
+    // marker caches them and the top-level one caches the conversation as it grows. No
+    // stored block is ever marked - the transcript is sent back exactly as it was returned
+    params.tools = request.tools;
+    params.cache_control = { ...CACHE_CONTROL };
+    if (request.system) {
+      params.system = [{ type: 'text', text: request.system, cache_control: { ...CACHE_CONTROL } }];
+    }
+  }
+  const output = {};
+  if (request.schema !== undefined) {
+    output.format = { type: 'json_schema', schema: request.schema };
+  }
+  if (request.effort) {
+    output.effort = request.effort;
+  }
+  if (Object.keys(output).length) {
+    params.output_config = output;
+  }
+  if (request.stopSequences) {
+    params.stop_sequences = request.stopSequences;
+  }
+  const options = { timeout: request.timeoutMs, maxRetries: request.maxRetries };
+  if (deadline) {
+    // true: the whole allowance; a number: what the reading of the attachments left of it
+    options.signal = AbortSignal.timeout(deadline === true ? request.timeoutMs : deadline);
+  }
+  // never on a loop turn: the record pins the model at the first turn, and a fallback would move
+  // the conversation to another model whose replay rules edit the history
+  const fallbacks = request.fallbacks && request.tools === undefined && provider.supportsFallbacks
+    && FALLBACK_MODEL_PREFIXES.some((prefix) => request.model.startsWith(prefix));
+  if (fallbacks) {
+    return { namespace: 'beta.messages', options,
+      params: { ...params, betas: [FALLBACKS_BETA], fallbacks: 'default' } };
+  }
+  return { namespace: 'messages', params, options };
+}
+
+/** The parsed JSON for a schema request (undefined otherwise), or a 422 when the reply is
+ * refused, empty, or cut off before it could be used. */
+function judge(request, done, hasContent) {
+  if (done.stopReason === 'refusal' && (request.schema !== undefined || !hasContent)) {
+    const category = done.refusal?.category;
+    throw new AppException(422, 'LLM refused the request - stop_reason=refusal'
+      + (category ? `, category=${category}` : ''));
+  }
+  if (!hasContent) {
+    const hint = done.stopReason === 'max_tokens'
+      ? ' (raise params.max_tokens or lower params.effort)' : '';
+    throw new AppException(422, `LLM reply is empty - stop_reason=${done.stopReason}, `
+      + `output_tokens=${done.outputTokens}${hint}`);
+  }
+  if (request.schema === undefined) {
+    return undefined;
+  }
+  try {
+    return JSON.parse(done.text);
+  } catch {
+    const hint = done.stopReason === 'max_tokens'
+      ? ' (the reply was cut off - raise params.max_tokens)' : '';
+    throw new AppException(422, 'LLM reply is not valid JSON for the requested schema - '
+      + `stop_reason=${done.stopReason}${hint}`);
+  }
+}
+
+/** The append check: the record exists, is open, holds the turn the loop expects, and keeps
+ * its model. */
+function checkTurn(conversation, record, loop, body) {
+  if (record === undefined) {
+    throw new AppException(404, `conversation ${conversation} not found - it ended or expired`);
+  }
+  if (record.closed) {
+    throw new AppException(409, `conversation ${conversation} has ended - start a new one`);
+  }
+  if (record.turn !== loop.turn) {
+    throw new AppException(409, `conversation ${conversation} holds turn ${record.turn}, not ${loop.turn} - `
+      + 'a stale or duplicated turn');
+  }
+  const model = isMap(body.params) ? body.params.model : undefined;
+  if (model !== undefined && model !== null && String(model) !== record.model) {
+    throw new AppException(400, `conversation ${conversation} is pinned to model ${record.model}`);
+  }
+  return record;
+}
+
+/** The one user message that answers the last turn's calls, in call order. */
+function toolResults(pending, results) {
+  if (results === undefined) {
+    throw new AppException(400, `results required - the conversation waits for ${pending.length} tool result(s)`);
+  }
+  const byId = new Map();
+  for (const result of results) {
+    if (byId.has(result.id)) {
+      throw new AppException(400, `results: duplicate id '${result.id}'`);
+    }
+    if (!pending.includes(result.id)) {
+      throw new AppException(400,
+        `results: unknown id '${result.id}' - the conversation waits for: ${pending.join(', ')}`);
+    }
+    byId.set(result.id, result);
+  }
+  const missing = pending.filter((id) => !byId.has(id));
+  if (missing.length) {
+    throw new AppException(400, `results: missing id(s): ${missing.join(', ')}`);
+  }
+  const content = pending.map((id) => {
+    const result = byId.get(id);
+    return Object.hasOwn(result, 'error')
+      ? { type: 'tool_result', tool_use_id: id, content: resultText(result.error), is_error: true }
+      : { type: 'tool_result', tool_use_id: id, content: resultText(result.output) };
+  });
+  return { role: 'user', content };
+}
+
+/** The reply's outcome for the turn's stop reason: done, tool_use, refusal or cap. A cut-off
+ * turn returns no calls, so none of its truncated calls can run. */
+function loopOutcome(request, done) {
+  const stop = done.stopReason;
+  if (stop === 'tool_use') {
+    const calls = done.content.filter((block) => block.type === 'tool_use')
+      .map((block) => ({ id: block.id, name: block.name, input: block.input }));
+    if (!calls.length) {
+      throw new AppException(502, 'LLM stop_reason=tool_use carried no tool call');
+    }
+    return { status: 'tool_use', calls };
+  }
+  if (DONE_STOPS.has(stop)) {
+    const data = judge(request, done, done.text !== '');
+    return request.schema !== undefined ? { status: 'done', data } : { status: 'done', text: done.text };
+  }
+  if (stop === 'refusal') {
+    return { status: 'refusal', refusal: { category: done.refusal?.category ?? null } };
+  }
+  if (stop in CAPS) {
+    return { status: 'cap', cap: CAPS[stop] };
+  }
+  throw new AppException(502, `LLM stop_reason=${stop} is not part of the loop contract`);
+}
+
+/** The business correlation id of the transaction: the trace context's, which the host fills
+ * from the engine-managed tag at delivery, else the read-only header view of the same value. */
+function correlationId(headers) {
+  return getTrace()?.myCorrelationId || headers.my_correlation_id || null;
+}
+
+/** A new conversation's record: the model pinned, the first turn's messages, and what the audit
+ * rows need (record version 2) - the correlation id, the graph and the node the engines' loop
+ * sends as headers (null when a caller sends none), the system prompt and the catalog once. */
+function firstRecord(request, loop, headers) {
+  return transcript({
+    model: request.model,
+    messages: [...request.messages],
+    turn: 0,
+    pending: [],
+    correlation_id: correlationId(headers),
+    graph_id: headers[GRAPH_ID_HEADER] || null,
+    node: headers[NODE_HEADER] || null,
+    system: request.system ?? null,
+    tools: loop.tools
+  });
+}
+
+/** The facts of one turn, saved in the record inside the compare-and-set: the identity from
+ * the trace context, the model call's UTC bounds, its outcome and usage, and where the turn's
+ * request and response sit in the messages ([first request message, response]). */
+function turnFacts(turn, status, done, [startedAt, endedAt], headers, indexes) {
+  const info = getTrace();
+  return {
+    turn,
+    trace_id: info?.traceId ?? null,
+    trace_path: info?.tracePath ?? null,
+    correlation_id: correlationId(headers),
+    started_at: startedAt,
+    ended_at: endedAt,
+    status,
+    stop_reason: done.stopReason,
+    request_id: done.requestId ?? null,
+    usage: {
+      input_tokens: done.inputTokens,
+      output_tokens: done.outputTokens,
+      cache_creation_input_tokens: done.cacheCreationInputTokens,
+      cache_read_input_tokens: done.cacheReadInputTokens
+    },
+    messages: indexes
+  };
+}
+
+/** A single call's status by the loop's table: a refusal, a reply cut off at a limit, else
+ * done - the model's outcome, whatever the caller then received; the provider's own word stays
+ * in stop_reason. */
+function singleStatus(stopReason) {
+  if (stopReason === 'refusal') {
+    return 'refusal';
+  }
+  return Object.hasOwn(CAPS, stopReason) ? 'cap' : 'done';
+}
+
+/** The closed record of a single call: the messages as sent and the assistant's content blocks
+ * as returned, the model that answered (a server-side fallback may have), no tools - which a
+ * loop's record never lacks, so the audit row tells the two apart - and the one turn's facts.
+ * Retention zero: the check deletes the record once the audit holds the turn. */
+function singleRecord(headers, request, done, bounds) {
+  const messages = request.messages.map((turn) => ({ ...turn }));
+  return transcript({
+    model: done.model,
+    messages: [...messages, { role: 'assistant', content: done.content }],
+    turn: 1,
+    pending: [],
+    closed: true,
+    correlation_id: correlationId(headers),
+    graph_id: headers[GRAPH_ID_HEADER] || null,
+    node: headers[NODE_HEADER] || null,
+    system: request.system ?? null,
+    turns: [turnFacts(1, singleStatus(done.stopReason), done, bounds, headers, [0, messages.length])]
+  });
+}
+
+/** A piece of work under the call's deadline: at the deadline the caller has its 408, whatever
+ * the work is still doing. */
+function withinDeadline(work, timeoutMs) {
+  let timer;
+  const late = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => reject(new AppException(408, `LLM request timed out after ${timeoutMs} ms`)),
+      timeoutMs);
+  });
+  work.catch(() => {}); // a read that ends after the deadline has nobody waiting for it
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
+}
+
 // --- the helper ------------------------------------------------------------------------
 
-/**
- * The functions, wired to their dependencies: prop(key, default) reads a setting, backend()
- * returns the backend, store() the transcript store, audit() the transcript audit store,
- * send(route, body) a local drop-n-forget event, registry the function registry the audit
- * function joins at boot, newConversationId() a loop's reference, writer(event) the stream writer,
- * log the logger and trace(key, value) the trace annotation; loadAttachments(request) reads the
- * files a call names (in a worker thread) and pdfLibrary names the library that cuts a PDF. Tests
- * inject fakes.
- */
 /**
  * The uploaded name as a safe suffix of the saved name: the base name only, hidden-entry dots
  * stripped (the attachments rules would refuse them), every other character an underscore, at most
@@ -984,6 +1393,15 @@ export function safeName(filename) {
   return base.replace(SAFE_NAME, '_').replace(/^\.+/, '').slice(0, 80);
 }
 
+/**
+ * The functions, wired to their dependencies: prop(key, default) reads a setting, backend()
+ * returns the backend, store() the transcript store, audit() the transcript audit store,
+ * send(route, body) a local drop-n-forget event, registry the function registry the audit
+ * function joins at boot, newConversationId() a loop's reference, writer(event) the stream writer,
+ * log the logger and trace(key, value) the trace annotation; loadAttachments(request) reads the
+ * files a call names (in a worker thread) and pdfLibrary names the library that cuts a PDF. Tests
+ * inject fakes.
+ */
 export function createLlmHelper({
   prop = (key, fallback) => appConfig().getProperty(key, fallback),
   backend = defaultBackend((key, fallback) => appConfig().getProperty(key, fallback)),
@@ -1003,47 +1421,12 @@ export function createLlmHelper({
 
   // -- the request: validated in a fixed order, the same as the Python twin -------------
 
-  function paramsOf(body) {
-    if (body.params !== undefined && body.params !== null && !isMap(body.params)) {
-      throw new AppException(400, 'params must be a map');
-    }
-    const params = { ...body.params };
-    const unknown = Object.keys(params).filter((key) => !PARAMS.includes(key)).sort(byCodeUnit);
-    if (unknown.length) {
-      throw new AppException(400,
-        `unsupported params: ${unknown.join(', ')} - supported: ${PARAMS.join(', ')}`);
-    }
-    return params;
-  }
-
   function checkProvider(params) {
     const provider = String(setting(params, 'provider', 'llm.provider', DEFAULT_PROVIDER)).toLowerCase();
     if (!PROVIDERS.includes(provider)) {
       throw new AppException(400,
         `unknown LLM provider '${provider}' - this helper serves: ${PROVIDERS.join(', ')}`);
     }
-  }
-
-  function turnsOf(body) {
-    if (!Array.isArray(body.messages) || !body.messages.length) {
-      return [{ role: 'user', content: String(body.prompt) }];
-    }
-    return body.messages.map((turn, index) => {
-      if (!isMap(turn) || !ROLES.includes(turn.role)) {
-        throw new AppException(400, `messages[${index}].role must be one of: ${ROLES.join(', ')}`);
-      }
-      if (typeof turn.content !== 'string' || !turn.content) {
-        throw new AppException(400, `messages[${index}].content must be a non-empty string`);
-      }
-      return { role: turn.role, content: turn.content };
-    });
-  }
-
-  function systemOf(body) {
-    if (body.system !== undefined && body.system !== null && typeof body.system !== 'string') {
-      throw new AppException(400, 'system must be a string');
-    }
-    return body.system || undefined;
   }
 
   function effortOf(params) {
@@ -1056,83 +1439,6 @@ export function createLlmHelper({
       throw new AppException(400, `params.effort must be one of: ${EFFORTS.join(', ')}`);
     }
     return level;
-  }
-
-  function stopSequencesOf(params) {
-    const stops = params.stop_sequences;
-    if (stops === undefined || stops === null) {
-      return undefined;
-    }
-    if (!Array.isArray(stops) || !stops.every((stop) => typeof stop === 'string')) {
-      throw new AppException(400, 'params.stop_sequences must be a list of strings');
-    }
-    return stops.length ? stops : undefined;
-  }
-
-  function schemaOf(body, streaming) {
-    if (body.schema === undefined || body.schema === null) {
-      return undefined;
-    }
-    if (streaming) {
-      throw new AppException(400, 'schema is not part of the streaming contract - use llm.chat');
-    }
-    if (!isMap(body.schema)) {
-      throw new AppException(400, 'schema must be a JSON schema map');
-    }
-    // a closed schema is what a bounded verdict wants
-    return { additionalProperties: false, ...body.schema };
-  }
-
-  /** The pages of a PDF to send, as ranges in the order named, with the text as written. A
-   * mapping may carry a page number as a number. Whether a page exists is the document's to say,
-   * when it is read. */
-  function pagesOf(index, raw) {
-    let text;
-    if (typeof raw === 'string') {
-      text = raw.replace(/\s+/g, '');
-    } else if (typeof raw === 'number' && Number.isInteger(raw)) {
-      text = String(raw);
-    }
-    const malformed = () => new AppException(400,
-      `attachments[${index}].pages must name pages from 1, such as 13 or 1-3,7`);
-    if (text === undefined || !PAGES.test(text)) {
-      throw malformed();
-    }
-    const ranges = [];
-    for (const part of text.split(',')) {
-      const [first, last] = part.split('-');
-      const low = Number(first);
-      const high = Number(last ?? first);
-      if (low < 1 || high < low) {
-        throw malformed();
-      }
-      if (ranges.some(([heldLow, heldHigh]) => low <= heldHigh && heldLow <= high)) {
-        throw new AppException(400, `attachments[${index}].pages names a page twice`);
-      }
-      ranges.push([low, high]);
-    }
-    return { pages: ranges, pagesText: text };
-  }
-
-  /** One attachment: a path, or a map with a path and the pages of a PDF. */
-  function attachmentOf(index, entry) {
-    let named = entry;
-    let pages;
-    if (isMap(entry)) {
-      const unknown = Object.keys(entry).filter((key) => !ATTACHMENT_KEYS.includes(key)).sort(byCodeUnit);
-      if (unknown.length) {
-        throw new AppException(400, `attachments[${index}]: unsupported keys: ${unknown.join(', ')} - `
-          + `supported: ${ATTACHMENT_KEYS.join(', ')}`);
-      }
-      named = entry.path;
-      pages = entry.pages;
-    } else if (typeof entry !== 'string') {
-      throw new AppException(400, `attachments[${index}] must be a path or {path, pages}`);
-    }
-    if (typeof named !== 'string' || !named.trim()) {
-      throw new AppException(400, `attachments[${index}].path must be a path inside ${ATTACHMENTS_ROOT}`);
-    }
-    return pages === undefined || pages === null ? { path: named } : { path: named, ...pagesOf(index, pages) };
   }
 
   /** The files a single call names (RFC-0016): the shape only. The files themselves are read by
@@ -1240,60 +1546,6 @@ export function createLlmHelper({
     });
   }
 
-  function conversationOf(raw) {
-    if (raw === undefined || raw === null) {
-      return undefined;
-    }
-    if (typeof raw !== 'string' || !CONVERSATION_ID.test(raw)) {
-      throw new AppException(400, 'conversation must be the reference a previous turn returned');
-    }
-    return raw;
-  }
-
-  /** The answers to the previous turn's calls: {id, output} or {id, error}. */
-  function resultsOf(raw) {
-    if (raw === undefined || raw === null) {
-      return undefined;
-    }
-    if (!Array.isArray(raw)) {
-      throw new AppException(400, 'results must be a list of {id, output} or {id, error}');
-    }
-    raw.forEach((result, index) => {
-      if (!isMap(result)) {
-        throw new AppException(400, `results[${index}] must be a map`);
-      }
-      const unknown = Object.keys(result).filter((key) => !['id', 'output', 'error'].includes(key)).sort(byCodeUnit);
-      if (unknown.length) {
-        throw new AppException(400,
-          `results[${index}]: unsupported keys: ${unknown.join(', ')} - supported: id, output, error`);
-      }
-      if (typeof result.id !== 'string' || !result.id) {
-        throw new AppException(400, `results[${index}].id must be a call id`);
-      }
-      if (Object.hasOwn(result, 'output') === Object.hasOwn(result, 'error')) {
-        throw new AppException(400, `results[${index}] must carry either output or error`);
-      }
-    });
-    return raw;
-  }
-
-  /** Seconds from a whole number or a duration such as 30m, 12h or 2d, or a 400 naming it. */
-  function durationOf(name, value, minimum) {
-    let text;
-    if (typeof value === 'string') {
-      text = value.trim();
-    } else if (typeof value === 'number' && Number.isInteger(value)) {
-      text = String(value);
-    }
-    const match = text === undefined ? null : DURATION.exec(text);
-    const seconds = match ? Number(match[1]) * DURATION_SECONDS[match[2]] : -1;
-    if (seconds < minimum) {
-      throw new AppException(400, `${name} must be a duration such as 30m, 12h or 2d (seconds, s, m, h, d) `
-        + `>= ${minimum}`);
-    }
-    return seconds;
-  }
-
   /** Validate the loop fields of a turn, or throw AppException(400): tools, conversation, turn,
    * results, ttl, retention, then what a first turn and a later turn may carry. */
   function prepareLoop(body) {
@@ -1328,56 +1580,6 @@ export function createLlmHelper({
   }
 
   // -- one provider call, shared by both routes -----------------------------------------
-
-  /** The SDK call for a request: the messages namespace, its params and request options.
-   * llm.chat gets a deadline for the whole call (an abort signal); llm.stream does not. */
-  function plan(request, provider, { deadline }) {
-    const params = {
-      model: provider.providerModel(request.model),
-      max_tokens: request.maxTokens,
-      messages: request.messages
-    };
-    if (request.system) {
-      params.system = request.system;
-    }
-    if (request.tools !== undefined) {
-      // a loop turn: tools and system render first and stay the same across turns, so one
-      // marker caches them and the top-level one caches the conversation as it grows. No
-      // stored block is ever marked - the transcript is sent back exactly as it was returned
-      params.tools = request.tools;
-      params.cache_control = { ...CACHE_CONTROL };
-      if (request.system) {
-        params.system = [{ type: 'text', text: request.system, cache_control: { ...CACHE_CONTROL } }];
-      }
-    }
-    const output = {};
-    if (request.schema !== undefined) {
-      output.format = { type: 'json_schema', schema: request.schema };
-    }
-    if (request.effort) {
-      output.effort = request.effort;
-    }
-    if (Object.keys(output).length) {
-      params.output_config = output;
-    }
-    if (request.stopSequences) {
-      params.stop_sequences = request.stopSequences;
-    }
-    const options = { timeout: request.timeoutMs, maxRetries: request.maxRetries };
-    if (deadline) {
-      // true: the whole allowance; a number: what the reading of the attachments left of it
-      options.signal = AbortSignal.timeout(deadline === true ? request.timeoutMs : deadline);
-    }
-    // never on a loop turn: the record pins the model at the first turn, and a fallback would move
-    // the conversation to another model whose replay rules edit the history
-    const fallbacks = request.fallbacks && request.tools === undefined && provider.supportsFallbacks
-      && FALLBACK_MODEL_PREFIXES.some((prefix) => request.model.startsWith(prefix));
-    if (fallbacks) {
-      return { namespace: 'beta.messages', options,
-        params: { ...params, betas: [FALLBACKS_BETA], fallbacks: 'default' } };
-    }
-    return { namespace: 'messages', params, options };
-  }
 
   const refusalOf = (details) => (details
     ? { category: details.category ?? null, explanation: details.explanation ?? null }
@@ -1417,33 +1619,6 @@ export function createLlmHelper({
 
   // -- outcomes: a reply with nothing usable is an error, never an empty success --------
 
-  /** The parsed JSON for a schema request (undefined otherwise), or a 422 when the reply is
-   * refused, empty, or cut off before it could be used. */
-  function judge(request, done, hasContent) {
-    if (done.stopReason === 'refusal' && (request.schema !== undefined || !hasContent)) {
-      const category = done.refusal?.category;
-      throw new AppException(422, 'LLM refused the request - stop_reason=refusal'
-        + (category ? `, category=${category}` : ''));
-    }
-    if (!hasContent) {
-      const hint = done.stopReason === 'max_tokens'
-        ? ' (raise params.max_tokens or lower params.effort)' : '';
-      throw new AppException(422, `LLM reply is empty - stop_reason=${done.stopReason}, `
-        + `output_tokens=${done.outputTokens}${hint}`);
-    }
-    if (request.schema === undefined) {
-      return undefined;
-    }
-    try {
-      return JSON.parse(done.text);
-    } catch {
-      const hint = done.stopReason === 'max_tokens'
-        ? ' (the reply was cut off - raise params.max_tokens)' : '';
-      throw new AppException(422, 'LLM reply is not valid JSON for the requested schema - '
-        + `stop_reason=${done.stopReason}${hint}`);
-    }
-  }
-
   /** Usage rides the trace record, so telemetry shows what a call cost (never its text). */
   function annotateUsage(done) {
     trace('llm_model', done.model);
@@ -1464,80 +1639,6 @@ export function createLlmHelper({
 
   // -- one loop turn --------------------------------------------------------------------
 
-  /** The append check: the record exists, is open, holds the turn the loop expects, and keeps
-   * its model. */
-  function checkTurn(conversation, record, loop, body) {
-    if (record === undefined) {
-      throw new AppException(404, `conversation ${conversation} not found - it ended or expired`);
-    }
-    if (record.closed) {
-      throw new AppException(409, `conversation ${conversation} has ended - start a new one`);
-    }
-    if (record.turn !== loop.turn) {
-      throw new AppException(409, `conversation ${conversation} holds turn ${record.turn}, not ${loop.turn} - `
-        + 'a stale or duplicated turn');
-    }
-    const model = isMap(body.params) ? body.params.model : undefined;
-    if (model !== undefined && model !== null && String(model) !== record.model) {
-      throw new AppException(400, `conversation ${conversation} is pinned to model ${record.model}`);
-    }
-    return record;
-  }
-
-  /** The one user message that answers the last turn's calls, in call order. */
-  function toolResults(pending, results) {
-    if (results === undefined) {
-      throw new AppException(400, `results required - the conversation waits for ${pending.length} tool result(s)`);
-    }
-    const byId = new Map();
-    for (const result of results) {
-      if (byId.has(result.id)) {
-        throw new AppException(400, `results: duplicate id '${result.id}'`);
-      }
-      if (!pending.includes(result.id)) {
-        throw new AppException(400,
-          `results: unknown id '${result.id}' - the conversation waits for: ${pending.join(', ')}`);
-      }
-      byId.set(result.id, result);
-    }
-    const missing = pending.filter((id) => !byId.has(id));
-    if (missing.length) {
-      throw new AppException(400, `results: missing id(s): ${missing.join(', ')}`);
-    }
-    const content = pending.map((id) => {
-      const result = byId.get(id);
-      return Object.hasOwn(result, 'error')
-        ? { type: 'tool_result', tool_use_id: id, content: resultText(result.error), is_error: true }
-        : { type: 'tool_result', tool_use_id: id, content: resultText(result.output) };
-    });
-    return { role: 'user', content };
-  }
-
-  /** The reply's outcome for the turn's stop reason: done, tool_use, refusal or cap. A cut-off
-   * turn returns no calls, so none of its truncated calls can run. */
-  function loopOutcome(request, done) {
-    const stop = done.stopReason;
-    if (stop === 'tool_use') {
-      const calls = done.content.filter((block) => block.type === 'tool_use')
-        .map((block) => ({ id: block.id, name: block.name, input: block.input }));
-      if (!calls.length) {
-        throw new AppException(502, 'LLM stop_reason=tool_use carried no tool call');
-      }
-      return { status: 'tool_use', calls };
-    }
-    if (DONE_STOPS.has(stop)) {
-      const data = judge(request, done, done.text !== '');
-      return request.schema !== undefined ? { status: 'done', data } : { status: 'done', text: done.text };
-    }
-    if (stop === 'refusal') {
-      return { status: 'refusal', refusal: { category: done.refusal?.category ?? null } };
-    }
-    if (stop in CAPS) {
-      return { status: 'cap', cap: CAPS[stop] };
-    }
-    throw new AppException(502, `LLM stop_reason=${stop} is not part of the loop contract`);
-  }
-
   // -- the transcript audit store (RFC-0012): what a turn records and sends -----------------
 
   const auditConfigured = () => Boolean(prop('llm.transcript.audit'));
@@ -1547,54 +1648,6 @@ export function createLlmHelper({
     prop('llm.transcript.audit.retention', DEFAULT_AUDIT_RETENTION), 0);
   const auditSweepMs = () => wholeNumber('llm.transcript.audit.sweep.ms',
     prop('llm.transcript.audit.sweep.ms', String(DEFAULT_AUDIT_SWEEP_MS)), 0);
-
-  /** The business correlation id of the transaction: the trace context's, which the host fills
-   * from the engine-managed tag at delivery, else the read-only header view of the same value. */
-  function correlationId(headers) {
-    return getTrace()?.myCorrelationId || headers.my_correlation_id || null;
-  }
-
-  /** A new conversation's record: the model pinned, the first turn's messages, and what the audit
-   * rows need (record version 2) - the correlation id, the graph and the node the engines' loop
-   * sends as headers (null when a caller sends none), the system prompt and the catalog once. */
-  function firstRecord(request, loop, headers) {
-    return transcript({
-      model: request.model,
-      messages: [...request.messages],
-      turn: 0,
-      pending: [],
-      correlation_id: correlationId(headers),
-      graph_id: headers[GRAPH_ID_HEADER] || null,
-      node: headers[NODE_HEADER] || null,
-      system: request.system ?? null,
-      tools: loop.tools
-    });
-  }
-
-  /** The facts of one turn, saved in the record inside the compare-and-set: the identity from
-   * the trace context, the model call's UTC bounds, its outcome and usage, and where the turn's
-   * request and response sit in the messages ([first request message, response]). */
-  function turnFacts(turn, status, done, [startedAt, endedAt], headers, indexes) {
-    const info = getTrace();
-    return {
-      turn,
-      trace_id: info?.traceId ?? null,
-      trace_path: info?.tracePath ?? null,
-      correlation_id: correlationId(headers),
-      started_at: startedAt,
-      ended_at: endedAt,
-      status,
-      stop_reason: done.stopReason,
-      request_id: done.requestId ?? null,
-      usage: {
-        input_tokens: done.inputTokens,
-        output_tokens: done.outputTokens,
-        cache_creation_input_tokens: done.cacheCreationInputTokens,
-        cache_read_input_tokens: done.cacheReadInputTokens
-      },
-      messages: indexes
-    };
-  }
 
   /** How long the saved record lives. A run the model ended takes the retention; a run the loop
    * stops (a cut-off turn, or the loop's own limits) keeps its time to live and expires with it.
@@ -1646,36 +1699,6 @@ export function createLlmHelper({
   const auditSingleConfigured = () => auditConfigured()
     && String(prop(AUDIT_SINGLE, 'false')).toLowerCase() === 'true';
 
-  /** A single call's status by the loop's table: a refusal, a reply cut off at a limit, else
-   * done - the model's outcome, whatever the caller then received; the provider's own word stays
-   * in stop_reason. */
-  function singleStatus(stopReason) {
-    if (stopReason === 'refusal') {
-      return 'refusal';
-    }
-    return Object.hasOwn(CAPS, stopReason) ? 'cap' : 'done';
-  }
-
-  /** The closed record of a single call: the messages as sent and the assistant's content blocks
-   * as returned, the model that answered (a server-side fallback may have), no tools - which a
-   * loop's record never lacks, so the audit row tells the two apart - and the one turn's facts.
-   * Retention zero: the check deletes the record once the audit holds the turn. */
-  function singleRecord(headers, request, done, bounds) {
-    const messages = request.messages.map((turn) => ({ ...turn }));
-    return transcript({
-      model: done.model,
-      messages: [...messages, { role: 'assistant', content: done.content }],
-      turn: 1,
-      pending: [],
-      closed: true,
-      correlation_id: correlationId(headers),
-      graph_id: headers[GRAPH_ID_HEADER] || null,
-      node: headers[NODE_HEADER] || null,
-      system: request.system ?? null,
-      turns: [turnFacts(1, singleStatus(done.stopReason), done, bounds, headers, [0, messages.length])]
-    });
-  }
-
   // the saves in flight, so the shutdown can wait for them
   const singleSaves = new Set();
 
@@ -1714,7 +1737,7 @@ export function createLlmHelper({
   /** Wait for the saves in flight - the shutdown's drain, and the tests' seam. */
   async function auditSingleIdle() {
     while (singleSaves.size) {
-      await Promise.allSettled([...singleSaves]);
+      await Promise.allSettled(singleSaves); // NOSONAR - sequential: each round waits for the saves in flight
     }
   }
 
@@ -1864,18 +1887,6 @@ export function createLlmHelper({
     };
   }
 
-  /** A piece of work under the call's deadline: at the deadline the caller has its 408, whatever
-   * the work is still doing. */
-  function withinDeadline(work, timeoutMs) {
-    let timer;
-    const late = new Promise((_resolve, reject) => {
-      timer = setTimeout(() => reject(new AppException(408, `LLM request timed out after ${timeoutMs} ms`)),
-        timeoutMs);
-    });
-    work.catch(() => {}); // a read that ends after the deadline has nobody waiting for it
-    return Promise.race([work, late]).finally(() => clearTimeout(timer));
-  }
-
   /** A root that is configured and is not a folder is a deployment error: stop by name at start,
    * before a request finds it. */
   async function attachmentsBoot() {
@@ -1920,7 +1931,8 @@ export function createLlmHelper({
       const suffix = safeName(uploaded.name);
       const id = randomUUID().replaceAll('-', '');
       const name = suffix ? `${id}-${suffix}` : id;
-      await writeFile(path.join(folder, name), uploaded.content, { flag: 'wx' }); // a new name - never an overwrite
+      // a new name - never an overwrite
+      await writeFile(path.join(folder, name), uploaded.content, { flag: 'wx' }); // NOSONAR - sequential: in file order
       const detected = mediaType(uploaded.content.subarray(0, 16));
       saved.push({
         path: `${UPLOAD_FOLDER}/${name}`,
@@ -2216,7 +2228,7 @@ export function createLlmHelper({
     }
     const lagging = await transcripts.unaudited();
     for (const conversation of lagging) {
-      await auditSend({ conversation, check: true });
+      await auditSend({ conversation, check: true }); // NOSONAR - sequential: the checks in order
     }
     if (lagging.length) {
       log.info(`${AUDIT_ROUTE} sweep: ${lagging.length} record(s) behind their audit`);

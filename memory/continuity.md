@@ -438,6 +438,30 @@
   Eric's (design P5/D6).
   <!-- id: conv-release-interop-gate | created: 2026-11-25 | last_used: 2026-11-25 | uses: 1 | tier: working | origin: 2026-11-25-002457 -->
 
+- **A finding kept on purpose says why on its line, and a code-quality round is re-scanned with the IDE's own analyzer
+  (the maintainer's ruling in the round of 2026-11-29: "keep the NOSONAR comments with reasons").** The round of
+  2026-11-16 left by-design findings unannotated, so they came back in the next scan beside what was new. Now a kept
+  finding ends its line with `// NOSONAR - <reason>`: an `await` that is sequential by design
+  (`// NOSONAR - sequential: one running total`), a JSON round trip that is the contract and not a clone, a binding a
+  test hook replaces. **How to apply:**
+  - Fix what can be fixed with the same behaviour first: a function over the complexity limit is split along its
+    seams, every check in its order with its message; an expression whose time can grow with the square of its input
+    becomes a scan, compared old against new on generated strings with a deliberately wrong variant as the control.
+  - A marker goes only on the line the analyzer reports, and only where it does report: a marker without a finding
+    under it is noise.
+  - Re-scan with the analyzer bundled in SonarQube for IDE, run headless (the VS Code extension's
+    `eslint-bridge/package/bin/server.cjs`, its project-analysis handler, the rules whose default profile is
+    `Sonar way`). Register the rules for the language of the file: registered for JavaScript only, the run reports
+    nothing on a `.ts` file. A clean result counts once the same run has reproduced the round's findings on the
+    files as they were - that control found the JavaScript-only registration and a finding an extraction had
+    introduced (S2301, a boolean selector parameter on an extracted writer).
+  - A function moved to module level, or extracted from a closure, is checked for a name that meant the closure's
+    binding where the code stood.
+  Of the 12 `await` rows in files that round did not touch, the three of `src/server.ts` carry their reason since
+  #152; the nine of `src/actuator.ts`, `src/bus.ts`, the MCP binding and the demo app are still unannotated, and
+  are the next round's. The Python pack holds the twin of this rule.
+  <!-- id: conv-kept-finding-says-why-and-rescan | created: 2026-11-30 | last_used: 2026-11-30 | uses: 1 | tier: working | origin: 2026-11-30-025548 -->
+
 ## Open Threads
 
 > Open Threads live **one per file** in `memory/open-threads/` (`thread-<id>.md`;

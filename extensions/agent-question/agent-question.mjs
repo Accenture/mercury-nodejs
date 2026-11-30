@@ -100,8 +100,38 @@ export const REPLY_TIMEOUT = 'question.reply.timeout';
 export const PAGE_TITLE = 'question.page.title';
 
 export const MISSING_POSTGRES = 'question.store is postgres but the pg driver is not installed - npm install pg';
-const DURATION = /^(\d+)\s*(ms|s|m|h|d)?$/;
+// how a number is read, the same in both packs and in every extension. The white space ignored around a number and a
+// duration: the characters JavaScript's trim() and Python's str.strip() both take for white space, so neither pack
+// accepts a character the other refuses
+const SPACE = String.raw`[\t-\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]`;
+// the same 24 characters where they stand around a text, to take off: a required text is blank and a setting's text is
+// trimmed by these and no other. Each runtime's own trim takes a few more - this one's U+FEFF, the Python twin's
+// U+001C to U+001F and U+0085 - which here are characters of a name. The lookbehind starts a match only at a run's
+// first character, so the scan stays linear
+const AROUND = new RegExp(`^${SPACE}+|(?<!${SPACE})${SPACE}+$`, 'g');
+// the digits 0 to 9 and no other: \d here, where the Python twin asks for them by flag. A number is at most
+// Number.MAX_SAFE_INTEGER (2**53 - 1), the largest whole number both packs hold exactly: above it this pack's numbers
+// round, and the twins would read two different numbers
+const WHOLE = new RegExp(String.raw`^${SPACE}*(\d+)${SPACE}*$`);
+const DURATION = new RegExp(String.raw`^${SPACE}*(\d+)(ms|s|m|h|d)?${SPACE}*$`);
 const UNIT_MS = { ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 };
+// the longest delay a timer holds, in milliseconds (2**31 - 1, about 24.8 days): on a longer one a timer fires at once
+// and AbortSignal.timeout aborts at once, so a setting that sets a timer takes no more - in both packs
+const MAX_TIMER_MS = 2147483647;
+// the highest port a connection can name
+const MAX_PORT = 65535;
+// the largest turn the question record holds: its turn column is a 32-bit INTEGER (extensions/ask-person/schema)
+const MAX_TURN = 2147483647;
+// a time as both packs read one: a date, an upper-case T, a time to the minute or to the second - the second with a
+// fraction of one to nine digits at most - and Z or an offset in hours and minutes
+const ISO_TIME = /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d)(?::(\d\d)(?:\.(\d{1,9}))?)?(?:Z|([+-])(\d\d):(\d\d))$/;
+// the instants both packs can write, in milliseconds: 0001-01-01T00:00:00.000Z and 9999-12-31T23:59:59.999Z
+const MIN_TIME_MS = -62_135_596_800_000;
+const MAX_TIME_MS = 253_402_300_799_999;
+// the host's key of the keep-alive interval of a Server-Sent Events reply, which is also how often a quiet stream of
+// this app looks for its device, and what the host says of a value it refuses
+const KEEP_ALIVE = 'event.stream.keep.alive';
+const KEEP_ALIVE_RULE = `${KEEP_ALIVE} must be a duration such as 30s, 2m or 500ms (seconds, ms, s, m, h, d), or 0 for none`;
 // the slashes a base URL ends with; the lookbehind starts a match only at a run's first slash, so the scan stays linear
 const TRAILING_SLASHES = /(?<!\/)\/+$/;
 
@@ -118,46 +148,130 @@ export class ReplyError extends Error {
 
 const isMap = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
 const isText = (value) => typeof value === 'string';
-const isWhole = (value) => typeof value === 'number' && Number.isInteger(value);
 
-export function durationMs(value) {
-  if (typeof value === 'boolean') return null;
-  if (typeof value === 'number') return Number.isInteger(value) && value >= 0 ? value * 1000 : null;
-  if (!isText(value)) return null;
-  const match = DURATION.exec(value.trim());
-  if (!match) return null;
-  return Number.parseInt(match[1], 10) * UNIT_MS[match[2] ?? 's'];
+/**
+ * What a number is read from: a string as written, or the digits of a JSON number with a whole value - an integer,
+ * which is all this pack sees of a float such as 16000.0. Null for anything else: a boolean, a fraction, a number
+ * beyond Number.MAX_SAFE_INTEGER.
+ */
+function numberText(value) {
+  if (isText(value)) return value;
+  return typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : null;
 }
 
+/** The whole number a run of ASCII digits spells, or null above Number.MAX_SAFE_INTEGER. */
+function digits(run) {
+  const number = Number(run);
+  return Number.isSafeInteger(number) ? number : null;
+}
+
+/**
+ * The whole number a value spells - a JSON number with a whole value, or ASCII digits with white space around them at
+ * most - up to Number.MAX_SAFE_INTEGER; null when it spells none: a sign, an underscore, a point or an exponent in
+ * text, a digit of another script.
+ */
+export function wholeNumber(value) {
+  const match = WHOLE.exec(numberText(value) ?? '');
+  return match ? digits(match[1]) : null;
+}
+
+/**
+ * Milliseconds from a whole number of seconds or a duration such as 500ms, 30m, 12h or 2d - such a number and, right
+ * after it, one of ms, s, m, h, d - up to Number.MAX_SAFE_INTEGER milliseconds; null when the value is neither.
+ */
+export function durationMs(value) {
+  const match = DURATION.exec(numberText(value) ?? '');
+  const count = match ? digits(match[1]) : null;
+  if (count === null) return null;
+  const ms = count * UNIT_MS[match[2] ?? 's'];
+  return Number.isSafeInteger(ms) ? ms : null;
+}
+
+/**
+ * What a switch is set to: the boolean, or the text true or false in any letter case; no value and an empty one are
+ * the default. Null for any other value - it is never read as off.
+ */
+export function switchValue(value, defaultValue) {
+  if (value === undefined || value === null || value === '') return defaultValue;
+  if (typeof value === 'boolean') return value;
+  const lowered = isText(value) ? value.toLowerCase() : '';
+  if (lowered !== 'true' && lowered !== 'false') return null;
+  return lowered === 'true';
+}
+
+/**
+ * A text without the white space around it - the 24 characters of the number rule, the same in both packs, where
+ * trim() alone takes a few more. A blank text leaves nothing.
+ */
+const trimmed = (value) => value.replace(AROUND, '');
+
+/**
+ * An ISO-8601 time with an offset or Z, as a Date; null when it is not one. One reader in both packs and in the main
+ * flow: a date YYYY-MM-DD, an upper-case T, a time HH:MM or HH:MM:SS - the second with a fraction of one to nine
+ * digits at most - then Z or +HH:MM / -HH:MM, and nothing before or after it; a date the calendar has, in the years
+ * 0001 to 9999 as written and in UTC. The instant is read to the millisecond: a longer fraction is cut, never rounded.
+ */
 export function parseIso(text) {
-  const candidate = String(text).trim();
-  if (!/^\d{4}-\d{2}-\d{2}/.test(candidate)) return null;
-  const ms = Date.parse(candidate);
-  return Number.isNaN(ms) ? null : new Date(ms);
+  const match = ISO_TIME.exec(text);
+  if (match === null) return null;
+  const [year, month, day, hour, minute, second, offsetHours, offsetMinutes] = [1, 2, 3, 4, 5, 6, 9, 10].map((at) => Number(match[at] ?? 0));
+  if (year < 1 || hour > 23 || minute > 59 || second > 59 || offsetHours > 23 || offsetMinutes > 59) return null;
+  // the date as written, at midnight UTC: setUTCFullYear takes a year before 100 as it is, and a date the calendar
+  // does not have comes back as another
+  const written = new Date(0);
+  written.setUTCFullYear(year, month - 1, day);
+  if (written.getUTCFullYear() !== year || written.getUTCMonth() !== month - 1 || written.getUTCDate() !== day) return null;
+  const millisecond = Number((match[7] ?? '').padEnd(3, '0').slice(0, 3));
+  const offset = (match[8] === '-' ? -1 : 1) * (offsetHours * 60 + offsetMinutes);
+  const ms = written.getTime() + ((hour * 60 + minute - offset) * 60 + second) * 1000 + millisecond;
+  return ms < MIN_TIME_MS || ms > MAX_TIME_MS ? null : new Date(ms);
 }
 
 // --- configuration ----------------------------------------------------------------------------
 
 function text(config, key, defaultValue = '') {
   const value = config.get(key);
-  return value === undefined || value === null ? defaultValue : String(value).trim();
+  return value === undefined || value === null ? defaultValue : trimmed(String(value));
 }
 
+/** A setting that sets a timer: a duration of more than nothing and of no more than a timer holds. */
 function timeout(config, key, defaultValue) {
   const value = config.get(key);
   const ms = durationMs(value === undefined || value === null ? defaultValue : value);
-  if (ms === null || ms <= 0) throw new QuestionError(`${key} must be a duration such as 10s or 2m (seconds, s, m, h, d) > 0`);
+  if (ms === null || ms <= 0 || ms > MAX_TIMER_MS) {
+    throw new QuestionError(`${key} must be a duration such as 10s or 2m (seconds, s, m, h, d) > 0`);
+  }
   return ms;
 }
 
-/** A key named in milliseconds (timeout.ms): a whole number > 0. */
+/** A key named in milliseconds (timeout.ms): a whole number > 0, and no more than a timer holds. */
 function wholeMs(config, key, defaultValue) {
   const value = config.get(key);
-  const candidate = String(value === undefined || value === null ? defaultValue : value).trim();
-  if (!/^\d+$/.test(candidate) || Number.parseInt(candidate, 10) <= 0) {
+  const number = wholeNumber(value === undefined || value === null ? defaultValue : value);
+  if (number === null || number <= 0 || number > MAX_TIMER_MS) {
     throw new QuestionError(`${key} must be a whole number of milliseconds > 0`);
   }
-  return Number.parseInt(candidate, 10);
+  return number;
+}
+
+/**
+ * The host's keep-alive interval sets a timer of this app too - a quiet stream looks for its device that often: one
+ * longer than a timer holds stops the boot by the key's own message. A value that is no duration is the host's to
+ * refuse.
+ */
+function checkKeepAlive(config) {
+  const ms = durationMs(config.get(KEEP_ALIVE) ?? '30s');
+  if (ms !== null && ms > MAX_TIMER_MS) throw new QuestionError(KEEP_ALIVE_RULE);
+}
+
+/**
+ * A switch of the configuration, or a QuestionError naming the key: a value that is neither true nor false stops the
+ * boot instead of leaving the switch off.
+ */
+function switchOf(config, key, defaultValue) {
+  const value = switchValue(config.get(key), defaultValue);
+  if (value === null) throw new QuestionError(`${key} must be true or false`);
+  return value;
 }
 
 export function loadSettings(config) {
@@ -175,14 +289,15 @@ export function loadSettings(config) {
     }
   }
   const timeoutMs = wholeMs(config, `${POSTGRES_PREFIX}timeout.ms`, 5000);
-  const portText = text(config, `${POSTGRES_PREFIX}port`, '5432');
-  if (!/^\d+$/.test(portText) || Number.parseInt(portText, 10) <= 0) throw new QuestionError(`${POSTGRES_PREFIX}port must be a port number`);
-  const ssl = text(config, `${POSTGRES_PREFIX}ssl`, 'true').toLowerCase() !== 'false';
+  const port = wholeNumber(config.get(`${POSTGRES_PREFIX}port`) ?? 5432);
+  if (port === null || port < 1 || port > MAX_PORT) throw new QuestionError(`${POSTGRES_PREFIX}port must be a port number`);
+  const ssl = switchOf(config, `${POSTGRES_PREFIX}ssl`, true);
+  checkKeepAlive(config);
   return {
     store,
     postgres: {
       host: text(config, `${POSTGRES_PREFIX}host`, '127.0.0.1'),
-      port: Number.parseInt(portText, 10),
+      port,
       database: text(config, `${POSTGRES_PREFIX}database`, 'mercury'),
       user: text(config, `${POSTGRES_PREFIX}username`) || undefined,
       password: text(config, `${POSTGRES_PREFIX}password`) || undefined,
@@ -231,7 +346,10 @@ export function publicRow(row) {
   };
 }
 
-/** What a wait carries beyond an advice - its turn, its ticket, link and expiry, its calls - or an AppException(400). */
+/**
+ * What a wait carries beyond an advice - its turn, its ticket, link and expiry (a time by the one reader of both
+ * packs), its calls - or an AppException(400).
+ */
 function validateWait(event, turn) {
   if (turn === undefined || turn === null) throw new AppException(400, 'turn is required for an approval or a question');
   for (const name of ['ticket', 'link', 'expires_at']) {
@@ -239,6 +357,32 @@ function validateWait(event, turn) {
   }
   if (!Array.isArray(event.calls) || event.calls.length === 0) {
     throw new AppException(400, 'calls must be a non-empty list for an approval or a question');
+  }
+  if (parseIso(event.expires_at) === null) throw new AppException(400, 'expires_at must be an ISO-8601 time');
+}
+
+/**
+ * An event's turn as the whole number it is - up to the largest the record's column holds - and null when the event
+ * carries none; or an AppException(400).
+ */
+function turnOf(event) {
+  const given = event.turn;
+  if (given === undefined || given === null) return null;
+  const turn = wholeNumber(given);
+  if (turn === null || turn > MAX_TURN) throw new AppException(400, 'turn must be a whole number >= 0');
+  return turn;
+}
+
+/**
+ * What an event may carry beyond what it must: details and requested_at as text, and requested_at a time by the one
+ * reader of both packs - or an AppException(400).
+ */
+function validateOptional(event) {
+  for (const name of ['details', 'requested_at']) {
+    if (event[name] !== undefined && event[name] !== null && !isText(event[name])) throw new AppException(400, `${name} must be text`);
+  }
+  if (event.requested_at !== undefined && event.requested_at !== null && parseIso(event.requested_at) === null) {
+    throw new AppException(400, 'requested_at must be an ISO-8601 time');
   }
 }
 
@@ -249,15 +393,14 @@ export function validateEvent(event) {
   if (!KINDS.includes(kind)) throw new AppException(400, 'kind must be one of approval, question, advice');
   for (const name of ['graph_id', 'description', 'correlation_id', 'summary']) {
     const value = event[name];
-    if (!isText(value) || !value.trim()) throw new AppException(400, `${name} is required`);
+    // blank - nothing but the white space of the number rule - is as good as missing, in both packs
+    if (!isText(value) || !trimmed(value)) throw new AppException(400, `${name} is required`);
   }
-  const turn = event.turn;
-  if (turn !== undefined && turn !== null && (!isWhole(turn) || turn < 0)) throw new AppException(400, 'turn must be a whole number >= 0');
+  const turn = turnOf(event);
   if (WAIT_KINDS.includes(kind)) validateWait(event, turn);
-  for (const name of ['details', 'requested_at']) {
-    if (event[name] !== undefined && event[name] !== null && !isText(event[name])) throw new AppException(400, `${name} must be text`);
-  }
-  return { ...event };
+  validateOptional(event);
+  // the turn as the whole number it is, however it was written - "2" is turn 2 in both packs
+  return turn === null ? { ...event } : { ...event, turn };
 }
 
 /** The click, automated: the reply endpoint is the link's own base, the body what a person's browser would post. */
@@ -268,6 +411,37 @@ export function replyRequest(link, ticket, decisions, who) {
 }
 
 /**
+ * A number of the record held exactly, from the digits a request or the database gives (a BIGINT column arrives as
+ * text): a number, or a BigInt past the whole numbers a number holds exactly - so a row is found, ordered and shown by
+ * the number it has, never by the nearest one a number can hold.
+ */
+function exact(value) {
+  const big = BigInt(value);
+  return big > Number.MAX_SAFE_INTEGER || big < Number.MIN_SAFE_INTEGER ? big : Number(big);
+}
+
+/** Rows by their sequence, oldest change first - compared, never subtracted: a sequence may be a BigInt. */
+function bySeq(a, b) {
+  if (a.seq < b.seq) return -1;
+  return a.seq > b.seq ? 1 : 0;
+}
+
+/** The newest sequence among rows, or the one given when none is newer - compared, as a sequence may be a BigInt. */
+function newestSeq(rows, start) {
+  let newest = start;
+  for (const row of rows) {
+    if (row.seq > newest) newest = row.seq;
+  }
+  return newest;
+}
+
+/**
+ * JSON as a client reads it, with a BigInt written as the number it is - every digit, where JSON.stringify alone
+ * refuses one.
+ */
+const toJson = (value) => JSON.stringify(value, (_key, item) => (typeof item === 'bigint' ? JSON.rawJSON(String(item)) : item));
+
+/**
  * A row id or a cursor as a request names it: one to nineteen ASCII digits from start to end, and no more than the
  * record's BIGINT columns hold - or null when the text is anything else. A number, or a BigInt past the whole numbers
  * a number holds exactly, so the value read is the value named.
@@ -275,8 +449,7 @@ export function replyRequest(link, ticket, decisions, who) {
 function recordNumber(text) {
   if (!isText(text) || !RECORD_NUMBER.test(text)) return null;
   const value = BigInt(text);
-  if (value > RECORD_MAX) return null;
-  return value > Number.MAX_SAFE_INTEGER ? value : Number(value);
+  return value > RECORD_MAX ? null : exact(value);
 }
 
 /** The row a decision names in /questions/{id}/decide - or an AppException(400). */
@@ -296,10 +469,34 @@ export function streamCursor(lastEventId, since) {
   return value;
 }
 
+/**
+ * The size of a page as a query names it: the default when it names none, else a whole number held between 1 and the
+ * most a page takes - or null when the text spells no whole number.
+ */
+export function pageSize(text, defaultValue, most) {
+  if (text === undefined || text === null || text === '') return defaultValue;
+  const number = wholeNumber(text);
+  return number === null ? null : Math.min(most, Math.max(1, number));
+}
+
+/**
+ * What GET /questions asks for - whether it pages back through the history, its cursor and its page size - or an
+ * AppException(400). before (empty: the newest page) and since (none or empty: the beginning) are numbers of the
+ * record, read as a row id and a stream's cursor are; limit is a whole number.
+ */
+export function listQuery(query) {
+  const paging = Object.hasOwn(query, 'before');
+  const text = paging ? query.before : query.since;
+  const cursor = text ? recordNumber(text) : null;
+  const limit = pageSize(query.limit, LIST_LIMIT, LIST_LIMIT_MAX);
+  if (limit === null || (text && cursor === null)) throw new AppException(400, 'since, before and limit must be whole numbers');
+  return [paging, paging ? cursor : (cursor ?? 0), limit];
+}
+
 /** The replay's page: the rows whose sequence passed the cursor, oldest change first, and the cursor to continue from. */
 export function pageSince(rows, since, limit) {
-  const changed = rows.filter((row) => row.seq > since).sort((a, b) => a.seq - b.seq).slice(0, limit);
-  return { rows: changed.map(publicRow), next: Math.max(since, ...changed.map((row) => row.seq)), more: changed.length >= limit };
+  const changed = rows.filter((row) => row.seq > since).sort(bySeq).slice(0, limit);
+  return { rows: changed.map(publicRow), next: newestSeq(changed, since), more: changed.length >= limit };
 }
 
 /**
@@ -307,8 +504,9 @@ export function pageSince(rows, since, limit) {
  * first, and the cursor of the older page (the smallest sequence shown; null when nothing was).
  */
 export function pageBefore(rows, before, limit) {
-  const older = rows.filter((row) => before === null || before === undefined || row.seq < before).sort((a, b) => b.seq - a.seq).slice(0, limit);
-  return { rows: older.map(publicRow), next: older.length > 0 ? Math.min(...older.map((row) => row.seq)) : null, more: older.length >= limit };
+  const older = rows.filter((row) => before === null || before === undefined || row.seq < before).sort((a, b) => bySeq(b, a)).slice(0, limit);
+  // newest first, so the last row shown is the oldest: the cursor of the page before it
+  return { rows: older.map(publicRow), next: older.length > 0 ? older.at(-1).seq : null, more: older.length >= limit };
 }
 
 // --- the readers ------------------------------------------------------------------------------
@@ -350,15 +548,15 @@ export class MemoryReader {
   }
 
   async since(seq, limit) {
-    return [...this.rows.values()].filter((r) => r.seq > seq).sort((a, b) => a.seq - b.seq).slice(0, limit);
+    return [...this.rows.values()].filter((r) => r.seq > seq).sort(bySeq).slice(0, limit);
   }
 
   async before(seq, limit) {
-    return [...this.rows.values()].filter((r) => seq === null || seq === undefined || r.seq < seq).sort((a, b) => b.seq - a.seq).slice(0, limit);
+    return [...this.rows.values()].filter((r) => seq === null || seq === undefined || r.seq < seq).sort((a, b) => bySeq(b, a)).slice(0, limit);
   }
 
   async latest() {
-    return Math.max(0, ...[...this.rows.values()].map((r) => r.seq));
+    return newestSeq([...this.rows.values()], 0);
   }
 
   async counts() {
@@ -419,7 +617,7 @@ const json = (value) => (typeof value === 'string' ? JSON.parse(value) : (value 
 /** A row from a record as pg returns it (jsonb parsed, timestamptz as Dates, int8 as text). */
 export function rowFromRecord(record) {
   return {
-    id: Number(record.id), seq: Number(record.seq), kind: String(record.kind), graph_id: String(record.graph_id),
+    id: exact(record.id), seq: exact(record.seq), kind: String(record.kind), graph_id: String(record.graph_id),
     correlation_id: String(record.correlation_id), turn: record.turn === null || record.turn === undefined ? null : Number(record.turn),
     ticket: record.ticket ?? null, link: record.link ?? null, description: String(record.description), summary: String(record.summary),
     details: record.details ?? null, message: json(record.message) ?? {},
@@ -495,7 +693,7 @@ export class PostgresReader {
 
   async latest() {
     const rows = await this.records(SQL_LATEST, []);
-    return rows.length > 0 && rows[0].latest !== null && rows[0].latest !== undefined ? Number(rows[0].latest) : 0;
+    return rows.length > 0 && rows[0].latest !== null && rows[0].latest !== undefined ? exact(rows[0].latest) : 0;
   }
 
   async counts() {
@@ -631,7 +829,7 @@ export class Feed {
       return [];
     }
     if (rows.length > 0) {
-      this.cursor = Math.max(this.cursor, ...rows.map((row) => row.seq));
+      this.cursor = newestSeq(rows, this.cursor);
       wakeups.publish(rows);
     }
     return rows;
@@ -712,7 +910,9 @@ export async function questionHealth(headers) {
       counts = { error: failure(error) };
     }
     return {
-      service: INTAKE_ROUTE, href: 'http://127.0.0.1', store: reader().name, rows: counts, feed: feed.cursor,
+      // the host renders this map and renders no BigInt: a cursor past the numbers a number holds is told in its digits
+      service: INTAKE_ROUTE, href: 'http://127.0.0.1', store: reader().name, rows: counts,
+      feed: typeof feed.cursor === 'bigint' ? String(feed.cursor) : feed.cursor,
       connected: wakeups.connected, auth: config.auth
     };
   }
@@ -730,7 +930,7 @@ function bearerOf(request) {
   const value = request.header('authorization') ?? '';
   const at = value.indexOf(' ');
   if (at < 0) return null;
-  const token = value.slice(at + 1).trim();
+  const token = trimmed(value.slice(at + 1));
   return value.slice(0, at).toLowerCase() === 'bearer' && token ? token : null;
 }
 
@@ -833,7 +1033,7 @@ const identityOf = (request) => ({
  * A JSON reply as the UI reads it: serialized here, so a null stays a null (an advice's `state`, a silent engine's
  * `status` - the engines' renderer would omit them), under its content type.
  */
-const jsonReply = (status, body) => new EventEnvelope().setStatus(status).setHeader('content-type', 'application/json').setBody(JSON.stringify(body));
+const jsonReply = (status, body) => new EventEnvelope().setStatus(status).setHeader('content-type', 'application/json').setBody(toJson(body));
 
 /** What the UI needs before it signs in: the auth mode, the title and, under oauth2, the issuer, the public client id, the scopes and the audience. */
 export function uiConfig(config) {
@@ -849,12 +1049,6 @@ export async function questionConfig() {
   return jsonReply(200, uiConfig(currentSettings()));
 }
 
-/** A whole number from a query value, the default when absent; null when not a number. */
-function whole(value, defaultValue) {
-  if (value === null || value === undefined || value === '') return defaultValue;
-  return /^\d+$/.test(value) ? Number.parseInt(value, 10) : null;
-}
-
 /**
  * GET /questions?since=<seq>&limit=<n>: every row that changed since the cursor, oldest change first, and the cursor to
  * continue from - the replay. GET /questions?before=<seq>&limit=<n>: the history's older page, newest change first, and
@@ -862,20 +1056,14 @@ function whole(value, defaultValue) {
  */
 export async function questionList(_headers, body) {
   const request = new AsyncHttpRequest(body);
-  const paging = 'before' in request.queryParametersMap;
-  const limitRaw = whole(request.queryParameter('limit'), LIST_LIMIT);
-  const before = paging ? whole(request.queryParameter('before'), null) : null;
-  const since = paging ? 0 : whole(request.queryParameter('since'), 0);
-  if (limitRaw === null || since === null || (paging && request.queryParameter('before') && before === null)) {
-    throw new AppException(400, 'since, before and limit must be whole numbers');
-  }
-  const limit = Math.min(LIST_LIMIT_MAX, Math.max(1, limitRaw));
+  const asked = Object.fromEntries(Object.keys(request.queryParametersMap).map((name) => [name, request.queryParameter(name)]));
+  const [paging, cursor, limit] = listQuery(asked);
   let page;
   try {
     if (paging) {
-      page = { ...pageBefore(await reader().before(before, limit), null, limit), before };
+      page = { ...pageBefore(await reader().before(cursor, limit), null, limit), before: cursor };
     } else {
-      page = { ...pageSince(await reader().since(since, limit), since, limit), since };
+      page = { ...pageSince(await reader().since(cursor, limit), cursor, limit), since: cursor };
     }
   } catch (error) {
     log.warn(`The record could not be read - ${failure(error)}`);
@@ -885,17 +1073,19 @@ export async function questionList(_headers, body) {
 }
 
 
-/** The host's SSE keep-alive interval (event.stream.keep.alive, the engines' key; default 30s, 0 disables). */
+/**
+ * The host's SSE keep-alive interval (event.stream.keep.alive, the engines' key; default 30s, 0 disables), read as
+ * the host reads it - a duration, by the rule above. The setting is the host's, which refuses a value that is no
+ * duration when it starts, by the key's name, and this app's boot refuses one longer than a timer holds; a stream that
+ * meets either all the same looks for its device at the default.
+ */
 export function keepAliveMs() {
-  const raw = String(appConfig().getProperty('event.stream.keep.alive', '30s') ?? '30s').trim().toLowerCase();
-  if (['0', '0s', '0ms', '0m'].includes(raw)) return 0;
-  const match = /^(\d+)(ms|s|m)?$/.exec(raw);
-  if (!match) return 30_000;
-  return Number.parseInt(match[1], 10) * UNIT_MS[match[2] ?? 's'];
+  const ms = durationMs(appConfig().get(KEEP_ALIVE) ?? '30s');
+  return ms === null || ms > MAX_TIMER_MS ? 30_000 : ms;
 }
 
 /** A changed row as the `question` event's data: serialized here, so a null stays a null. */
-const frame = (row) => JSON.stringify(publicRow(row));
+const frame = (row) => toJson(publicRow(row));
 
 /**
  * One device's stream: the rows since its cursor first, then every change the feed finds, until the device leaves
@@ -954,9 +1144,8 @@ export async function transcriptList(_headers, body) {
     if (parsed === null) throw new AppException(400, 'before must be an ISO-8601 time');
     before = isoUtc(parsed);
   }
-  const limitRaw = whole(request.queryParameter('limit'), TRANSCRIPTS_LIMIT);
-  if (limitRaw === null) throw new AppException(400, 'limit must be a whole number');
-  const limit = Math.min(TRANSCRIPTS_LIMIT_MAX, Math.max(1, limitRaw));
+  const limit = pageSize(request.queryParameter('limit'), TRANSCRIPTS_LIMIT, TRANSCRIPTS_LIMIT_MAX);
+  if (limit === null) throw new AppException(400, 'limit must be a whole number');
   let rows;
   try {
     rows = await reader().conversations(before, limit, request.queryParameter('correlation_id') || null, request.queryParameter('graph_id') || null);
@@ -987,7 +1176,7 @@ async function forward(url, body, config) {
   const headers = { 'content-type': 'application/json', accept: 'application/json' };
   if (config.replyToken) headers.authorization = `Bearer ${config.replyToken}`;
   try {
-    const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(body), signal: AbortSignal.timeout(config.replyTimeoutMs) });
+    const response = await fetch(url, { method: 'POST', headers, body: toJson(body), signal: AbortSignal.timeout(config.replyTimeoutMs) });
     const textBody = await response.text();
     let parsed;
     try {

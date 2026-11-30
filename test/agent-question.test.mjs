@@ -3,7 +3,10 @@
  *
  * The shared contract file test/vectors/agent-question-vectors.json (byte-identical in mercury-python) pins the pure
  * half: the event the intake accepts or refuses, the request the automated click sends, the pages the replay and the
- * history read, and the row id and the cursor a request names - digits the record holds, or the 400. The tests after
+ * history read, the row id and the cursor a request names - digits the record holds, or the 400 - what GET /questions
+ * asks for, a page size, rows past the whole numbers a double holds told by the numbers they have, a number, a
+ * duration and a switch read by the one rule of both packs, a time read by their one reader and the white space
+ * around a text. The tests after
  * the vector runs drive the app in-process as the reader of the question record the main
  * flow keeps: the intake waking the feed, the replay and the history pages and the stream over the host, the
  * transcripts browsed, a decision forwarded to a fake reply endpoint under the app's bearer and the row re-read as the
@@ -17,12 +20,14 @@ import { readFileSync } from 'node:fs';
 import http from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { after, before, test } from 'node:test';
-import { AppException, appConfig, defaultRegistry, EventApiServer, FunctionRegistry, isoUtc, Platform, PostOffice } from 'mercury-composable';
+import {
+  AppException, appConfig, AsyncHttpRequest, defaultRegistry, EventApiServer, FunctionRegistry, isoUtc, Platform, PostOffice
+} from 'mercury-composable';
 import * as aq from '../extensions/agent-question/agent-question.mjs';
 
 const VECTORS_FILE = new URL('./vectors/agent-question-vectors.json', import.meta.url);
 // the Python twin runs the same file: change it in both packs or in neither
-const VECTORS_SHA256 = 'ad693f2b6924735e0590a67e0799caf739a51e233cd9c3dd261d100a4147c030';
+const VECTORS_SHA256 = '75b8b12bbb1c454fff4e4bdffad7df20563a6223062a1c0e995250033535b3e8';
 const VECTORS = JSON.parse(readFileSync(VECTORS_FILE, 'utf8'));
 const RECORD_SCHEMA = new URL('../extensions/ask-person/schema/postgres.sql', import.meta.url);
 const PUBLIC = fileURLToPath(new URL('../extensions/agent-question/resources/public', import.meta.url));
@@ -100,8 +105,9 @@ const getJson = async (url, headers = {}) => { const response = await fetch(url,
 test('the vector file is the one the Python twin runs', () => {
   assert.equal(createHash('sha256').update(readFileSync(VECTORS_FILE)).digest('hex'), VECTORS_SHA256);
   assert.equal(VECTORS.contract, 'agent-question');
-  assert.equal(VECTORS.version, 4);
-  for (const section of ['intake_cases', 'click_cases', 'feed_cases', 'row_id_cases', 'cursor_cases']) {
+  assert.equal(VECTORS.version, 6);
+  for (const section of ['intake_cases', 'click_cases', 'feed_cases', 'row_id_cases', 'cursor_cases', 'number_cases', 'switch_cases',
+    'list_cases', 'page_size_cases', 'exact_cases', 'time_cases', 'text_cases']) {
     assert.ok(VECTORS[section].length > 0, section);
   }
 });
@@ -170,17 +176,195 @@ for (const c of VECTORS.cursor_cases) {
   });
 }
 
+// a value read as a whole number and as a duration: the one rule of both packs and of every extension
+for (const c of VECTORS.number_cases) {
+  test(`number: ${c.name}`, () => {
+    assert.equal(aq.wholeNumber(c.value), c.whole);
+    assert.equal(aq.durationMs(c.value), c.duration_ms);
+  });
+}
+
+// a switch: true or false, the default for no value and an empty one, and null - refused - for any other
+for (const c of VECTORS.switch_cases) {
+  test(`switch: ${c.name}`, () => {
+    const [on, off] = c.switch === 'default' ? [true, false] : [c.switch, c.switch];
+    assert.equal(aq.switchValue(c.value, true), on);
+    assert.equal(aq.switchValue(c.value, false), off);
+    if (c.value === null) assert.equal(aq.switchValue(undefined, true), true, 'a key that is not set is no value');
+  });
+}
+
+// what GET /questions asks for, from its parameters as the request wrote them
+for (const c of VECTORS.list_cases) {
+  test(`list: ${c.name}`, () => {
+    if ('paging' in c) {
+      const [paging, cursor, limit] = aq.listQuery(c.query);
+      assert.deepEqual({ paging, cursor: cursor === null ? null : String(cursor), limit }, { paging: c.paging, cursor: c.cursor, limit: c.limit });
+    } else {
+      assert.throws(() => aq.listQuery(c.query), (e) => e instanceof AppException && e.status === c.status && e.message === c.error);
+    }
+  });
+}
+
+for (const c of VECTORS.page_size_cases) {
+  test(`page size: ${c.name}`, () => assert.equal(aq.pageSize(c.limit, c.default, c.most), c.size));
+}
+
+/** A reader that keeps the instant the transcripts were asked for, and holds no conversation. */
+class RecordingReader extends aq.MemoryReader {
+  asked = [];
+
+  async conversations(before) {
+    this.asked.push(before);
+    return [];
+  }
+}
+
+// a time a caller supplies, by the one reader of both packs: the instant to the millisecond and the text written back
+// for it - which is what the transcripts' before hands the store - or no time at all, the 400
+for (const c of VECTORS.time_cases) {
+  test(`time: ${c.name}`, async () => {
+    const moment = aq.parseIso(c.text);
+    const stamped = aq.rowFromRecord(record({ requested_at: c.text })).requested_at;
+    const reader = new RecordingReader();
+    aq.reset(reader);
+    const request = new AsyncHttpRequest().setQueryParameter('before', c.text).toMap();
+    try {
+      if (c.ms === null) {
+        assert.equal(moment, null);
+        assert.equal(stamped, c.text, 'a stamp the store gave as text is kept as it came');
+      } else {
+        assert.equal(moment.getTime(), c.ms);
+        assert.equal(isoUtc(moment), c.stamp);
+        assert.equal(stamped, c.stamp);
+      }
+      if (c.ms === null && c.text) {
+        await assert.rejects(aq.transcriptList({}, request), (e) => e instanceof AppException && e.status === 400 && e.message === 'before must be an ISO-8601 time');
+        assert.deepEqual(reader.asked, []);
+      } else {
+        // the store is asked by the text written for the instant; an empty before is no cursor
+        const reply = await aq.transcriptList({}, request);
+        assert.equal(reply.getStatus(), 200);
+        assert.deepEqual(reader.asked, [c.stamp]);
+      }
+    } finally {
+      aq.reset();
+    }
+  });
+}
+
+// the white space around a text - the 24 characters of the number rule and no other - and what it decides: a setting's
+// text loses it, and a required text of nothing else is missing, in both packs alike
+for (const c of VECTORS.text_cases) {
+  test(`text: ${c.name}`, () => {
+    const clear = configure({ ...BASE, [aq.PAGE_TITLE]: c.text });
+    try {
+      assert.equal(clear.settings.pageTitle, c.trimmed);
+    } finally {
+      clear();
+    }
+    const event = waitEvent({ summary: c.text });
+    if (c.blank) {
+      assert.throws(() => aq.validateEvent(event), (e) => e instanceof AppException && e.status === 400 && e.message === 'summary is required');
+    } else {
+      assert.equal(aq.validateEvent(event).summary, c.text);
+    }
+  });
+}
+
+test('the white space of a number and of a text is the same 24 characters', () => {
+  // the white space around a number and the white space a blank text is made of are one set: no character of the basic
+  // plane is the one and a character of a name, or the reverse
+  const event = waitEvent();
+  const blank = (text) => {
+    try {
+      aq.validateEvent({ ...event, summary: text });
+      return false;
+    } catch (error) {
+      if (!(error instanceof AppException)) throw error;
+      return true;
+    }
+  };
+  const units = Array.from({ length: 0x10000 }, (_unused, code) => String.fromCharCode(code));
+  const aroundANumber = units.filter((ch) => aq.wholeNumber(`${ch}5${ch}`) === 5);
+  assert.deepEqual(units.filter(blank), aroundANumber);
+  assert.equal(aroundANumber.length, 24);
+});
+
+/** The rows of an exact case as the database gives them - pg reads a BIGINT column as text. */
+const exactRows = (c) => c.rows.map((s) => aq.rowFromRecord({
+  id: s.id, seq: s.seq, ticket: s.kind === 'advice' ? null : `t-${s.id}`, graph_id: 'order-assistant', correlation_id: `case-${s.id}`,
+  turn: 2, kind: s.kind, description: 'Customer-support assistant', summary: 'A refund waits', details: null, message: { kind: s.kind, calls: CALLS },
+  link: null, state: s.state, requested_at: new Date('2026-11-19T09:12:05.123Z'), expires_at: null, updated_at: new Date('2026-11-19T09:12:05.123Z'),
+  answered_at: null, answered_by: null, decisions: null, outcome: null
+}));
+
+/** A page as a query of an exact case names it: every number as text. */
+const shownAs = (page) => ({ ids: page.rows.map((r) => String(r.id)), seqs: page.rows.map((r) => String(r.seq)),
+  next: page.next === null ? null : String(page.next), more: page.more });
+const asked = (query) => ({ ids: query.ids, seqs: query.seqs, next: query.next, more: query.more });
+
+for (const c of VECTORS.exact_cases) {
+  test(`exact: ${c.name}`, async () => {
+    const rows = exactRows(c);
+    const reader = new aq.MemoryReader();
+    for (const row of rows) reader.put(row);
+    for (const query of c.queries) {
+      // a cursor as a request names it: the digits read exactly, as a stream's are
+      const paging = 'before' in query;
+      const text = paging ? query.before : query.since;
+      const cursor = text === null ? null : aq.streamCursor(null, text);
+      const page = paging ? aq.pageBefore(rows, cursor, query.limit) : aq.pageSince(rows, cursor, query.limit);
+      const read = paging ? await reader.before(cursor, query.limit) : await reader.since(cursor, query.limit);
+      assert.deepEqual(shownAs(page), asked(query), JSON.stringify(query));
+      assert.deepEqual(read.map((r) => String(r.id)), query.ids, JSON.stringify(query));
+    }
+    assert.equal(String(await reader.latest()), c.latest);
+  });
+}
+
 // --- configuration ------------------------------------------------------------------------------
 
-for (const [values, names] of [
+for (const [values, names, given] of [
   [{ [aq.STORE]: 'redis' }, 'question.store must be memory or postgres'],
   [{ [aq.AUTH]: 'basic' }, 'question.auth must be one of none, oauth2'],
   [{ [aq.AUTH]: 'proxy' }, 'question.auth must be one of none, oauth2'],
   [{ [aq.AUTH]: 'oauth2' }, 'set question.auth.oauth2.issuer or question.auth.oauth2.jwks-url'],
   [{ [`${aq.POSTGRES_PREFIX}port`]: 'db' }, 'question.store.postgres.port must be a port number'],
-  [{ [aq.POLL]: '0' }, 'question.poll must be a duration']
+  [{ [aq.POLL]: '0' }, 'question.poll must be a duration'],
+  // a switch is true or false: any other value stops the boot instead of being read as on
+  [{ [`${aq.POSTGRES_PREFIX}ssl`]: 'off' }, 'question.store.postgres.ssl must be true or false', 'off'],
+  [{ [`${aq.POSTGRES_PREFIX}ssl`]: 'no' }, 'question.store.postgres.ssl must be true or false', 'no'],
+  [{ [`${aq.POSTGRES_PREFIX}ssl`]: 0 }, 'question.store.postgres.ssl must be true or false', 'the number 0'],
+  // a number is ASCII digits: the digits of another script, a sign and a number past 2**53 - 1 are refused
+  [{ [`${aq.POSTGRES_PREFIX}port`]: '\u0665\u0664\u0663\u0662' }, 'question.store.postgres.port must be a port number', 'Arabic-Indic digits'],
+  [{ [`${aq.POSTGRES_PREFIX}port`]: '+5432' }, 'question.store.postgres.port must be a port number', 'a plus sign'],
+  [{ [`${aq.POSTGRES_PREFIX}timeout.ms`]: '\uff15\uff10\uff10' }, 'question.store.postgres.timeout.ms must be a whole number of milliseconds > 0', 'fullwidth digits'],
+  [{ [`${aq.POSTGRES_PREFIX}timeout.ms`]: 9007199254740992 }, 'question.store.postgres.timeout.ms must be a whole number of milliseconds > 0', 'one past the largest whole number'],
+  // a duration is such a number and, right after it, a unit
+  [{ [aq.POLL]: '\u0663s' }, 'question.poll must be a duration', 'an Arabic-Indic digit'],
+  [{ [aq.POLL]: '1 s' }, 'question.poll must be a duration', 'a space before the unit'],
+  [{ [aq.REPLY_TIMEOUT]: '1.5m' }, 'question.reply.timeout must be a duration', 'a fraction'],
+  [{ [aq.REPLY_TIMEOUT]: '9007199254741s' }, 'question.reply.timeout must be a duration', 'a second past the most milliseconds'],
+  [{ [aq.POLL]: '9'.repeat(5000) }, 'question.poll must be a duration', 'five thousand digits'],
+  // a setting that sets a timer takes no more than a timer holds in both packs: 2147483647 ms
+  [{ [aq.POLL]: '2147483648ms' }, 'question.poll must be a duration', 'a millisecond past what a timer holds'],
+  [{ [aq.POLL]: '25d' }, 'question.poll must be a duration', '25 days'],
+  [{ [aq.REPLY_TIMEOUT]: 2147484 }, 'question.reply.timeout must be a duration', 'a second past what a timer holds'],
+  [{ [`${aq.POSTGRES_PREFIX}timeout.ms`]: 2147483648 }, 'question.store.postgres.timeout.ms must be a whole number of milliseconds > 0', 'a millisecond past what a timer holds'],
+  // the host's keep-alive interval is how often a quiet stream looks for its device: the key's own message
+  [{ 'event.stream.keep.alive': '30d' }, 'event.stream.keep.alive must be a duration such as 30s, 2m or 500ms (seconds, ms, s, m, h, d), or 0 for none', '30 days'],
+  [{ 'event.stream.keep.alive': '2147483648ms' }, 'event.stream.keep.alive must be a duration such as 30s, 2m or 500ms (seconds, ms, s, m, h, d), or 0 for none', 'a millisecond past what a timer holds'],
+  // a port is 1 to 65535
+  [{ [`${aq.POSTGRES_PREFIX}port`]: 65536 }, 'question.store.postgres.port must be a port number', 'one past the highest port'],
+  [{ [`${aq.POSTGRES_PREFIX}port`]: '70000' }, 'question.store.postgres.port must be a port number', '70000'],
+  [{ [`${aq.POSTGRES_PREFIX}port`]: 0 }, 'question.store.postgres.port must be a port number', 'port 0'],
+  // a setting's text is trimmed by the white space of the number rule: any other character is part of it
+  [{ [aq.STORE]: '\u0085memory' }, 'question.store must be memory or postgres', 'a next-line character before'],
+  [{ [aq.STORE]: 'memory\ufeff' }, 'question.store must be memory or postgres', 'a byte order mark after'],
+  [{ [aq.AUTH]: '\u001fnone' }, 'question.auth must be one of none, oauth2', 'a unit separator before']
 ]) {
-  test(`the boot fails by name: ${names}`, () => {
+  test(`the boot fails by name: ${names}${given ? ` - ${given}` : ''}`, () => {
     for (const [key, value] of Object.entries({ ...BASE, ...values })) appConfig().set(key, value);
     try {
       assert.throws(() => aq.configure(), (e) => e instanceof aq.QuestionError && e.message.includes(names));
@@ -202,6 +386,97 @@ test("the postgres settings follow the audit store's", () => {
     assert.equal(clear.settings.oauth2Scopes, 'openid profile email');
   } finally {
     clear();
+  }
+});
+
+test('the settings read a number, a duration and a switch by the one rule', () => {
+  // the text a ${NAME:default} reference resolves to and the value a YAML file holds are read alike: a switch in any
+  // letter case, a whole number or a duration with white space around it
+  const clear = configure({ ...BASE, [`${aq.POSTGRES_PREFIX}ssl`]: 'FALSE', [`${aq.POSTGRES_PREFIX}port`]: ' 6543\n',
+    [`${aq.POSTGRES_PREFIX}timeout.ms`]: 2500.0, [aq.POLL]: ' 007s ', [aq.REPLY_TIMEOUT]: 3.0 });
+  try {
+    const s = clear.settings;
+    assert.equal(s.postgres.ssl, false);
+    assert.equal(s.postgres.port, 6543);
+    assert.equal(s.postgres.statement_timeout, 2500);
+    assert.equal(s.pollMs, 7000);
+    assert.equal(s.replyTimeoutMs, 3000);
+    appConfig().set(`${aq.POSTGRES_PREFIX}ssl`, 'True');
+    assert.deepEqual(aq.configure().postgres.ssl, { rejectUnauthorized: false });
+    appConfig().set(`${aq.POSTGRES_PREFIX}ssl`, '');
+    assert.deepEqual(aq.configure().postgres.ssl, { rejectUnauthorized: false }, 'an empty value is the default');
+  } finally {
+    clear();
+  }
+});
+
+test('a setting that sets a timer takes the longest wait a timer holds', () => {
+  // 2147483647 ms is the longest delay a timer holds, so it is the most such a setting takes in both packs - in any
+  // unit - the host's keep-alive among them; and a port is at most 65535
+  const clear = configure({ ...BASE, [aq.POLL]: '2147483647ms', [aq.REPLY_TIMEOUT]: '24d', [`${aq.POSTGRES_PREFIX}timeout.ms`]: '2147483647',
+    [`${aq.POSTGRES_PREFIX}port`]: 65535, 'event.stream.keep.alive': '2147483s' });
+  try {
+    const s = clear.settings;
+    assert.equal(s.pollMs, 2_147_483_647);
+    assert.equal(s.replyTimeoutMs, 2_073_600_000);
+    assert.equal(s.postgres.statement_timeout, 2147483647);
+    assert.equal(s.postgres.port, 65535);
+    appConfig().set(`${aq.POSTGRES_PREFIX}port`, '1');
+    assert.equal(aq.configure().postgres.port, 1);
+    // a keep-alive that is no duration is the host's to refuse, by the same message, when it starts
+    appConfig().set('event.stream.keep.alive', 'soon');
+    assert.equal(aq.configure().pollMs, 2_147_483_647);
+  } finally {
+    clear();
+  }
+});
+
+test('a quiet stream looks for its device at the keep-alive a timer holds', () => {
+  // at the host's keep-alive interval; every 30 seconds when the host sends none, and when the interval is longer
+  // than a timer holds - where the timer would fire at once, over and over
+  const read = (value) => {
+    appConfig().set('event.stream.keep.alive', value);
+    return aq.keepAliveMs();
+  };
+  try {
+    assert.deepEqual(['1s', '500ms', '2147483647ms'].map(read), [1000, 500, 2_147_483_647]);
+    assert.deepEqual(['2147483648ms', '25d', '30d', '9007199254740s'].map(read), Array(4).fill(30_000));
+  } finally {
+    appConfig().set('event.stream.keep.alive', undefined);
+  }
+});
+
+test("a setting's text is trimmed by the white space of the number rule", () => {
+  // a setting's text loses the 24 characters around it and no other, so both packs read the same value from one file:
+  // a byte order mark, a next-line character or a separator - white space to one runtime's own trim only - is part of it
+  const clear = configure({ ...BASE, [aq.STORE]: '\u00a0memory\u3000', [aq.AUTH]: '\u2028none\t', [aq.PAGE_TITLE]: '\u2003Questions\u205f',
+    [aq.REPLY_TOKEN]: '\ufefftoken\u0085', [aq.OAUTH2_AUDIENCE]: '\u001caudience\u001f' });
+  try {
+    const s = clear.settings;
+    assert.equal(s.store, 'memory');
+    assert.equal(s.auth, 'none');
+    assert.equal(s.pageTitle, 'Questions');
+    assert.equal(s.replyToken, '\ufefftoken\u0085');
+    assert.equal(s.oauth2Audience, '\u001caudience\u001f');
+  } finally {
+    clear();
+  }
+});
+
+test("a stream reads the host's keep-alive by the duration rule", () => {
+  // the keep-alive is the host's setting, and the host reads it by the rule: a stream looks for its device at the
+  // same interval, whatever unit the setting names, and at the default when the value is one the host refuses
+  const read = (value) => {
+    appConfig().set('event.stream.keep.alive', value);
+    return aq.keepAliveMs();
+  };
+  try {
+    assert.deepEqual(['1s', '500ms', ' 2m ', '1h', '1d', 45, '007', '0', 0, '0d'].map(read),
+      [1000, 500, 120_000, 3_600_000, 86_400_000, 45_000, 7000, 0, 0, 0]);
+    assert.equal(read(undefined), 30_000, 'no value is the default');
+    assert.deepEqual(['soon', '\u0663s', '2 m', '30S', '1.5m', '9007199254741s', true].map(read), Array(7).fill(30_000));
+  } finally {
+    appConfig().set('event.stream.keep.alive', undefined);
   }
 });
 
@@ -247,6 +522,7 @@ test('the intake accepts the event and wakes the feed', async () => {
 class FakeReply {
   constructor() {
     this.posts = [];
+    this.texts = []; // each click as it arrived: a number past a double shows every digit only here
     this.onPost = null;
     this.jwks = { keys: [] };
     this.server = http.createServer((req, res) => {
@@ -255,8 +531,10 @@ class FakeReply {
       const chunks = [];
       req.on('data', (c) => chunks.push(c));
       req.on('end', async () => {
-        const body = JSON.parse(Buffer.concat(chunks).toString() || '{}');
+        const text = Buffer.concat(chunks).toString();
+        const body = JSON.parse(text || '{}');
         this.posts.push({ body, authorization: req.headers.authorization ?? null });
+        this.texts.push(text);
         if (this.onPost) await this.onPost(body);
         if (body.ticket === 't-expired') return send(410, { type: 'nothing-waiting', run: 'fresh' });
         if (body.ticket === 't-refused') return send(200, { type: 'approval', turn: 2, error: 'not a call waiting for approval', calls: CALLS });
@@ -329,6 +607,99 @@ test('the replay and the history page the record', async () => {
     assert.equal(page.more, false);
     assert.equal((await getJson(`${host}/questions?since=x`))[0], 400);
     assert.equal((await getJson(`${host}/questions?before=x`))[0], 400);
+  } finally {
+    clear();
+  }
+});
+
+test('the list reads its numbers by the rule', async () => {
+  // since and before are numbers of the record, limit is a whole number: ASCII digits, or the 400 - the same request
+  // gets the same answer from both packs
+  const clear = configure(BASE);
+  try {
+    sevenRows();
+    const refusal = 'since, before and limit must be whole numbers';
+    // another script's three, a sign, a fraction, a space, one past the largest number the record holds
+    for (const query of ['since=%D9%A3', 'before=%D9%A3', 'since=%2B3', 'since=3.0', 'since=%203', 'before=3%20', `since=${2n ** 63n}`,
+      `before=${2n ** 63n}`, 'limit=%D9%A3', 'limit=%2B3', 'limit=3.0', 'limit=1%200', `limit=${2n ** 53n}`, 'before=&limit=x']) {
+      const [status, body] = await getJson(`${host}/questions?${query}`);
+      assert.equal(status, 400, query);
+      assert.equal(body.message, refusal, query);
+    }
+    let [status, page] = await getJson(`${host}/questions?since=003&limit=%202%20`);
+    assert.equal(status, 200);
+    assert.deepEqual(page.rows.map((r) => r.id), [4, 3], 'leading zeros are digits; white space around a limit is ignored');
+    assert.equal(page.since, 3);
+    [status, page] = await getJson(`${host}/questions?before=${2n ** 63n - 1n}&limit=${2n ** 53n - 1n}`);
+    assert.equal(status, 200);
+    assert.equal(page.rows.length, 7, 'the largest cursor and the largest limit: every row, a page of the most it takes');
+    const reader = aq.reader();
+    reader.putConversation(conversation(CONVERSATION_A, '2026-11-19T09:00:00.000Z'), [turn(1)]);
+    reader.putConversation(conversation(CONVERSATION_B, '2026-11-19T10:00:00.000Z'), [turn(1)]);
+    for (const query of ['limit=%D9%A1', 'limit=%2B1', 'limit=1.0', `limit=${2n ** 53n}`]) {
+      const [refused, body] = await getJson(`${host}/transcripts?${query}`);
+      assert.equal(refused, 400, query);
+      assert.equal(body.message, 'limit must be a whole number', query);
+    }
+    const [listed, transcripts] = await getJson(`${host}/transcripts?limit=%2001%20`);
+    assert.equal(listed, 200);
+    assert.deepEqual(transcripts.conversations.map((c) => c.conversation), [CONVERSATION_B]);
+  } finally {
+    clear();
+  }
+});
+
+/** JSON as a client that keeps every digit reads it: a whole number a double does not hold exactly is a BigInt. */
+const exactJson = (text) => JSON.parse(text, (_key, value, context) => (
+  typeof value === 'number' && !Number.isSafeInteger(value) && /^-?\d+$/.test(context.source) ? BigInt(context.source) : value));
+
+test('a row past the whole numbers a double holds is sent with every digit', async () => {
+  // the record's id and seq are BIGINT columns: a page, a stream's event and a refusal tell a row by the numbers it
+  // has - a double would round them, lose a row whose id rounds to another's and put the page in another order
+  const clear = configure(BASE);
+  const controller = new AbortController();
+  try {
+    const c = VECTORS.exact_cases[0];
+    for (const row of exactRows(c)) aq.reader().put(row);
+    for (const query of c.queries) {
+      const named = 'before' in query ? `before=${query.before ?? ''}` : `since=${query.since}`;
+      const response = await fetch(`${host}/questions?${named}&limit=${query.limit}`);
+      assert.equal(response.status, 200, named);
+      assert.deepEqual(shownAs(exactJson(await response.text())), asked(query), named);
+    }
+    const stream = await fetch(`${host}/questions/events`, { headers: { 'last-event-id': '9223372036854775806' }, signal: controller.signal });
+    const first = await frames(stream)();
+    assert.equal(first[0], 'event: question');
+    const sent = exactJson(first[1].slice('data: '.length));
+    assert.deepEqual([String(sent.id), String(sent.seq)], ['9007199254740994', '9223372036854775807']);
+    const body = { decisions: [{ id: 'toolu_01A', approved: true }] };
+    let response = await postJson(`${host}/questions/9007199254740992/decide`, body);
+    assert.equal(response.status, 409);
+    assert.equal((await response.json()).message, 'row 9007199254740992 is an advice - nothing to decide');
+    response = await postJson(`${host}/questions/9007199254740995/decide`, body);
+    assert.equal(response.status, 404);
+    assert.equal((await response.json()).message, 'row 9007199254740995 is not in the record');
+  } finally {
+    controller.abort();
+    clear();
+  }
+});
+
+test('health tells a cursor past the whole numbers a double holds in its digits', async () => {
+  // the health reply is rendered by the host, which renders no number past 2**53 - 1: the feed's cursor is a number
+  // up to there and its digits, as text, beyond - the same reply from both packs
+  const clear = configure(BASE);
+  try {
+    put(adviceEvent(), 1, 2 ** 53 - 1);
+    await aq.feed.pollOnce();
+    let info = await aq.questionHealth({ type: 'info' });
+    assert.equal(info.feed, 9007199254740991);
+    for (const row of exactRows(VECTORS.exact_cases[0])) aq.reader().put(row);
+    await aq.feed.pollOnce();
+    info = await aq.questionHealth({ type: 'info' });
+    assert.equal(info.feed, '9223372036854775807');
+    assert.deepEqual(info.rows, { advice: 2, open: 2, answered: 1, expired: 1 });
+    assert.equal(JSON.parse(JSON.stringify(info)).feed, '9223372036854775807', "the host's renderer takes the map");
   } finally {
     clear();
   }
@@ -525,6 +896,24 @@ test('a decision is forwarded and the row is re-read as the recorder left it', a
   }
 });
 
+test('a whole number past a double in a decision and in a row is sent with every digit', async () => {
+  // the click forwards the decisions and answers with the row: a whole number past Number.MAX_SAFE_INTEGER - a BigInt in
+  // this pack - goes to the reply endpoint and to the invoker with every digit, where JSON.stringify alone refuses one
+  const clear = configure({ ...BASE, [aq.REPLY_TOKEN]: 'channel-app-bearer' });
+  try {
+    const calls = [{ id: 'toolu_01A', name: 'transfer_units', route: 'demo.units.transfer', wait: true, input: { units: 2n ** 60n + 1n } }];
+    const row = put(waitEvent({ ticket: 't-answer', base: replyUrl, calls }), 1, 1);
+    const request = new AsyncHttpRequest().setMethod('POST').setUrl(`/questions/${row.id}/decide`).setPathParameter('id', String(row.id))
+      .setBody({ decisions: [{ id: 'toolu_01A', answer: 9007199254740993n }] });
+    const answered = await aq.questionDecide({}, request.toMap());
+    assert.equal(answered.getStatus(), 200);
+    assert.ok(reply.texts.at(-1).includes('"answer":9007199254740993'), reply.texts.at(-1));
+    assert.ok(answered.body.includes('"units":1152921504606846977'), answered.body);
+  } finally {
+    clear();
+  }
+});
+
 test('the transcripts are browsed from the audit store', async () => {
   const clear = configure(BASE);
   try {
@@ -554,6 +943,17 @@ test('the transcripts are browsed from the audit store', async () => {
     assert.equal((await getJson(`${host}/transcripts/${'f'.repeat(32)}`))[0], 404);
     assert.equal((await getJson(`${host}/transcripts/not-a-conversation`))[0], 400);
     assert.equal((await getJson(`${host}/transcripts?before=yesterday`))[0], 400);
+    // before is a time by the one reader of both packs: at an offset it is the same instant - the plus sign of an
+    // offset is %2B in a URL, where a bare + is a space - and a time without an offset is none
+    const [atAnOffsetStatus, atAnOffset] = await getJson(`${host}/transcripts?before=2026-11-19T12:00:00%2B01:00&limit=1`);
+    assert.equal(atAnOffsetStatus, 200);
+    assert.deepEqual(atAnOffset.conversations.map((c) => c.conversation), [CONVERSATION_B]);
+    for (const text of ['2026-11-19T12:00:00+01:00', '2026-11-19T11:00:00', '2026-11-19T11:00:00z', '2026-11-19%2011:00:00Z',
+      '2026-11-19T11Z', '20261119T110000Z']) {
+      const [refusedStatus, refused] = await getJson(`${host}/transcripts?before=${text}`);
+      assert.equal(refusedStatus, 400, text);
+      assert.equal(refused.message, 'before must be an ISO-8601 time', text);
+    }
     assert.equal((await getJson(`${host}/transcripts?limit=x`))[0], 400);
   } finally {
     clear();
@@ -585,6 +985,10 @@ test('the oauth2 mode guards every read and the click', async () => {
     [status, config] = await getJson(`${host}/questions?since=0`, bearer);
     assert.equal(status, 200);
     assert.deepEqual(config.rows.map((r) => r.id), [1]);
+    // the token loses the white space of the number rule around it and no other: a next-line character is part of it
+    // in both packs, where the other runtime's own trim took it off and let the token pass
+    assert.equal((await getJson(`${host}/questions?since=0`, { authorization: `Bearer ${token}\u00a0` }))[0], 200);
+    assert.equal((await getJson(`${host}/questions?since=0`, { authorization: `Bearer ${token}\u0085` }))[0], 401);
     assert.equal((await getJson(`${host}/transcripts`, bearer))[0], 200);
     response = await postJson(`${host}/questions/${row.id}/decide`, { decisions, decided_by: 'spoof' }, bearer);
     assert.equal(response.status, 200);

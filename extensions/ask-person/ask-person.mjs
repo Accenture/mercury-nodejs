@@ -97,8 +97,34 @@ export const AUDIT_INSTANCES = 'ask.audit.instances';
 export const AUDIT_TIMEOUT = 'ask.audit.timeout';
 
 export const MISSING_POSTGRES = 'ask.audit is postgres but the pg driver is not installed - npm install pg';
-const DURATION = /^(\d+)\s*(ms|s|m|h|d)?$/;
+// how a number is read, the same in both packs and in every extension. The white space ignored around a number and a
+// duration: the characters JavaScript's trim() and Python's str.strip() both take for white space, so neither pack
+// accepts a character the other refuses
+const SPACE = String.raw`[\t-\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]`;
+// the same 24 characters where they stand around a text, to take off: a required text is blank and a setting's text is
+// trimmed by these and no other. Each runtime's own trim takes a few more - this one's U+FEFF, the Python twin's
+// U+001C to U+001F and U+0085 - which here are characters of a name. The lookbehind starts a match only at a run's
+// first character, so the scan stays linear
+const AROUND = new RegExp(`^${SPACE}+|(?<!${SPACE})${SPACE}+$`, 'g');
+// the digits 0 to 9 and no other: \d here, where the Python twin asks for them by flag. A number is at most
+// Number.MAX_SAFE_INTEGER (2**53 - 1), the largest whole number both packs hold exactly: above it this pack's numbers
+// round, and the twins would read two different numbers from one message
+const WHOLE = new RegExp(String.raw`^${SPACE}*(\d+)${SPACE}*$`);
+const DURATION = new RegExp(String.raw`^${SPACE}*(\d+)(ms|s|m|h|d)?${SPACE}*$`);
 const UNIT_MS = { ms: 1, s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 };
+// the longest delay a timer holds, in milliseconds (2**31 - 1, about 24.8 days): on a longer one setInterval fires
+// every millisecond and AbortSignal.timeout aborts at once, so a setting that sets a timer takes no more - in both packs
+const MAX_TIMER_MS = 2147483647;
+// the highest port a connection can name
+const MAX_PORT = 65535;
+// the largest turn the question record holds: its turn column is a 32-bit INTEGER (schema/postgres.sql)
+const MAX_TURN = 2147483647;
+// a time as both packs read one: a date, an upper-case T, a time to the minute or to the second - the second with a
+// fraction of one to nine digits at most - and Z or an offset in hours and minutes
+const ISO_TIME = /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d)(?::(\d\d)(?:\.(\d{1,9}))?)?(?:Z|([+-])(\d\d):(\d\d))$/;
+// the instants both packs can write, in milliseconds: 0001-01-01T00:00:00.000Z and 9999-12-31T23:59:59.999Z
+const MIN_TIME_MS = -62_135_596_800_000;
+const MAX_TIME_MS = 253_402_300_799_999;
 const DURATION_RULE = 'a duration such as 30m, 12h or 2d (seconds, s, m, h, d)';
 // the base64url alphabet without padding - a ticket part outside it is malformed, never decoded leniently
 const BASE64URL = /^[A-Za-z0-9_-]+$/;
@@ -126,7 +152,8 @@ export class ReplyError extends Error {
 
 const isMap = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
 const isText = (value) => typeof value === 'string';
-const isWhole = (value) => typeof value === 'number' && Number.isInteger(value);
+/** The entry of a name in a table - its own keys only, never a member every object inherits (constructor, toString). */
+const own = (table, name) => (Object.hasOwn(table, name) ? table[name] : undefined);
 
 /** The order sort() takes by default, written out: by UTF-16 code unit, never by locale - a ticket's payload is signed in it. */
 function byCodeUnit(a, b) {
@@ -134,45 +161,139 @@ function byCodeUnit(a, b) {
   return a > b ? 1 : 0;
 }
 
+/**
+ * JSON as the record, the engine and a client read it, with a BigInt written as the number it is - every digit, where
+ * JSON.stringify alone refuses one. A whole number past Number.MAX_SAFE_INTEGER reaches this pack as a BigInt - in a
+ * waiting call's input, from an engine - and the Python twin writes such a number with every digit too.
+ */
+const toJson = (value) => JSON.stringify(value, (_key, item) => (typeof item === 'bigint' ? JSON.rawJSON(String(item)) : item));
+
 // --- durations and times ----------------------------------------------------------------------
 
-/** Milliseconds from a whole number of seconds or a duration such as 500ms, 30m, 12h or 2d; null otherwise. */
-export function durationMs(value) {
-  if (typeof value === 'boolean') return null;
-  if (typeof value === 'number') return Number.isInteger(value) && value >= 0 ? value * 1000 : null;
-  if (!isText(value)) return null;
-  const match = DURATION.exec(value.trim());
-  if (!match) return null;
-  return Number.parseInt(match[1], 10) * UNIT_MS[match[2] ?? 's'];
+/**
+ * What a number is read from: a string as written, or the digits of a JSON number with a whole value - an integer,
+ * which is all this pack sees of a float such as 16000.0. Null for anything else: a boolean, a fraction, a number
+ * beyond Number.MAX_SAFE_INTEGER.
+ */
+function numberText(value) {
+  if (isText(value)) return value;
+  return typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : null;
 }
 
-/** An ISO-8601 time with an offset or Z, as a Date; null when it is not one. */
+/** The whole number a run of ASCII digits spells, or null above Number.MAX_SAFE_INTEGER. */
+function digits(run) {
+  const number = Number(run);
+  return Number.isSafeInteger(number) ? number : null;
+}
+
+/**
+ * The whole number a value spells - a JSON number with a whole value, or ASCII digits with white space around them at
+ * most - up to Number.MAX_SAFE_INTEGER; null when it spells none: a sign, an underscore, a point or an exponent in
+ * text, a digit of another script.
+ */
+export function wholeNumber(value) {
+  const match = WHOLE.exec(numberText(value) ?? '');
+  return match ? digits(match[1]) : null;
+}
+
+/**
+ * Milliseconds from a whole number of seconds or a duration such as 500ms, 30m, 12h or 2d - such a number and, right
+ * after it, one of ms, s, m, h, d - up to Number.MAX_SAFE_INTEGER milliseconds; null when the value is neither.
+ */
+export function durationMs(value) {
+  const match = DURATION.exec(numberText(value) ?? '');
+  const count = match ? digits(match[1]) : null;
+  if (count === null) return null;
+  const ms = count * UNIT_MS[match[2] ?? 's'];
+  return Number.isSafeInteger(ms) ? ms : null;
+}
+
+/**
+ * What a switch is set to: the boolean, or the text true or false in any letter case; no value and an empty one are
+ * the default. Null for any other value - it is never read as off.
+ */
+export function switchValue(value, defaultValue) {
+  if (value === undefined || value === null || value === '') return defaultValue;
+  if (typeof value === 'boolean') return value;
+  const lowered = isText(value) ? value.toLowerCase() : '';
+  if (lowered !== 'true' && lowered !== 'false') return null;
+  return lowered === 'true';
+}
+
+/**
+ * A text without the white space around it - the 24 characters of the number rule, the same in both packs, where
+ * trim() alone takes a few more. A blank text leaves nothing.
+ */
+const trimmed = (value) => value.replace(AROUND, '');
+
+/**
+ * An ISO-8601 time with an offset or Z, as a Date; null when it is not one. One reader in both packs: a date
+ * YYYY-MM-DD, an upper-case T, a time HH:MM or HH:MM:SS - the second with a fraction of one to nine digits at most -
+ * then Z or +HH:MM / -HH:MM, and nothing before or after it; a date the calendar has, in the years 0001 to 9999 as
+ * written and in UTC. The instant is read to the millisecond: a longer fraction is cut, never rounded.
+ */
 export function parseIso(text) {
-  const candidate = text.trim();
-  if (!/^\d{4}-\d{2}-\d{2}/.test(candidate)) return null;
-  const ms = Date.parse(candidate);
-  return Number.isNaN(ms) ? null : new Date(ms);
+  const match = ISO_TIME.exec(text);
+  if (match === null) return null;
+  const [year, month, day, hour, minute, second, offsetHours, offsetMinutes] = [1, 2, 3, 4, 5, 6, 9, 10].map((at) => Number(match[at] ?? 0));
+  if (year < 1 || hour > 23 || minute > 59 || second > 59 || offsetHours > 23 || offsetMinutes > 59) return null;
+  // the date as written, at midnight UTC: setUTCFullYear takes a year before 100 as it is, and a date the calendar
+  // does not have comes back as another
+  const written = new Date(0);
+  written.setUTCFullYear(year, month - 1, day);
+  if (written.getUTCFullYear() !== year || written.getUTCMonth() !== month - 1 || written.getUTCDate() !== day) return null;
+  const millisecond = Number((match[7] ?? '').padEnd(3, '0').slice(0, 3));
+  const offset = (match[8] === '-' ? -1 : 1) * (offsetHours * 60 + offsetMinutes);
+  const ms = written.getTime() + ((hour * 60 + minute - offset) * 60 + second) * 1000 + millisecond;
+  return ms < MIN_TIME_MS || ms > MAX_TIME_MS ? null : new Date(ms);
+}
+
+/**
+ * True when a time is before another: by their instants, as the reference store compares two stamps - so a time
+ * written at an offset or to the minute is in its place - and by their texts when one of them is no time.
+ */
+function earlier(left, right) {
+  const first = parseIso(left);
+  const second = parseIso(right);
+  return first === null || second === null ? left < right : first.getTime() < second.getTime();
+}
+
+/**
+ * When a wait expires - requested_at plus its ttl - or null when that is not before the year 10000: a time neither
+ * pack can write.
+ */
+function expiryOf(requestedAt, ttlMs) {
+  const ms = (parseIso(requestedAt) ?? new Date()).getTime() + ttlMs;
+  return ms > MAX_TIME_MS ? null : new Date(ms);
 }
 
 // --- configuration ----------------------------------------------------------------------------
 
 function text(config, key, defaultValue = '') {
   const value = config.get(key);
-  return value === undefined || value === null ? defaultValue : String(value).trim();
+  return value === undefined || value === null ? defaultValue : trimmed(String(value));
 }
 
+/**
+ * A switch of the configuration, or an AskError naming the key: a value that is neither true nor false stops the boot
+ * instead of leaving the switch off.
+ */
 function flag(config, key, defaultValue) {
-  const value = config.get(key);
-  if (value === undefined || value === null) return defaultValue;
-  if (typeof value === 'boolean') return value;
-  return ['true', 'yes', 'on', '1'].includes(String(value).trim().toLowerCase());
+  const value = switchValue(config.get(key), defaultValue);
+  if (value === null) throw new AskError(`${key} must be true or false`);
+  return value;
 }
 
 /** A list of names from a YAML list or a comma-separated text (a -D override). */
 function names(value) {
   if (value === undefined || value === null) return [];
   const items = Array.isArray(value) ? value : String(value).split(',');
-  return items.map((item) => String(item).trim()).filter(Boolean);
+  return items.map((item) => trimmed(String(item))).filter(Boolean);
+}
+
+/** Set a name of the configuration as a table's own key - __proto__ included, which a plain assignment would lose. */
+function setOwn(table, name, value) {
+  Object.defineProperty(table, name, { value, enumerable: true, writable: true, configurable: true });
 }
 
 /** The mapping a YAML list of {keyName, valueName} maps gives. */
@@ -182,7 +303,7 @@ function pairsOfList(items, keyName, valueName, setting) {
     if (!isMap(item) || !item[keyName] || !item[valueName]) {
       throw new AskError(`${setting} entries need ${keyName} and ${valueName}`);
     }
-    result[String(item[keyName]).trim()] = String(item[valueName]).trim();
+    setOwn(result, trimmed(String(item[keyName])), trimmed(String(item[valueName])));
   }
   return result;
 }
@@ -191,12 +312,12 @@ function pairsOfList(items, keyName, valueName, setting) {
 function pairsOfText(given, keyName, valueName, setting) {
   const result = {};
   for (const part of given.split(',')) {
-    if (!part.trim()) continue;
+    if (!trimmed(part)) continue;
     const at = part.indexOf('=');
-    const key = at < 0 ? '' : part.slice(0, at).trim();
-    const target = at < 0 ? '' : part.slice(at + 1).trim();
+    const key = at < 0 ? '' : trimmed(part.slice(0, at));
+    const target = at < 0 ? '' : trimmed(part.slice(at + 1));
     if (!key || !target) throw new AskError(`${setting} takes ${keyName}=${valueName} pairs`);
-    result[key] = target;
+    setOwn(result, key, target);
   }
   return result;
 }
@@ -208,19 +329,23 @@ function pairs(value, keyName, valueName, setting) {
   return pairsOfText(String(value), keyName, valueName, setting);
 }
 
+/** A setting that sets a timer: a duration of more than nothing and of no more than a timer holds. */
 function timeout(config, key, defaultValue) {
   const value = config.get(key);
   const ms = durationMs(value === undefined || value === null ? defaultValue : value);
-  if (ms === null || ms <= 0) throw new AskError(`${key} must be ${DURATION_RULE} > 0`);
+  if (ms === null || ms <= 0 || ms > MAX_TIMER_MS) throw new AskError(`${key} must be ${DURATION_RULE} > 0`);
   return ms;
 }
 
-/** A whole number >= minimum (a count of instances, a number of milliseconds). */
-function whole(config, key, defaultValue, minimum) {
+/**
+ * A whole number >= minimum (a count of instances, a number of milliseconds) and, for a key that sets a timer, of no
+ * more than a timer holds.
+ */
+function whole(config, key, defaultValue, minimum, maximum = Number.MAX_SAFE_INTEGER) {
   const value = config.get(key);
-  const given = String(value === undefined || value === null ? defaultValue : value).trim();
-  if (!/^\d+$/.test(given) || Number.parseInt(given, 10) < minimum) throw new AskError(`${key} must be a whole number >= ${minimum}`);
-  return Number.parseInt(given, 10);
+  const number = wholeNumber(value === undefined || value === null ? defaultValue : value);
+  if (number === null || number < minimum || number > maximum) throw new AskError(`${key} must be a whole number >= ${minimum}`);
+  return number;
 }
 
 /**
@@ -228,12 +353,12 @@ function whole(config, key, defaultValue, minimum) {
  * ask.audit.postgres. prefix; the password a reference, never logged.
  */
 function auditPostgres(config, timeoutMs) {
-  const portText = text(config, `${AUDIT_POSTGRES_PREFIX}port`, '5432');
-  if (!/^\d+$/.test(portText) || Number.parseInt(portText, 10) <= 0) throw new AskError(`${AUDIT_POSTGRES_PREFIX}port must be a port number`);
-  const ssl = text(config, `${AUDIT_POSTGRES_PREFIX}ssl`, 'true').toLowerCase() !== 'false';
+  const port = wholeNumber(config.get(`${AUDIT_POSTGRES_PREFIX}port`) ?? 5432);
+  if (port === null || port < 1 || port > MAX_PORT) throw new AskError(`${AUDIT_POSTGRES_PREFIX}port must be a port number`);
+  const ssl = flag(config, `${AUDIT_POSTGRES_PREFIX}ssl`, true);
   return {
     host: text(config, `${AUDIT_POSTGRES_PREFIX}host`, '127.0.0.1'),
-    port: Number.parseInt(portText, 10),
+    port,
     database: text(config, `${AUDIT_POSTGRES_PREFIX}database`, 'mercury'),
     user: text(config, `${AUDIT_POSTGRES_PREFIX}username`) || undefined,
     password: text(config, `${AUDIT_POSTGRES_PREFIX}password`) || undefined,
@@ -256,7 +381,7 @@ export function loadSettings(config) {
   const replyUrl = text(config, REPLY_URL).replace(TRAILING_SLASHES, '');
   const auth = text(config, REPLY_AUTH, 'none').toLowerCase();
   const audit = text(config, AUDIT, 'memory').toLowerCase();
-  const postgresTimeoutMs = whole(config, `${AUDIT_POSTGRES_PREFIX}timeout.ms`, 5000, 1);
+  const postgresTimeoutMs = whole(config, `${AUDIT_POSTGRES_PREFIX}timeout.ms`, 5000, 1, MAX_TIMER_MS);
   const settings = {
     enabled,
     channels: names(config.get(CHANNELS)),
@@ -349,19 +474,47 @@ export function issueTicket(payload, key) {
   return `${TICKET_VERSION}.${b64u(encoded)}.${b64u(mac(encoded, key))}`;
 }
 
+/**
+ * True for text a ticket's payload can carry: not empty, and every character one UTF-8 can write - a lone surrogate is
+ * half of a character, and the canonical form keeps Unicode as it is.
+ */
+const carried = (text) => isText(text) && text.length > 0 && text.isWellFormed();
+
+/**
+ * A wait's payload: the five fields and no other - a graph id and a correlation id a ticket can carry, a turn from 0, a
+ * wait's kind and an expiry, the numbers integers both packs hold.
+ */
 function payloadIsValid(payload) {
   if (!isMap(payload)) return false;
   const keys = Object.keys(payload).sort(byCodeUnit).join(',');
   if (keys !== 'c,e,g,k,t') return false;
-  return isText(payload.g) && payload.g.length > 0 && isText(payload.c) && payload.c.length > 0
-    && isWhole(payload.t) && payload.t >= 0 && WAIT_KINDS.includes(payload.k) && isWhole(payload.e);
+  return carried(payload.g) && carried(payload.c) && Number.isSafeInteger(payload.t) && payload.t >= 0
+    && WAIT_KINDS.includes(payload.k) && Number.isSafeInteger(payload.e);
+}
+
+/**
+ * The payload a signed part spells, or null when it spells none: the bytes are the canonical JSON of a wait's payload
+ * and nothing else - a payload has one spelling, as the ticket's parts have, so a float for a whole number, a key
+ * twice, a space, an escape the canonical form does not write or bytes that are not UTF-8 are refused whoever signed
+ * them.
+ */
+function payloadOf(payloadBytes) {
+  let payload;
+  try {
+    payload = JSON.parse(payloadBytes.toString('utf8'));
+  } catch {
+    return null;
+  }
+  if (!payloadIsValid(payload)) return null;
+  return Buffer.from(canonicalJson(payload), 'utf8').equals(payloadBytes) ? payload : null;
 }
 
 /**
  * The payload of a ticket this process issued, or a TicketError: 400 when the ticket is malformed or of another
  * version, 403 when no key signs it, 410 when it has expired. A ticket is well-formed when it has the three parts, its
  * payload and its signature are canonical base64url without padding and the signature is as long as the MAC; one that
- * is not is malformed whatever it resembles, so a 403 is a well-formed ticket that no key signs.
+ * is not is malformed whatever it resembles, so a 403 is a well-formed ticket that no key signs. The payload under a
+ * valid signature is the canonical JSON of a wait's five fields or it is malformed too.
  */
 export function verifyTicket(ticket, keys, nowSeconds) {
   const parts = String(ticket).split('.');
@@ -376,24 +529,23 @@ export function verifyTicket(ticket, keys, nowSeconds) {
     return expected.length === given.length && timingSafeEqual(expected, given);
   });
   if (!signed) throw new TicketError(403, 'Ticket signature is invalid');
-  let payload;
-  try {
-    payload = JSON.parse(payloadBytes.toString('utf8'));
-  } catch {
-    throw new TicketError(400, 'Ticket is malformed');
-  }
-  if (!payloadIsValid(payload)) throw new TicketError(400, 'Ticket is malformed');
+  const payload = payloadOf(payloadBytes);
+  if (payload === null) throw new TicketError(400, 'Ticket is malformed');
   if (payload.e < nowSeconds) throw new TicketError(410, 'Ticket expired');
   return payload;
 }
 
 // --- the message and the event ----------------------------------------------------------------
 
+/**
+ * A text the message must carry: blank - nothing but the white space of the number rule - is as good as missing, by
+ * the same characters in both packs.
+ */
 function requiredText(body, name) {
   const value = body[name];
   if (value === undefined || value === null) throw new AppException(400, `${name} is required`);
   if (!isText(value)) throw new AppException(400, `${name} must be text`);
-  if (!value.trim()) throw new AppException(400, `${name} is required`);
+  if (!trimmed(value)) throw new AppException(400, `${name} is required`);
   return value;
 }
 
@@ -404,13 +556,40 @@ function optionalText(body, name) {
   return value;
 }
 
+/**
+ * A required text that names the wait in its ticket - the graph id, the correlation id - or an AppException(400): a
+ * lone surrogate is half of a character, which no ticket can carry.
+ */
+function ticketText(body, name) {
+  const value = requiredText(body, name);
+  if (!carried(value)) throw new AppException(400, `${name} must be text without a lone surrogate`);
+  return value;
+}
+
 function turnOf(value, required) {
   if (value === undefined || value === null) {
     if (required) throw new AppException(400, 'turn is required for an approval or a question');
     return null;
   }
-  if (!isWhole(value) || value < 0) throw new AppException(400, 'turn must be a whole number >= 0');
-  return value;
+  const turn = wholeNumber(value);
+  // a turn the record's column cannot hold is no turn
+  if (turn === null || turn > MAX_TURN) throw new AppException(400, 'turn must be a whole number >= 0');
+  return turn;
+}
+
+// a wait whose expiry - requested_at plus ttl - is a time neither pack can write
+const TTL_ENDS_TOO_LATE = 'ttl must end before the year 10000';
+
+/**
+ * A wait's ttl in milliseconds - a duration of more than nothing, which ends before the year 10000 - or an
+ * AppException(400) naming the rule.
+ */
+function ttlMsOf(body, requestedAt) {
+  if (!('ttl' in body)) throw new AppException(400, 'ttl is required for an approval or a question');
+  const ttlMs = durationMs(body.ttl);
+  if (ttlMs === null || ttlMs <= 0) throw new AppException(400, `ttl must be ${DURATION_RULE} > 0`);
+  if (expiryOf(requestedAt, ttlMs) === null) throw new AppException(400, TTL_ENDS_TOO_LATE);
+  return ttlMs;
 }
 
 /** The message a hold node sends, checked in a fixed order - the same in the Python twin - or an AppException(400). */
@@ -418,9 +597,9 @@ export function validateMessage(body) {
   if (!isMap(body)) throw new AppException(400, 'person.ask takes a map');
   const kind = body.kind;
   if (!KINDS.includes(kind)) throw new AppException(400, 'kind must be one of approval, question, advice');
-  const graphId = requiredText(body, 'graph_id');
+  const graphId = ticketText(body, 'graph_id');
   const description = requiredText(body, 'description');
-  const correlationId = requiredText(body, 'correlation_id');
+  const correlationId = ticketText(body, 'correlation_id');
   const summary = requiredText(body, 'summary');
   const node = optionalText(body, 'node');
   const requestedAtText = optionalText(body, 'requested_at');
@@ -441,9 +620,7 @@ export function validateMessage(body) {
       || !calls.every((call) => isMap(call) && isText(call.id) && call.id.length > 0)) {
     throw new AppException(400, 'calls must be a non-empty list of the waiting calls, each with an id');
   }
-  if (!('ttl' in body)) throw new AppException(400, 'ttl is required for an approval or a question');
-  const ttlMs = durationMs(body.ttl);
-  if (ttlMs === null || ttlMs <= 0) throw new AppException(400, `ttl must be ${DURATION_RULE} > 0`);
+  const ttlMs = ttlMsOf(body, requestedAt);
   return {
     kind, graph_id: graphId, description, correlation_id: correlationId, summary, requested_at: requestedAt, node, turn,
     calls: calls.map((call) => ({ ...call })), ttl: body.ttl, ttl_ms: ttlMs, details: null
@@ -451,6 +628,7 @@ export function validateMessage(body) {
 }
 
 export function ticketPayload(message, expiresAt) {
+  // the expiry in whole seconds, the floor - before 1970 too
   return { g: message.graph_id, c: message.correlation_id, t: message.turn, k: message.kind, e: Math.floor(expiresAt.getTime() / 1000) };
 }
 
@@ -465,8 +643,8 @@ export function buildEvent(message, key, replyUrl) {
   if (message.ttl !== null) event.ttl = message.ttl;
   event.requested_at = message.requested_at;
   if (WAIT_KINDS.includes(message.kind) && message.ttl_ms !== null) {
-    const requested = parseIso(message.requested_at) ?? new Date();
-    const expiresAt = new Date(requested.getTime() + message.ttl_ms);
+    const expiresAt = expiryOf(message.requested_at, message.ttl_ms);
+    if (expiresAt === null) throw new AppException(400, TTL_ENDS_TOO_LATE); // a message validateMessage did not see
     const ticket = issueTicket(ticketPayload(message, expiresAt), key);
     event.expires_at = isoUtc(expiresAt);
     event.ticket = ticket;
@@ -478,7 +656,7 @@ export function buildEvent(message, key, replyUrl) {
 // --- the resume and the outcome ---------------------------------------------------------------
 
 function entryOf(payload, graphs) {
-  const entry = graphs[String(payload.g)];
+  const entry = own(graphs, String(payload.g));
   if (!entry) throw new ReplyError(404, `graph ${payload.g} is not configured for replies`);
   return entry;
 }
@@ -629,7 +807,7 @@ export class MemoryQuestionStore {
     const existing = existingId === undefined ? undefined : this.rows.get(existingId);
     let row;
     if (existing) {
-      if (fields.requested_at < existing.requested_at) return existing; // an older message landing late never overwrites a newer row
+      if (earlier(fields.requested_at, existing.requested_at)) return existing; // an older message landing late never overwrites a newer row
       row = { ...existing, ...fields, seq: this.bump() };
     } else {
       this.nextId += 1;
@@ -653,7 +831,7 @@ export class MemoryQuestionStore {
   async expire(now) {
     const changed = [];
     for (const row of this.rows.values()) {
-      if (row.state === 'open' && WAIT_KINDS.includes(row.kind) && row.expires_at && row.expires_at < now) {
+      if (row.state === 'open' && WAIT_KINDS.includes(row.kind) && row.expires_at && earlier(row.expires_at, now)) {
         const updated = { ...row, seq: this.bump(), state: 'expired', updated_at: now };
         this.rows.set(updated.id, updated);
         changed.push(updated);
@@ -701,8 +879,6 @@ export const SQL_EXPIRE = "UPDATE question SET seq = nextval('question_seq'), st
 export const SQL_SINCE = `SELECT ${COLUMNS} FROM question WHERE seq > $1 ORDER BY seq LIMIT $2`;
 export const SQL_COUNTS = 'SELECT COALESCE(state, kind) AS label, count(*) FROM question GROUP BY COALESCE(state, kind)';
 
-const compact = (value) => JSON.stringify(value);
-
 function stamp(value) {
   if (value === null || value === undefined) return null;
   if (value instanceof Date) return isoUtc(value);
@@ -712,10 +888,19 @@ function stamp(value) {
 
 const json = (value) => (typeof value === 'string' ? JSON.parse(value) : (value ?? null));
 
+/**
+ * A number of the record as the database gives it - a BIGINT column arrives as text - held exactly: a number, or a
+ * BigInt past the whole numbers a number holds exactly, so the row told of is the row stored.
+ */
+function exact(value) {
+  const big = BigInt(value);
+  return big > Number.MAX_SAFE_INTEGER || big < Number.MIN_SAFE_INTEGER ? big : Number(big);
+}
+
 /** A row from a record as pg returns it (jsonb parsed, timestamptz as Dates, int8 as text). */
 export function rowFromRecord(record) {
   return {
-    id: Number(record.id), seq: Number(record.seq), kind: String(record.kind), graph_id: String(record.graph_id),
+    id: exact(record.id), seq: exact(record.seq), kind: String(record.kind), graph_id: String(record.graph_id),
     correlation_id: String(record.correlation_id), turn: record.turn === null || record.turn === undefined ? null : Number(record.turn),
     ticket: record.ticket ?? null, link: record.link ?? null, description: String(record.description), summary: String(record.summary),
     details: record.details ?? null, message: json(record.message) ?? {},
@@ -760,18 +945,18 @@ export class PostgresQuestionStore {
     let row;
     if (key !== null) {
       row = await this.one(SQL_RECORD_WAIT, [f.ticket, f.graph_id, f.correlation_id, f.turn, f.kind, f.description, f.summary,
-        compact(f.message), f.link, f.requested_at, f.expires_at, now]);
+        toJson(f.message), f.link, f.requested_at, f.expires_at, now]);
       if (!row) row = await this.one(SQL_WAIT, key); // the guard kept a newer row: answer with it as it stands
     } else {
       row = await this.one(SQL_RECORD_ADVICE, [f.graph_id, f.correlation_id, f.turn, f.description, f.summary, f.details,
-        compact(f.message), f.requested_at, now]);
+        toJson(f.message), f.requested_at, now]);
     }
     if (!row) throw new AppException(500, 'the question record returned no row');
     return row;
   }
 
   async answer(key, decisions, who, state, outcome, now) {
-    const row = await this.one(SQL_ANSWER, [state, compact(decisions), compact(outcome), who, now, now, key[0], key[1], key[2], state]);
+    const row = await this.one(SQL_ANSWER, [state, toJson(decisions), toJson(outcome), who, now, now, key[0], key[1], key[2], state]);
     // no row: the guard kept a row another device decided first (or no wait was recorded) - as stored
     return row ?? await this.one(SQL_WAIT, key);
   }
@@ -898,7 +1083,7 @@ export async function record(event, config) {
 /** Send the event to every channel route, in parallel and best effort; a failure is logged by type, never by content. */
 export async function deliver(event, config) {
   const one = async (route) => {
-    const endpoint = config.channelEndpoints[route];
+    const endpoint = own(config.channelEndpoints, route);
     try {
       const reply = await po().request(route, { ...event }, { timeoutMs: config.channelTimeoutMs, endpoint });
       const ok = reply.getStatus() < 400;
@@ -970,7 +1155,7 @@ function bearerOf(request) {
   const at = value.indexOf(' ');
   if (at < 0) return null;
   const scheme = value.slice(0, at).toLowerCase();
-  const token = value.slice(at + 1).trim();
+  const token = trimmed(value.slice(at + 1));
   return scheme === 'bearer' && token ? token : null;
 }
 
@@ -1241,7 +1426,7 @@ function page(title, body, script = '') {
  */
 const textReply = (status, contentType, text) => new EventEnvelope().setStatus(status).setHeader('content-type', contentType).setBody(text);
 const htmlReply = (status, html) => textReply(status, 'text/html', html);
-const jsonReply = (status, body) => textReply(status, 'application/json', JSON.stringify(body));
+const jsonReply = (status, body) => textReply(status, 'application/json', toJson(body));
 /** A ticket that cannot be used, as the page's script reads it: `expired` for 410, else `error`. */
 const ticketRefusal = (error) => jsonReply(error.status, { type: error.status === 410 ? 'expired' : 'error', message: error.message });
 
@@ -1284,8 +1469,9 @@ async function engine(request, timeoutMs) {
     const response = await fetch(request.url, {
       method: 'POST',
       headers: { ...request.headers, 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify(request.body),
-      signal: AbortSignal.timeout(timeoutMs + 1000)
+      body: toJson(request.body),
+      // a second more than the engine's own allowance, and never more than a timer holds
+      signal: AbortSignal.timeout(Math.min(timeoutMs + 1000, MAX_TIMER_MS))
     });
     return mapOutcome(response.status, await response.text(), null);
   } catch (error) {
@@ -1313,7 +1499,7 @@ export async function askPage(_headers, body) {
     if (!(error instanceof TicketError)) throw error;
     return notice(error.status, error.status === 410 ? 'This wait has expired' : 'This link cannot be used', error.message);
   }
-  if (!config.graphs[String(payload.g)]) {
+  if (!own(config.graphs, String(payload.g))) {
     return notice(404, 'This graph is not configured', `graph ${payload.g} is not configured for replies`);
   }
   return htmlReply(200, shellPage(ticket, payload));

@@ -2,9 +2,13 @@
  * Ask a person - the main flow (extensions/ask-person/ask-person.mjs).
  *
  * The shared contract file test/vectors/ask-person-vectors.json (byte-identical in mercury-python) pins the pure
- * half: the ticket issued, verified, tampered, expired and rotated; the message validated in its fixed order and
- * the event built; the re-advice and the resume requests; the outcomes; the row a message becomes in the question
- * record, the state an answer leaves and the record's transitions on the reference store. The tests after the vector
+ * half: the ticket issued, verified, tampered, expired and rotated, and the payloads a key holder signed that are not
+ * the canonical one; the message validated in its fixed order and the event built; the re-advice and the resume
+ * requests; the outcomes; the row a message becomes in the question record, the state an answer leaves and the
+ * record's transitions on the reference store; a number, a duration and a switch read by the one rule of both packs;
+ * a time read by their one reader, the white space around a text, and whole numbers past the ones a double holds
+ * written to the record with every digit.
+ * The tests after the vector
  * runs drive the function on the bus with channels that take, refuse and miss the event - the record written before
  * they are told - and the reply page and endpoint over the host against a fake engine: the page's shell and the wait
  * read without resuming, the decisions forwarded with who decided prefixed to each note and the answer recorded, an
@@ -14,19 +18,21 @@
  * name, the health route and the inspect command.
  */
 import assert from 'node:assert/strict';
-import { createHash, generateKeyPairSync } from 'node:crypto';
+import { createHash, createHmac, generateKeyPairSync } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import http from 'node:http';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { AppException, appConfig, defaultRegistry, EventApiServer, FunctionRegistry, isoUtc, Platform, PostOffice } from 'mercury-composable';
+import {
+  AppException, appConfig, AsyncHttpRequest, defaultRegistry, EventApiServer, FunctionRegistry, isoUtc, Platform, PostOffice
+} from 'mercury-composable';
 import * as ask from '../extensions/ask-person/ask-person.mjs';
 
 const VECTORS_FILE = new URL('./vectors/ask-person-vectors.json', import.meta.url);
 // the reply page and endpoint are rest.yaml entries: the host reads the extension's file (RFC-0018)
 const REST_YAML = fileURLToPath(new URL('../extensions/ask-person/resources/rest.yaml', import.meta.url));
 // the Python twin runs the same file: change it in both packs or in neither
-const VECTORS_SHA256 = '969f01fac46a3af11632fc6343fe4379386393dd183b0ed3b5c4e1ec5ac3b9b5';
+const VECTORS_SHA256 = '5b62f4f1b0461b43774eab877902b4af1a37e4e1a92fecd42cdfdd1f18ba9dad';
 const VECTORS = JSON.parse(readFileSync(VECTORS_FILE, 'utf8'));
 
 const KEY = 'test-key-current';
@@ -74,20 +80,34 @@ const ticketFor = ({ graph = 'order-assistant', cid = 'order-1002-case', turn = 
 
 const listen = (server) => new Promise((resolveListen) => server.listen(0, '127.0.0.1', () => resolveListen(`http://127.0.0.1:${server.address().port}`)));
 const close = (server) => new Promise((resolveClose) => server.close(() => resolveClose()));
-const readJson = (req) => new Promise((resolveBody) => {
+const readText = (req) => new Promise((resolveBody) => {
   const chunks = [];
   req.on('data', (c) => chunks.push(c));
-  req.on('end', () => resolveBody(chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {}));
+  req.on('end', () => resolveBody(Buffer.concat(chunks).toString()));
 });
+
+/** What stands at a place of a value: the keys and the indexes that lead to it. */
+const at = (value, place) => place.reduce((inner, step) => inner[step], value);
+
+/**
+ * A copy of an exact case's value with each whole number at the place the case names - a BigInt, as the wire codec
+ * hands a number past Number.MAX_SAFE_INTEGER to a function; the vector file gives the digits as text, since a JSON
+ * number that large is not exact in every reader.
+ */
+function placed(value, numbers) {
+  const copy = structuredClone(value);
+  for (const number of numbers) at(copy, number.place.slice(0, -1))[number.place.at(-1)] = BigInt(number.digits);
+  return copy;
+}
 
 // --- the shared vectors -------------------------------------------------------------------------
 
 test('the vector file is the one the Python twin runs', () => {
   assert.equal(createHash('sha256').update(readFileSync(VECTORS_FILE)).digest('hex'), VECTORS_SHA256);
   assert.equal(VECTORS.contract, 'ask-person');
-  assert.equal(VECTORS.version, 3);
+  assert.equal(VECTORS.version, 5);
   for (const section of ['ticket_cases', 'verify_cases', 'message_cases', 'readvice_cases', 'reply_cases', 'outcome_cases',
-    'record_cases', 'answer_cases', 'transition_cases']) {
+    'record_cases', 'answer_cases', 'transition_cases', 'number_cases', 'switch_cases', 'time_cases', 'text_cases', 'exact_cases']) {
     assert.ok(VECTORS[section].length > 0, section);
   }
 });
@@ -182,6 +202,100 @@ for (const c of VECTORS.transition_cases) {
   });
 }
 
+// a value read as a whole number and as a duration: the one rule of both packs and of every extension
+for (const c of VECTORS.number_cases) {
+  test(`number: ${c.name}`, () => {
+    assert.equal(ask.wholeNumber(c.value), c.whole);
+    assert.equal(ask.durationMs(c.value), c.duration_ms);
+  });
+}
+
+// a switch: true or false, the default for no value and an empty one, and null - refused - for any other
+for (const c of VECTORS.switch_cases) {
+  test(`switch: ${c.name}`, () => {
+    const [on, off] = c.switch === 'default' ? [true, false] : [c.switch, c.switch];
+    assert.equal(ask.switchValue(c.value, true), on);
+    assert.equal(ask.switchValue(c.value, false), off);
+    if (c.value === null) assert.equal(ask.switchValue(undefined, true), true, 'a key that is not set is no value');
+  });
+}
+
+// a time a caller supplies, by the one reader of both packs: the instant to the millisecond and the text written back
+// for it - or no time at all, and a stamp the store gave as text is then kept as it came
+for (const c of VECTORS.time_cases) {
+  test(`time: ${c.name}`, () => {
+    const moment = ask.parseIso(c.text);
+    const stamped = ask.rowFromRecord(record({ requested_at: c.text })).requested_at;
+    if (c.ms === null) {
+      assert.equal(moment, null);
+      assert.equal(stamped, c.text);
+    } else {
+      assert.equal(moment.getTime(), c.ms);
+      assert.equal(isoUtc(moment), c.stamp);
+      assert.equal(stamped, c.stamp);
+    }
+  });
+}
+
+// the white space around a text - the 24 characters of the number rule and no other - and what it decides: a setting's
+// text loses it, and a required text of nothing else is missing, in both packs alike
+for (const c of VECTORS.text_cases) {
+  test(`text: ${c.name}`, () => {
+    const clear = configure({ ...BASE, [ask.OAUTH2_AUDIENCE]: c.text });
+    try {
+      assert.equal(clear.settings.oauth2Audience, c.trimmed);
+    } finally {
+      clear();
+    }
+    const message = approvalMessage({ summary: c.text, requested_at: '2026-11-19T09:12:04.118Z' });
+    if (c.blank) {
+      assert.throws(() => ask.validateMessage(message), (e) => e instanceof AppException && e.status === 400 && e.message === 'summary is required');
+    } else {
+      assert.equal(ask.validateMessage(message).summary, c.text);
+    }
+  });
+}
+
+test('the white space of a number and of a text is the same 24 characters', () => {
+  // the white space around a number and the white space a blank text is made of are one set: no character of the basic
+  // plane is the one and a character of a name, or the reverse
+  const message = approvalMessage({ requested_at: '2026-11-19T09:12:04.118Z' });
+  const blank = (text) => {
+    try {
+      ask.validateMessage({ ...message, summary: text });
+      return false;
+    } catch (error) {
+      if (!(error instanceof AppException)) throw error;
+      return true;
+    }
+  };
+  const units = Array.from({ length: 0x10000 }, (_unused, code) => String.fromCharCode(code));
+  const aroundANumber = units.filter((ch) => ask.wholeNumber(`${ch}5${ch}`) === 5);
+  assert.deepEqual(units.filter(blank), aroundANumber);
+  assert.equal(aroundANumber.length, 24);
+});
+
+test('a wait ends before the year 10000 whenever it was requested', () => {
+  // requested_at is now when the message names none: a ttl that carries now past the year 9999 is the 400 a
+  // requested_at of that year gets - where the expiry was a time no pack writes - and a message that was never
+  // validated is refused the same way when its event is built
+  const tooLate = (e) => e instanceof AppException && e.status === 400 && e.message === 'ttl must end before the year 10000';
+  assert.throws(() => ask.validateMessage(approvalMessage({ ttl: '2913000d' })), tooLate);
+  const message = ask.validateMessage(approvalMessage({ ttl: '2800000d' }));
+  const event = ask.buildEvent(message, Buffer.from(KEY), REPLY_URL);
+  assert.equal(ask.parseIso(event.expires_at).getTime() - ask.parseIso(event.requested_at).getTime(), 2_800_000 * 86_400_000);
+  assert.throws(() => ask.buildEvent({ ...message, ttl_ms: Number.MAX_SAFE_INTEGER }, Buffer.from(KEY), REPLY_URL), tooLate);
+});
+
+test('an expiry before 1970 is its whole seconds below', () => {
+  // the expiry a ticket carries is the floor of its seconds: a quarter of a second before 1970 is -1 in both packs,
+  // where cutting the fraction off gives 0 and the two would issue different tickets
+  const message = ask.validateMessage(approvalMessage({ requested_at: '1969-12-31T23:59:58.250Z', ttl: 1 }));
+  const event = ask.buildEvent(message, Buffer.from(KEY), REPLY_URL);
+  assert.equal(event.expires_at, '1969-12-31T23:59:59.250Z');
+  assert.equal(ask.verifyTicket(event.ticket, [Buffer.from(KEY)], -10).e, -1);
+});
+
 test('the duration grammar and the default requested_at', () => {
   assert.equal(ask.durationMs('500ms'), 500);
   assert.equal(ask.durationMs('30m'), 1_800_000);
@@ -238,6 +352,40 @@ test('a ticket has one spelling', () => {
   assert.deepEqual([...lengths].sort((a, b) => a - b), [0, 2, 3]);
 });
 
+/** A ticket whose payload part is these bytes, signed with the current key: what a key holder can make. */
+function signed(payload) {
+  const part = (data) => data.toString('base64url');
+  return `v1.${part(payload)}.${part(createHmac('sha256', Buffer.from(KEY)).update(payload).digest())}`;
+}
+
+test('a signed payload has one spelling', () => {
+  // the payload under a valid signature is the canonical JSON of a wait's five fields: the issuer's own bytes verify,
+  // and the same wait spelled another way - or nested deeper than the decoder reads - is malformed
+  const now = 1795089600;
+  const payload = { g: 'order-assistant', c: 'order-1002-case', t: 2, k: 'approval', e: now + 3600 };
+  const canonical = ask.canonicalJson(payload);
+  const bytes = (text) => Buffer.from(text, 'utf8');
+  assert.deepEqual(ask.verifyTicket(signed(bytes(canonical)), [Buffer.from(KEY)], now), payload);
+  const others = [
+    bytes(canonical.replace('"t":2', '"t":2.0')),
+    bytes(canonical.replace('"t":2', '"t":-0')),
+    bytes(canonical.replace('"t":2', '"t":9007199254740992')),
+    bytes(canonical.replace('order-1002', String.raw`order-\u0031002`)),
+    bytes(canonical.replace('order-1002', String.raw`order-\ud800`)),
+    Buffer.concat([bytes(canonical.slice(0, 6)), Buffer.from([0xff]), bytes(canonical.slice(6))]),
+    bytes(canonical.replace('"t":2', '"t":2,"t":2')),
+    bytes(canonical.replaceAll(',', ', ')),
+    bytes(JSON.stringify(payload)),
+    bytes(`${canonical}\n`),
+    bytes(canonical.replace('"t":2', `"t":${'9'.repeat(5000)}`)),
+    bytes('['.repeat(100_000) + ']'.repeat(100_000))
+  ];
+  for (const other of others) {
+    assert.throws(() => ask.verifyTicket(signed(other), [Buffer.from(KEY)], now),
+      (e) => e instanceof ask.TicketError && e.status === 400 && e.message === 'Ticket is malformed', other.subarray(0, 80).toString('latin1'));
+  }
+});
+
 // --- configuration --------------------------------------------------------------------------------
 
 test('the settings read lists and pairs in both forms', () => {
@@ -262,7 +410,7 @@ test('the settings read lists and pairs in both forms', () => {
   }
 });
 
-for (const [values, names] of [
+for (const [values, names, given] of [
   [{ [ask.TICKET_KEY]: '' }, 'ask.ticket.key is not set'],
   [{ [ask.REPLY_URL]: 'ask.example.test' }, 'ask.reply.url must be the public base'],
   [{ [ask.REPLY_AUTH]: 'basic' }, 'ask.reply.auth must be one of none, oauth2'],
@@ -274,9 +422,44 @@ for (const [values, names] of [
   [{ [ask.GRAPHS]: [{ id: 'g', entry: 'ftp://x' }] }, 'the entry of g must be an http or https URL'],
   [{ [ask.GRAPHS]: [{ id: 'g' }] }, 'ask.graphs entries need id and entry'],
   [{ [ask.CHANNEL_ENDPOINTS]: 'nonsense' }, 'ask.channel.endpoints takes route=url pairs'],
-  [{ [ask.CHANNEL_TIMEOUT]: '0' }, 'ask.channel.timeout must be a duration']
+  [{ [ask.CHANNEL_TIMEOUT]: '0' }, 'ask.channel.timeout must be a duration'],
+  // a switch is true or false: any other value stops the boot instead of leaving the switch off
+  [{ [ask.ENABLED]: 'maybe' }, 'ask.enabled must be true or false', 'maybe'],
+  [{ [ask.ENABLED]: 'yes' }, 'ask.enabled must be true or false', 'yes'],
+  [{ [ask.ENABLED]: 1 }, 'ask.enabled must be true or false', 'the number 1'],
+  [{ [`${ask.AUDIT_POSTGRES_PREFIX}ssl`]: 'off' }, 'ask.audit.postgres.ssl must be true or false', 'off'],
+  [{ [`${ask.AUDIT_POSTGRES_PREFIX}ssl`]: ' false' }, 'ask.audit.postgres.ssl must be true or false', 'a space before false'],
+  // a number is ASCII digits: the digits of another script, a sign and a number past 2**53 - 1 are refused
+  [{ [ask.AUDIT_INSTANCES]: '\u0663' }, 'ask.audit.instances must be a whole number >= 1', 'an Arabic-Indic digit'],
+  [{ [ask.AUDIT_INSTANCES]: '+3' }, 'ask.audit.instances must be a whole number >= 1', 'a plus sign'],
+  [{ [ask.AUDIT_INSTANCES]: 9007199254740992 }, 'ask.audit.instances must be a whole number >= 1', 'one past the largest whole number'],
+  [{ [`${ask.AUDIT_POSTGRES_PREFIX}timeout.ms`]: '\uff15\uff10\uff10' }, 'ask.audit.postgres.timeout.ms must be a whole number >= 1', 'fullwidth digits'],
+  [{ [`${ask.AUDIT_POSTGRES_PREFIX}port`]: '\u0665\u0664\u0663\u0662' }, 'ask.audit.postgres.port must be a port number', 'Arabic-Indic digits'],
+  [{ [`${ask.AUDIT_POSTGRES_PREFIX}port`]: 5432.5 }, 'ask.audit.postgres.port must be a port number', 'a fraction'],
+  // a duration is such a number and, right after it, a unit
+  [{ [ask.CHANNEL_TIMEOUT]: '\u0663s' }, 'ask.channel.timeout must be a duration', 'an Arabic-Indic digit'],
+  [{ [ask.CHANNEL_TIMEOUT]: '2 s' }, 'ask.channel.timeout must be a duration', 'a space before the unit'],
+  [{ [ask.ENGINE_TIMEOUT]: '1.5m' }, 'ask.engine.timeout must be a duration', 'a fraction'],
+  [{ [ask.AUDIT_SWEEP]: '9007199254741s' }, 'ask.audit.sweep must be a duration', 'a second past the most milliseconds'],
+  [{ [ask.AUDIT_TIMEOUT]: '9'.repeat(5000) }, 'ask.audit.timeout must be a duration', 'five thousand digits'],
+  // a setting that sets a timer takes no more than a timer holds in both packs: 2147483647 ms
+  [{ [ask.CHANNEL_TIMEOUT]: '2147483648ms' }, 'ask.channel.timeout must be a duration', 'a millisecond past what a timer holds'],
+  [{ [ask.ENGINE_TIMEOUT]: '25d' }, 'ask.engine.timeout must be a duration', '25 days'],
+  [{ [ask.AUDIT_SWEEP]: '30d' }, 'ask.audit.sweep must be a duration', '30 days'],
+  [{ [ask.AUDIT_TIMEOUT]: 2147484 }, 'ask.audit.timeout must be a duration', 'a second past what a timer holds'],
+  [{ [`${ask.AUDIT_POSTGRES_PREFIX}timeout.ms`]: 2147483648 }, 'ask.audit.postgres.timeout.ms must be a whole number >= 1', 'a millisecond past what a timer holds'],
+  [{ [`${ask.AUDIT_POSTGRES_PREFIX}timeout.ms`]: '9007199254740991' }, 'ask.audit.postgres.timeout.ms must be a whole number >= 1', 'the largest whole number'],
+  // a port is 1 to 65535
+  [{ [`${ask.AUDIT_POSTGRES_PREFIX}port`]: 65536 }, 'ask.audit.postgres.port must be a port number', 'one past the highest port'],
+  [{ [`${ask.AUDIT_POSTGRES_PREFIX}port`]: '70000' }, 'ask.audit.postgres.port must be a port number', '70000'],
+  [{ [`${ask.AUDIT_POSTGRES_PREFIX}port`]: 0 }, 'ask.audit.postgres.port must be a port number', 'port 0'],
+  // a setting's text is trimmed by the white space of the number rule: any other character is part of it
+  [{ [ask.REPLY_AUTH]: '\u0085none' }, 'ask.reply.auth must be one of none, oauth2', 'a next-line character before'],
+  [{ [ask.REPLY_AUTH]: 'none\ufeff' }, 'ask.reply.auth must be one of none, oauth2', 'a byte order mark after'],
+  [{ [ask.AUDIT]: '\u001fmemory' }, 'ask.audit must be one of memory, postgres', 'a unit separator before'],
+  [{ [ask.REPLY_URL]: '\ufeffhttps://ask.example.test' }, 'ask.reply.url must be the public base', 'a byte order mark before']
 ]) {
-  test(`the boot fails by name: ${names}`, () => {
+  test(`the boot fails by name: ${names}${given ? ` - ${given}` : ''}`, () => {
     for (const [key, value] of Object.entries({ ...BASE, ...values })) appConfig().set(key, value);
     try {
       assert.throws(() => ask.configure(), (e) => e instanceof ask.AskError && e.message.includes(names));
@@ -292,6 +475,106 @@ test('a disabled extension loads without a key', () => {
     assert.equal(clear.settings.enabled, false);
     assert.deepEqual(clear.settings.keys, []);
   } finally {
+    clear();
+  }
+});
+
+test('the settings read a number, a duration and a switch by the one rule', () => {
+  // the text a ${NAME:default} reference resolves to and the value a YAML file holds are read alike: a switch in any
+  // letter case, a whole number or a duration with white space around it
+  const clear = configure({ ...BASE, [ask.ENABLED]: 'TRUE', [ask.CHANNEL_TIMEOUT]: ' 1500ms ', [ask.ENGINE_TIMEOUT]: 90.0,
+    [ask.AUDIT_SWEEP]: '007s', [ask.AUDIT_TIMEOUT]: '2', [ask.AUDIT_INSTANCES]: ' 3\n', [`${ask.AUDIT_POSTGRES_PREFIX}ssl`]: 'False',
+    [`${ask.AUDIT_POSTGRES_PREFIX}port`]: ' 6543 ', [`${ask.AUDIT_POSTGRES_PREFIX}timeout.ms`]: 2500.0 });
+  try {
+    const s = clear.settings;
+    assert.equal(s.enabled, true);
+    assert.equal(s.channelTimeoutMs, 1500);
+    assert.equal(s.engineTimeoutMs, 90_000);
+    assert.equal(s.auditSweepMs, 7000);
+    assert.equal(s.auditTimeoutMs, 2000);
+    assert.equal(s.auditInstances, 3);
+    assert.equal(s.auditPostgres.ssl, false);
+    assert.equal(s.auditPostgres.port, 6543);
+    assert.equal(s.auditPostgres.statement_timeout, 2500);
+    const off = configure({ [ask.ENABLED]: 'false', [`${ask.AUDIT_POSTGRES_PREFIX}ssl`]: '' });
+    assert.equal(off.settings.enabled, false);
+    assert.notEqual(off.settings.auditPostgres.ssl, false, 'an empty value is the default');
+  } finally {
+    clear();
+  }
+});
+
+test('a setting that sets a timer takes the longest wait a timer holds', () => {
+  // 2147483647 ms is the longest delay a timer holds, so it is the most such a setting takes in both packs - in any
+  // unit - and a port is at most 65535
+  const clear = configure({ ...BASE, [ask.CHANNEL_TIMEOUT]: '2147483647ms', [ask.ENGINE_TIMEOUT]: '2147483s', [ask.AUDIT_SWEEP]: '24d',
+    [ask.AUDIT_TIMEOUT]: 2147483, [`${ask.AUDIT_POSTGRES_PREFIX}timeout.ms`]: '2147483647', [`${ask.AUDIT_POSTGRES_PREFIX}port`]: 65535 });
+  try {
+    const s = clear.settings;
+    assert.equal(s.channelTimeoutMs, 2_147_483_647);
+    assert.equal(s.engineTimeoutMs, 2_147_483_000);
+    assert.equal(s.auditSweepMs, 2_073_600_000);
+    assert.equal(s.auditTimeoutMs, 2_147_483_000);
+    assert.equal(s.auditPostgres.statement_timeout, 2147483647);
+    assert.equal(s.auditPostgres.port, 65535);
+    appConfig().set(`${ask.AUDIT_POSTGRES_PREFIX}port`, '1');
+    assert.equal(ask.configure().auditPostgres.port, 1);
+  } finally {
+    clear();
+  }
+});
+
+test("a setting's text is trimmed by the white space of the number rule", () => {
+  // a setting's text loses the 24 characters around it and no other, so both packs read one key, one list of names
+  // and one mode from the same file: a byte order mark, a next-line character or a separator - white space to one
+  // runtime's own trim only - is part of the value
+  const clear = configure({ ...BASE, [ask.TICKET_KEY]: '\u00a0key\u3000', [ask.PREVIOUS_KEY]: '\ufeffold\u0085', [ask.REPLY_AUTH]: '\u2028none\t',
+    [ask.CHANNELS]: 'a.route\u0085,\u2003b.route\u00a0, \ufeff ,\u001f', [ask.OAUTH2_AUDIENCE]: '\u001caudience\ufeff',
+    [ask.GRAPHS]: '\u205fg1\u1680=\u2000http://e/1\u200a, g\u0085=http://e/2\ufeff',
+    [ask.CHANNEL_ENDPOINTS]: [{ route: '\tb.route\u2029', url: '\u202fhttp://peer/api/event\n' }] });
+  try {
+    const s = clear.settings;
+    assert.deepEqual(s.keys.map(String), ['key', '\ufeffold\u0085']);
+    assert.equal(s.auth, 'none');
+    assert.deepEqual(s.channels, ['a.route\u0085', 'b.route', '\ufeff', '\u001f']);
+    assert.equal(s.oauth2Audience, '\u001caudience\ufeff');
+    assert.deepEqual(s.graphs, { g1: 'http://e/1', 'g\u0085': 'http://e/2\ufeff' });
+    assert.deepEqual(s.channelEndpoints, { 'b.route': 'http://peer/api/event' });
+  } finally {
+    clear();
+  }
+});
+
+test('a graph and a route may carry the name of a member every object has', () => {
+  // the allowlist and the endpoints are tables of the names the configuration gives, whatever they are: kept as the
+  // table's own keys, where a plain assignment loses __proto__ and a plain lookup finds constructor
+  const clear = configure({ ...BASE, [ask.GRAPHS]: [{ id: '__proto__', entry: 'http://e/p' }, { id: 'constructor', entry: 'http://e/c' }],
+    [ask.CHANNEL_ENDPOINTS]: '__proto__=http://peer/api/event, toString=http://other/api/event' });
+  try {
+    const s = clear.settings;
+    assert.deepEqual(Object.entries(s.graphs), [['__proto__', 'http://e/p'], ['constructor', 'http://e/c']]);
+    assert.deepEqual(Object.entries(s.channelEndpoints), [['__proto__', 'http://peer/api/event'], ['toString', 'http://other/api/event']]);
+    const payload = { g: '__proto__', c: 'order-1002-case', t: 2, k: 'approval', e: 1795252324 };
+    assert.equal(ask.readviceRequest(payload, s.graphs).url, 'http://e/p');
+    assert.throws(() => ask.readviceRequest({ ...payload, g: 'toString' }, s.graphs),
+      (e) => e instanceof ask.ReplyError && e.status === 404 && e.message === 'graph toString is not configured for replies');
+  } finally {
+    clear();
+  }
+});
+
+test('a channel named as a member every object has is a route nobody serves', async () => {
+  // a channel has an endpoint only when the configuration gives it one: a route named constructor or __proto__ with
+  // none is looked for in this process and, as nobody serves it, reported as any missing route
+  const clear = configure({ ...BASE, [ask.CHANNELS]: ['constructor', '__proto__', 'ask.test.nobody'] });
+  const registry = new FunctionRegistry();
+  ask.resetPostOffice(new PostOffice(undefined, {}, registry));
+  const event = ask.buildEvent(ask.validateMessage(approvalMessage()), Buffer.from(KEY), REPLY_URL);
+  try {
+    assert.deepEqual(await ask.deliver(event, clear.settings), clear.settings.channels.map((route) => ({ route, ok: false, status: 404 })));
+  } finally {
+    ask.resetPostOffice(undefined);
+    await registry.bus.close();
     clear();
   }
 });
@@ -395,6 +678,7 @@ test('health reports the setup', async () => {
 class FakeEngine {
   constructor() {
     this.requests = [];
+    this.texts = []; // each graph request as it arrived: a number past a double shows every digit only here
     this.jwks = { keys: [] };
     this.server = http.createServer(async (req, res) => {
       const url = new URL(req.url, 'http://127.0.0.1');
@@ -404,10 +688,13 @@ class FakeEngine {
       }
       const graph = /^\/api\/graph\/([^/]+)$/.exec(url.pathname);
       if (req.method === 'POST' && graph) {
-        const body = await readJson(req);
+        const text = await readText(req);
+        const body = text ? JSON.parse(text) : {};
         const cid = req.headers['x-correlation-id'];
         this.requests.push({ graph: graph[1], cid, body });
+        this.texts.push(text);
         const send = (status, payload) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(payload)); };
+        if (cid === 'slow-case') await new Promise((resolveWait) => setTimeout(resolveWait, 100)); // an engine that takes its time
         if (cid === 'expired-case') return send(410, { type: 'nothing-waiting', cid });
         if ('decisions' in body) return send(200, { type: 'answer', turn: body.turn + 1, run: 'resume', message: 'Your refund has been issued.' });
         return send(200, { type: 'approval', turn: body.turn, run: 'resume', calls: CALLS, message: "A tool call waits for a supervisor's decision.", cid });
@@ -497,6 +784,32 @@ test('the page refuses bad tickets and reports an expired wait', async () => {
     assert.equal(response.status, 410);
     assert.equal((await response.json()).type, 'nothing-waiting');
     assert.equal(engine.requests.length, 1);
+  } finally {
+    clear();
+  }
+});
+
+test('a graph named as a member every object has is not configured', async () => {
+  // a graph id from a ticket matches the names the allowlist gives and no other: constructor, toString and __proto__
+  // are members every object has, and none of them is a graph
+  const clear = configure({ ...BASE, [ask.GRAPHS]: graphs() });
+  try {
+    engine.requests.length = 0;
+    const decisions = [{ id: 'toolu_01A', approved: true }];
+    for (const graph of ['constructor', 'toString', 'hasOwnProperty', '__proto__']) {
+      const ticket = ticketFor({ graph });
+      const refusal = `graph ${graph} is not configured for replies`;
+      let response = await fetch(`${host}/ask/${ticket}`);
+      assert.equal(response.status, 404, graph);
+      assert.ok((await response.text()).includes(refusal), graph);
+      response = await fetch(`${host}/ask/${ticket}/wait`);
+      assert.equal(response.status, 404, graph);
+      assert.equal((await response.json()).message, refusal, graph);
+      response = await fetch(`${host}/ask/reply`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ticket, decisions }) });
+      assert.equal(response.status, 404, graph);
+      assert.equal((await response.json()).message, refusal, graph);
+    }
+    assert.equal(engine.requests.length, 0, 'no ticket above reached the engine');
   } finally {
     clear();
   }
@@ -646,6 +959,40 @@ test('the oauth2 mode validates an access token and the page learns how to sign 
   }
 });
 
+test('a bearer is trimmed by the white space of the number rule', async () => {
+  // the token after Bearer loses the 24 characters around it and no other, and is compared as its bytes: a next-line
+  // character, a separator or a byte order mark is part of the token in both packs - one runtime's own trim took it
+  // off and let the token pass
+  const clear = configure({ ...BASE, [ask.APP_TOKEN]: APP_TOKEN });
+  const via = async (header) => (await ask.identify(new AsyncHttpRequest().setHeader('authorization', header), clear.settings, 'operator-9', true)).via;
+  try {
+    assert.equal(await via(`Bearer ${APP_TOKEN}`), 'app');
+    assert.equal(await via(`Bearer \u00a0${APP_TOKEN}\u3000`), 'app');
+    assert.equal(await via(`Bearer ${APP_TOKEN}\u0085`), 'none');
+    assert.equal(await via(`Bearer ${APP_TOKEN}\u001f`), 'none');
+    assert.equal(await via(`Bearer ${APP_TOKEN}\ufeff`), 'none');
+    assert.equal(await via('Bearer caf\u00e9'), 'none');
+    assert.equal(await via('Bearer \u2003'), 'none');
+  } finally {
+    clear();
+  }
+});
+
+test('the engine has its time at the longest wait a timer holds', async () => {
+  // ask.engine.timeout at the most a timer holds: the request to the engine is given that long and no longer - a
+  // second more would carry the timer past what it holds, which aborts the request at once, before a graph that
+  // takes a tenth of a second has answered
+  const clear = configure({ ...BASE, [ask.GRAPHS]: graphs(), [ask.ENGINE_TIMEOUT]: '2147483647ms' });
+  try {
+    const body = { ticket: ticketFor({ cid: 'slow-case' }), decisions: [{ id: 'toolu_01A', approved: true }] };
+    const response = await fetch(`${host}/ask/reply`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).type, 'answer');
+  } finally {
+    clear();
+  }
+});
+
 // --- the PostgreSQL store on a recording fake of the pool -------------------------------------------
 
 class FakePool {
@@ -739,6 +1086,107 @@ test('the postgres store runs the statements and maps the records', async () => 
   assert.equal(mapped.outcome, null);
   assert.equal(ask.failure(new RangeError('quotes a row')), 'RangeError');
   assert.equal(ask.failure(Object.assign(new Error('x'), { severity: 'ERROR', code: '23505' })), 'Error sqlstate=23505');
+});
+
+test('a row past the whole numbers a double holds is told by the number it has', async () => {
+  // the record's id and seq are BIGINT columns, which pg gives as text: a row is told by the numbers it has - in the
+  // row, in the recorder's answer as it crosses the bus and in its log line - never by the nearest number a double holds
+  const big = record({ id: '9223372036854775807', seq: '9007199254740993' });
+  const row = ask.rowFromRecord(big);
+  assert.deepEqual([String(row.id), String(row.seq)], ['9223372036854775807', '9007199254740993']);
+  assert.deepEqual([ask.rowFromRecord(record()).id, ask.rowFromRecord(record()).seq], [7, 12], 'a number a double holds stays a number');
+  const clear = configure({ ...BASE, [ask.AUDIT_TIMEOUT]: '2s' });
+  const registry = new FunctionRegistry();
+  registry.register(ask.AUDIT_ROUTE, ask.questionAudit, { instances: 1, isPrivate: true });
+  const event = ask.buildEvent(ask.validateMessage(approvalMessage()), Buffer.from(KEY), REPLY_URL);
+  try {
+    ask.resetStore(new ask.PostgresQuestionStore(new FakePool([big])));
+    const answer = await ask.questionAudit({}, { record: event });
+    assert.deepEqual(Object.fromEntries(Object.entries(answer).map(([name, value]) => [name, String(value)])),
+      { recorded: 'true', id: '9223372036854775807', seq: '9007199254740993', state: 'open' });
+    ask.resetPostOffice(new PostOffice(undefined, {}, registry));
+    assert.equal(await ask.record({ record: event }, clear.settings), true, 'the answer crosses the bus with its numbers');
+  } finally {
+    ask.resetPostOffice(undefined);
+    ask.resetStore();
+    await registry.bus.close();
+    clear();
+  }
+});
+
+// a whole number past 9007199254740991 in a waiting call's input, and in a decision: the record's message and decisions
+// columns are given the text both packs write, every digit in it - JSON.stringify alone refuses such a number, and the
+// question was not recorded
+for (const c of VECTORS.exact_cases) {
+  test(`exact: ${c.name}`, async () => {
+    const event = ask.buildEvent(ask.validateMessage(placed(c.message, c.numbers)), Buffer.from(c.key), c.reply_url);
+    assert.equal(event.ticket, c.ticket);
+    const pool = new FakePool([record()]);
+    ask.resetStore(new ask.PostgresQuestionStore(pool));
+    try {
+      assert.equal((await ask.questionAudit({}, { record: event })).recorded, true);
+      assert.equal(pool.log.at(-1)[1][7], c.record);
+      const answer = { graph_id: event.graph_id, correlation_id: event.correlation_id, turn: event.turn,
+        decisions: placed(c.decisions, c.decision_numbers), who: 'operator-9', status: 200, body: { type: 'answer' } };
+      assert.equal((await ask.questionAudit({}, { answer })).recorded, true);
+      assert.equal(pool.log.at(-1)[1][1], c.decisions_record);
+    } finally {
+      ask.resetStore();
+    }
+  });
+}
+
+test('a whole number past a double crosses the bus to the channels and the record', async () => {
+  // the same message through the function: the channel is handed every number as it was sent, and the row the
+  // recorder keeps - in memory, and through the statements of the PostgreSQL store - is the event the channel got
+  const c = VECTORS.exact_cases[0];
+  const taken = [];
+  defaultRegistry.register('ask.test.exact', async (_h, body) => {
+    taken.push(body);
+    return { stored: true };
+  }, { instances: 1 });
+  const store = recorder();
+  const clear = configure({ ...BASE, [ask.CHANNELS]: ['ask.test.exact'] });
+  try {
+    const result = await ask.personAsk({}, placed(c.message, c.numbers));
+    assert.deepEqual(result, { delivered: [{ route: 'ask.test.exact', ok: true, status: 200 }], recorded: true, ticket: c.ticket,
+      link: `${REPLY_URL}/ask/${c.ticket}`, expires_at: c.expires_at });
+    for (const number of c.numbers) assert.equal(String(at(taken[0], number.place)), number.digits, number.place.join('.'));
+    const rows = await store.since(0, 10);
+    for (const number of c.numbers) assert.equal(String(at(rows[0].message, number.place)), number.digits, number.place.join('.'));
+    const pool = new FakePool([record()]);
+    ask.resetStore(new ask.PostgresQuestionStore(pool));
+    assert.equal((await ask.personAsk({}, placed(c.message, c.numbers))).recorded, true, 'the PostgreSQL store behind the bus');
+    assert.equal(pool.log.at(-1)[1][7], c.record);
+  } finally {
+    ask.resetStore();
+    clear();
+    await defaultRegistry.bus.close();
+    await ask.shutdown();
+  }
+});
+
+test('a whole number past a double in a decision reaches the engine and the record', async () => {
+  // a decision that carries such a number: the resume the engine receives and the answer on the row hold every digit
+  const c = VECTORS.exact_cases[0];
+  const store = recorder();
+  const clear = configure({ ...BASE, [ask.GRAPHS]: `ledger-assistant=${engineUrl}/api/graph/ledger-assistant` });
+  try {
+    const event = ask.buildEvent(ask.validateMessage(placed(c.message, c.numbers)), Buffer.from(KEY), REPLY_URL);
+    await store.record(event, isoUtc());
+    const ticket = ticketFor({ graph: event.graph_id, cid: event.correlation_id, turn: event.turn });
+    const request = new AsyncHttpRequest().setMethod('POST').setUrl('/ask/reply').setBody({ ticket, decisions: placed(c.decisions, c.decision_numbers) });
+    const reply = await ask.askReply({}, request.toMap());
+    assert.equal(reply.getStatus(), 200, String(reply.body));
+    for (const number of c.decision_numbers) assert.ok(engine.texts.at(-1).includes(`:${number.digits}`), engine.texts.at(-1));
+    const rows = await store.since(0, 10);
+    assert.equal(rows[0].state, 'answered');
+    for (const number of c.decision_numbers) assert.equal(String(at(rows[0].decisions, number.place)), number.digits);
+  } finally {
+    clear();
+    await defaultRegistry.bus.close();
+    await ask.shutdown();
+  }
 });
 
 test('a configured driver that is not installed stops the boot by name', async () => {

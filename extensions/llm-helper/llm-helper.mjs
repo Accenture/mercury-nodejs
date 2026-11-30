@@ -87,15 +87,20 @@ const CREDENTIAL_ERROR = 'Could not resolve authentication method';
 const AWS_CREDENTIAL_ERROR = 'CredentialsProviderError';
 
 // --- how a number is read: the same in both packs -------------------------------------------
-// the white space ignored around a number, and anywhere in pages: the characters JavaScript's
-// trim() and Python's str.strip() both take for white space, so neither pack accepts a character
-// the other refuses
+// the white space ignored around a number - in pages around each number, never inside one - and
+// the white space a path is not made of: the characters JavaScript's trim() and Python's
+// str.strip() both take for white space, so neither pack accepts a character the other refuses
 const SPACE = String.raw`[\t-\r \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]`;
 const SPACES = new RegExp(`${SPACE}+`, 'g');
 // the digits 0 to 9 and no other: \d here, where the Python twin asks for them by flag. A number is at
 // most Number.MAX_SAFE_INTEGER (2**53 - 1), the largest whole number both packs hold exactly: above
 // it this pack's numbers round, and the twins would read two different numbers from one request
 const WHOLE = new RegExp(String.raw`^${SPACE}*(\d+)${SPACE}*$`);
+// the longest wait both packs' timers hold, in milliseconds (2**31 - 1, about 24.8 days): this
+// pack's timers keep a delay in 32 bits with a sign and fire at once on a longer one
+export const MAX_TIMER_MS = 2147483647;
+// the highest port a connection can name
+export const MAX_PORT = 65535;
 
 // --- the loop contract's defaults and limits (RFC-0011) -----------------------------------
 // a request that carries tools is one turn of an agent loop; the other loop fields need tools
@@ -133,7 +138,6 @@ export const ATTACHMENTS_MAX_COUNT = 'llm.attachments.max.count';
 export const DEFAULT_ATTACHMENTS_MAX_COUNT = 20;
 export const DEFAULT_ATTACHMENTS_MAX_BYTES = 20 * 1024 * 1024;
 const ATTACHMENT_KEYS = ['path', 'pages'];
-const PAGES = /^\d+(-\d+)?(,\d+(-\d+)?)*$/;
 // an image's limit as the provider counts it, base64-encoded: by the route to the models
 export const IMAGE_MAX_ENCODED = 10 * 1024 * 1024;
 export const BEDROCK_IMAGE_MAX_ENCODED = 5 * 1024 * 1024;
@@ -153,6 +157,9 @@ export const AUDIT_ROUTE = 'transcript.audit';
 export const AUDIT_POSTGRES = 'postgres';
 export const AUDITS = [AUDIT_POSTGRES];
 export const DEFAULT_AUDIT_RETENTION = '365d';
+// the longest audit retention, a million days in seconds: with it a conversation's expires_at is a
+// date of a four-digit year, which both packs and the database write the same way
+export const MAX_AUDIT_RETENTION_S = 1_000_000 * 86400;
 export const DEFAULT_AUDIT_GRACE = '1d';
 export const DEFAULT_AUDIT_SWEEP_MS = 60000;
 // the sweep's lock on Redis, under the store's prefix so one ACL covers it; never a conversation key
@@ -198,14 +205,39 @@ function whole(digits) {
   return Number.isSafeInteger(number) ? number : undefined;
 }
 
-/** A whole number from a JSON number or a config string, or a 400 naming the field. */
-function wholeNumber(name, value, minimum) {
-  const match = WHOLE.exec(numberText(value) ?? '');
-  const number = match ? whole(match[1]) : undefined;
-  if (number === undefined || number < minimum) {
+/** The whole number a text spells - ASCII digits, the white space around them ignored and none
+ * allowed between them - or undefined. */
+function spelled(text) {
+  const match = WHOLE.exec(text ?? '');
+  return match ? whole(match[1]) : undefined;
+}
+
+/** A whole number from a JSON number or a config string, or a 400 naming the field. A number
+ * that sets a timer or names a port has a maximum of its own, refused the same way. */
+function wholeNumber(name, value, minimum, maximum = Number.MAX_SAFE_INTEGER) {
+  const number = spelled(numberText(value));
+  if (number === undefined || number < minimum || number > maximum) {
     throw new AppException(400, `${name} must be a whole number >= ${minimum}`);
   }
   return number;
+}
+
+/** A switch of the configuration: true or false, the boolean or the text in any letter case; no
+ * value and an empty one are the default. Any other value would be read as off without a word -
+ * TLS written "yes" would be no TLS - so it is refused by name. */
+function switchOf(prop, key, fallback) {
+  const value = prop(key);
+  if (value === undefined || value === null || value === '') {
+    return fallback;
+  }
+  if (typeof value === 'boolean') {
+    return value;
+  }
+  const lowered = typeof value === 'string' ? value.toLowerCase() : '';
+  if (lowered !== 'true' && lowered !== 'false') {
+    throw new AppException(500, `${key} must be true or false`);
+  }
+  return lowered === 'true';
 }
 
 // --- provider failures as the portable error contract ----------------------------------
@@ -357,17 +389,23 @@ async function bedrockClient(prop, api) {
   }
 }
 
+/** The route to the models the configuration names, or a 501 that names the ones served. */
+function backendName(prop) {
+  const name = String(prop('llm.backend', DEFAULT_BACKEND) || DEFAULT_BACKEND).toLowerCase();
+  if (!BACKENDS.includes(name)) {
+    throw new AppException(501,
+      `unknown LLM backend '${name}' - this helper serves: ${BACKENDS.join(', ')}`);
+  }
+  return name;
+}
+
 /** The backend, built on first use. Credentials resolve per call, so the app starts (and
  * reports its health) without one. */
 export function defaultBackend(prop) {
   let built;
   return async () => {
     if (built === undefined) {
-      const name = String(prop('llm.backend', DEFAULT_BACKEND) || DEFAULT_BACKEND).toLowerCase();
-      if (!BACKENDS.includes(name)) {
-        throw new AppException(501,
-          `unknown LLM backend '${name}' - this helper serves: ${BACKENDS.join(', ')}`);
-      }
+      const name = backendName(prop);
       const api = name === BEDROCK_BACKEND ? awsApi(prop) : AWS_API_MANTLE;
       const client = name === BEDROCK_BACKEND ? await bedrockClient(prop, api) : new Anthropic();
       built = backendFor(name, client, api);
@@ -649,12 +687,12 @@ export async function redisStore(prop, { importer = (name) => import(name), log 
     throw error;
   }
   const timeoutMs = wholeNumber('llm.transcript.redis.timeout.ms',
-    prop('llm.transcript.redis.timeout.ms', '5000'), 1);
+    prop('llm.transcript.redis.timeout.ms', '5000'), 1, MAX_TIMER_MS);
   const client = redis.createClient({
     socket: {
       host: String(prop('llm.transcript.redis.host', '127.0.0.1')),
-      port: wholeNumber('llm.transcript.redis.port', prop('llm.transcript.redis.port', '6379'), 1),
-      tls: String(prop('llm.transcript.redis.ssl', 'false')).toLowerCase() === 'true',
+      port: wholeNumber('llm.transcript.redis.port', prop('llm.transcript.redis.port', '6379'), 1, MAX_PORT),
+      tls: switchOf(prop, 'llm.transcript.redis.ssl', false),
       connectTimeout: timeoutMs,
       // a dropped connection is retried three times; then the next turn connects afresh
       reconnectStrategy: (retries, cause) => (retries >= 3 ? cause : 100 * (retries + 1))
@@ -864,11 +902,11 @@ export async function postgresAuditStore(prop, { importer = (name) => import(nam
   }
   const Pool = pg.Pool ?? pg.default?.Pool;
   const prefix = 'llm.transcript.audit.postgres.';
-  const timeoutMs = wholeNumber(`${prefix}timeout.ms`, prop(`${prefix}timeout.ms`, '5000'), 1);
-  const ssl = String(prop(`${prefix}ssl`, 'true')).toLowerCase() === 'true';
+  const timeoutMs = wholeNumber(`${prefix}timeout.ms`, prop(`${prefix}timeout.ms`, '5000'), 1, MAX_TIMER_MS);
+  const ssl = switchOf(prop, `${prefix}ssl`, true);
   const pool = new Pool({
     host: String(prop(`${prefix}host`, '127.0.0.1')),
-    port: wholeNumber(`${prefix}port`, prop(`${prefix}port`, '5432'), 1),
+    port: wholeNumber(`${prefix}port`, prop(`${prefix}port`, '5432'), 1, MAX_PORT),
     database: String(prop(`${prefix}database`, 'mercury')),
     user: prop(`${prefix}username`) || undefined,
     password: prop(`${prefix}password`) || undefined,
@@ -1036,6 +1074,18 @@ function systemOf(body) {
   return body.system || undefined;
 }
 
+/** An effort the models take, in lower case, or a 400 naming the field or the setting. */
+function effortLevel(name, effort) {
+  if (effort === undefined || effort === null) {
+    return undefined;
+  }
+  const level = String(effort).toLowerCase();
+  if (!EFFORTS.includes(level)) {
+    throw new AppException(400, `${name} must be one of: ${EFFORTS.join(', ')}`);
+  }
+  return level;
+}
+
 function stopSequencesOf(params) {
   const stops = params.stop_sequences;
   if (stops === undefined || stops === null) {
@@ -1062,20 +1112,21 @@ function schemaOf(body, streaming) {
 }
 
 /** The pages of a PDF to send, as ranges in the order named, with the text as written. A
- * mapping may carry a page number as a number. Whether a page exists is the document's to say,
- * when it is read. */
+ * mapping may carry a page number as a number. White space is ignored around a number - so around
+ * a comma and a hyphen - and never inside one: "1 3" names no page. Whether a page exists is the
+ * document's to say, when it is read. */
 function pagesOf(index, raw) {
-  const text = numberText(raw)?.replace(SPACES, '');
+  const text = numberText(raw);
   const malformed = () => new AppException(400,
     `attachments[${index}].pages must name pages from 1, such as 13 or 1-3,7`);
-  if (text === undefined || !PAGES.test(text)) {
+  if (text === undefined) {
     throw malformed();
   }
   const ranges = [];
   for (const part of text.split(',')) {
-    const [first, last] = part.split('-');
-    const low = whole(first);
-    const high = whole(last ?? first);
+    const hyphen = part.indexOf('-');
+    const low = spelled(hyphen < 0 ? part : part.slice(0, hyphen));
+    const high = hyphen < 0 ? low : spelled(part.slice(hyphen + 1));
     if (low === undefined || high === undefined || low < 1 || high < low) {
       throw malformed();
     }
@@ -1084,7 +1135,7 @@ function pagesOf(index, raw) {
     }
     ranges.push([low, high]);
   }
-  return { pages: ranges, pagesText: text };
+  return { pages: ranges, pagesText: text.replace(SPACES, '') };
 }
 
 /** One attachment: a path, or a map with a path and the pages of a PDF. */
@@ -1102,7 +1153,8 @@ function attachmentOf(index, entry) {
   } else if (typeof entry !== 'string') {
     throw new AppException(400, `attachments[${index}] must be a path or {path, pages}`);
   }
-  if (typeof named !== 'string' || !named.trim()) {
+  // blank by the white space of the number rule, so both packs call the same paths blank
+  if (typeof named !== 'string' || !named.replace(SPACES, '')) {
     throw new AppException(400, `attachments[${index}].path must be a path inside ${ATTACHMENTS_ROOT}`);
   }
   return pages === undefined || pages === null ? { path: named } : { path: named, ...pagesOf(index, pages) };
@@ -1145,12 +1197,13 @@ function resultsOf(raw) {
   return raw;
 }
 
-/** Seconds from a whole number or a duration such as 30m, 12h or 2d, or a 400 naming it. */
-function durationOf(name, value, minimum) {
+/** Seconds from a whole number or a duration such as 30m, 12h or 2d, or a 400 naming it. A
+ * duration that becomes a date has a maximum of its own, refused the same way. */
+function durationOf(name, value, minimum, maximum = Number.MAX_SAFE_INTEGER) {
   const match = DURATION.exec(numberText(value) ?? '');
   const count = match ? whole(match[1]) : undefined;
   const seconds = count === undefined ? -1 : count * DURATION_SECONDS[match[2]];
-  if (!Number.isSafeInteger(seconds) || seconds < minimum) {
+  if (!Number.isSafeInteger(seconds) || seconds < minimum || seconds > maximum) {
     throw new AppException(400, `${name} must be a duration such as 30m, 12h or 2d (seconds, s, m, h, d) `
       + `>= ${minimum}`);
   }
@@ -1446,17 +1499,12 @@ export function createLlmHelper({
     }
   }
 
-  function effortOf(params) {
-    const effort = params.effort || prop('llm.effort');
-    if (effort === undefined || effort === null) {
-      return undefined;
-    }
-    const level = String(effort).toLowerCase();
-    if (!EFFORTS.includes(level)) {
-      throw new AppException(400, `params.effort must be one of: ${EFFORTS.join(', ')}`);
-    }
-    return level;
-  }
+  const effortOf = (params) => effortLevel('params.effort', params.effort || prop('llm.effort'));
+
+  const attachmentsMaxCount = () => wholeNumber(ATTACHMENTS_MAX_COUNT,
+    prop(ATTACHMENTS_MAX_COUNT, String(DEFAULT_ATTACHMENTS_MAX_COUNT)), 1);
+  const attachmentsMaxBytes = () => wholeNumber(ATTACHMENTS_MAX_BYTES,
+    prop(ATTACHMENTS_MAX_BYTES, String(DEFAULT_ATTACHMENTS_MAX_BYTES)), 1);
 
   /** The files a single call names (RFC-0016): the shape only. The files themselves are read by
    * attach(), after every other check of the request has passed. */
@@ -1468,8 +1516,7 @@ export function createLlmHelper({
     if (!Array.isArray(raw) || !raw.length) {
       throw new AppException(400, ATTACHMENTS_SHAPE);
     }
-    const limit = wholeNumber(ATTACHMENTS_MAX_COUNT,
-      prop(ATTACHMENTS_MAX_COUNT, String(DEFAULT_ATTACHMENTS_MAX_COUNT)), 1);
+    const limit = attachmentsMaxCount();
     if (raw.length > limit) {
       throw new AppException(400, `attachments: ${raw.length} files exceed ${ATTACHMENTS_MAX_COUNT} (${limit})`);
     }
@@ -1503,7 +1550,7 @@ export function createLlmHelper({
     const maxTokens = wholeNumber('params.max_tokens',
       setting(params, 'max_tokens', 'llm.max.tokens', String(DEFAULT_MAX_TOKENS)), 1);
     const timeoutMs = wholeNumber('params.timeout_ms',
-      setting(params, 'timeout_ms', 'llm.timeout.ms', String(DEFAULT_TIMEOUT_MS)), 1);
+      setting(params, 'timeout_ms', 'llm.timeout.ms', String(DEFAULT_TIMEOUT_MS)), 1, MAX_TIMER_MS);
     const maxRetries = wholeNumber('llm.max.retries',
       prop('llm.max.retries', String(DEFAULT_MAX_RETRIES)), 0);
     return {
@@ -1662,9 +1709,9 @@ export function createLlmHelper({
   const auditGraceS = () => durationOf('llm.transcript.audit.grace',
     prop('llm.transcript.audit.grace', DEFAULT_AUDIT_GRACE), 1);
   const auditRetentionS = () => durationOf('llm.transcript.audit.retention',
-    prop('llm.transcript.audit.retention', DEFAULT_AUDIT_RETENTION), 0);
+    prop('llm.transcript.audit.retention', DEFAULT_AUDIT_RETENTION), 0, MAX_AUDIT_RETENTION_S);
   const auditSweepMs = () => wholeNumber('llm.transcript.audit.sweep.ms',
-    prop('llm.transcript.audit.sweep.ms', String(DEFAULT_AUDIT_SWEEP_MS)), 0);
+    prop('llm.transcript.audit.sweep.ms', String(DEFAULT_AUDIT_SWEEP_MS)), 0, MAX_TIMER_MS);
 
   /** How long the saved record lives. A run the model ended takes the retention; a run the loop
    * stops (a cut-off turn, or the loop's own limits) keeps its time to live and expires with it.
@@ -1713,8 +1760,7 @@ export function createLlmHelper({
   // check writes the two rows from the record and releases it, and the sweep re-sends a check that
   // failed. No content crosses the bus, and the reply never waits for the save.
 
-  const auditSingleConfigured = () => auditConfigured()
-    && String(prop(AUDIT_SINGLE, 'false')).toLowerCase() === 'true';
+  const auditSingleConfigured = () => auditConfigured() && switchOf(prop, AUDIT_SINGLE, false);
 
   // the saves in flight, so the shutdown can wait for them
   const singleSaves = new Set();
@@ -1886,8 +1932,7 @@ export function createLlmHelper({
     let loaded;
     try {
       const root = await rootOf();
-      const maxBytes = wholeNumber(ATTACHMENTS_MAX_BYTES,
-        prop(ATTACHMENTS_MAX_BYTES, String(DEFAULT_ATTACHMENTS_MAX_BYTES)), 1);
+      const maxBytes = attachmentsMaxBytes();
       loaded = await loadAttachments({
         specs: request.attachments, root, maxBytes, imageMaxEncoded: provider.imageMaxEncoded, library: pdfLibrary
       });
@@ -1904,19 +1949,23 @@ export function createLlmHelper({
     };
   }
 
-  /** A root that is configured and is not a folder is a deployment error: stop by name at start,
-   * before a request finds it. */
+  /** A limit that is not a whole number, and a root that is configured and is not a folder, is a
+   * deployment error: stop by name at start, before a request finds it. */
   async function attachmentsBoot() {
-    if (!prop(ATTACHMENTS_ROOT)) {
-      return;
-    }
+    const configured = Boolean(prop(ATTACHMENTS_ROOT));
     try {
-      await rootOf();
+      attachmentsMaxCount();
+      attachmentsMaxBytes();
+      if (configured) {
+        await rootOf();
+      }
     } catch (error) {
       log.error(`attachments cannot start - ${error.message}`);
       throw refusal(error);
     }
-    log.info(`attachments ready - ${ATTACHMENTS_ROOT} is set`);
+    if (configured) {
+      log.info(`attachments ready - ${ATTACHMENTS_ROOT} is set`);
+    }
   }
 
   /**
@@ -1997,6 +2046,8 @@ export function createLlmHelper({
       return loopTurn(headers, body);
     }
     const request = prepare(body, { streaming: false });
+    // the switch, read before the model is called: a wrong one costs no token
+    const single = auditSingleConfigured();
     const started = performance.now();
     const startedAt = isoUtc();
     let done;
@@ -2019,7 +2070,7 @@ export function createLlmHelper({
       log.warn(`llm.chat failed - status=${mapped.status}`);
       throw mapped;
     }
-    if (auditSingleConfigured()) {
+    if (single) {
       // before the reply is judged: a refusal, a cut-off reply and a reply that is a 422 below
       // were answered by the model and cost tokens, so they are recorded too. With attachments
       // the record keeps a reference to each file, never its bytes
@@ -2068,9 +2119,14 @@ export function createLlmHelper({
     const started = performance.now();
     let request;
     let provider;
+    let single;
+    let batchLog;
     try {
       request = prepare(event.body, { streaming: true });
       provider = await backend();
+      // the switches, read before the model is called: a wrong one costs no token
+      single = auditSingleConfigured();
+      batchLog = switchOf(prop, 'llm.log.batches', false);
     } catch (error) {
       if (error instanceof AppException) {
         out.fail(error);
@@ -2084,7 +2140,6 @@ export function createLlmHelper({
       my_correlation_id: headers.my_correlation_id ?? null
     };
     let frames = 0;
-    const batchLog = String(prop('llm.log.batches', 'false')).toLowerCase() === 'true';
     const forward = (text) => {
       if (frames === 0) {
         // the head rides the first token; a stream that never gets one fails cleanly
@@ -2101,7 +2156,7 @@ export function createLlmHelper({
     const startedAt = isoUtc();
     try {
       done = await complete(request, provider, forward);
-      if (auditSingleConfigured()) {
+      if (single) {
         // a stream the model completed is a single call like any other (RFC-0015)
         auditSingle(headers, request, done, [startedAt, isoUtc()]);
       }
@@ -2257,24 +2312,29 @@ export function createLlmHelper({
   let auditStoreOpened; // the store the boot built, closed at shutdown
 
   /** Start the audit when llm.transcript.audit is configured: register transcript.audit with one
-   * instance, open the store and start the sweep. A driver that is not installed, and a grace or a
-   * retention that is not a duration, stops the application by name (a deployment error); a
-   * database that does not answer is logged, and the sweep repairs what the outage defers. */
+   * instance, open the store and start the sweep. A driver that is not installed, and a setting of
+   * the audit that is wrong - its grace, its retention, its sweep, a switch, a connection key -
+   * stops the application by name (a deployment error); a database that does not answer is logged,
+   * and the sweep repairs what the outage defers. */
   async function auditBoot() {
     if (!auditConfigured()) {
       return;
     }
+    let sweepMs;
+    let single;
     try {
       // read here, not first on a turn's save or in the audit function, where a malformed one
       // would surface after the model was called
       auditGraceS();
       auditRetentionS();
+      sweepMs = auditSweepMs();
+      single = auditSingleConfigured();
       auditStoreOpened = await audit();
     } catch (error) {
       log.error(`transcript audit store cannot start - ${error.message}`);
       throw error;
     }
-    if (auditSingleConfigured() && !prop('llm.transcript.store')) {
+    if (single && !prop('llm.transcript.store')) {
       // a single call's record waits in the working store for its check: a deployment error
       log.error(`transcript audit store cannot start - ${MISSING_SINGLE_STORE}`);
       throw new AppException(503, MISSING_SINGLE_STORE);
@@ -2290,7 +2350,6 @@ export function createLlmHelper({
       log.warn(`transcript audit store ${auditStoreOpened.name} not answering at start - ${auditFailure(error)}; `
         + 'the sweep repairs what the outage defers');
     }
-    const sweepMs = auditSweepMs();
     if (sweepMs > 0 && sweepTimer === undefined) {
       sweepTimer = setInterval(() => {
         auditSweep().catch((error) => log.warn(`${AUDIT_ROUTE} sweep failed - ${auditFailure(error)}`));
@@ -2312,9 +2371,43 @@ export function createLlmHelper({
     }
   }
 
+  // -- the start: a setting that is wrong stops the application before a request finds it ------
+
+  /** The settings a request falls back on, each read once under its own name, or an AppException
+   * that names it. A request's own params are checked on the request, as before. */
+  function checkSettings() {
+    checkProvider({});
+    if (backendName(prop) === BEDROCK_BACKEND) {
+      awsApi(prop);
+    }
+    wholeNumber('llm.max.tokens', prop('llm.max.tokens', String(DEFAULT_MAX_TOKENS)), 1);
+    wholeNumber('llm.timeout.ms', prop('llm.timeout.ms', String(DEFAULT_TIMEOUT_MS)), 1, MAX_TIMER_MS);
+    wholeNumber('llm.max.retries', prop('llm.max.retries', String(DEFAULT_MAX_RETRIES)), 0);
+    effortLevel('llm.effort', prop('llm.effort'));
+    fallbacksEnabled();
+    switchOf(prop, 'llm.log.batches', false);
+    durationOf('llm.transcript.ttl', prop('llm.transcript.ttl', DEFAULT_TRANSCRIPT_TTL), 1);
+    durationOf('llm.transcript.retention', prop('llm.transcript.retention', DEFAULT_TRANSCRIPT_RETENTION), 0);
+  }
+
+  /** The helper's settings are read when it starts - the ones a request falls back on, and the
+   * transcript store with its connection keys when one is named: a wrong one is a deployment error
+   * and stops the application by name, before a request finds it. */
+  async function settingsBoot() {
+    try {
+      checkSettings();
+      if (prop('llm.transcript.store')) {
+        await store();
+      }
+    } catch (error) {
+      log.error(`llm.helper cannot start - ${error.message}`);
+      throw error;
+    }
+  }
+
   return {
     prepare, plan, chat, stream, health, upload, transcriptAudit, auditSweep, auditBoot, auditShutdown,
-    auditSingleIdle, singleSaves: () => singleSaves.size, attachmentsBoot,
+    auditSingleIdle, singleSaves: () => singleSaves.size, attachmentsBoot, settingsBoot,
     sweeping: () => sweepTimer !== undefined
   };
 }
@@ -2324,6 +2417,8 @@ preload('llm.chat', { instances: 50 }, helper.chat);
 preload('llm.stream', { instances: 50, interceptor: true }, helper.stream);
 preload('llm.health', { instances: 5, isPrivate: true }, helper.health);
 preload('llm.upload', { instances: 10 }, helper.upload);
+// the settings first: a wrong one stops the start before the audit opens its store
+platform.onStartup(helper.settingsBoot);
 // the audit starts inside the serving loop, before the host listens, when it is configured
 platform.onStartup(helper.auditBoot);
 platform.onStartup(helper.attachmentsBoot); // a configured root that is not a folder stops the start

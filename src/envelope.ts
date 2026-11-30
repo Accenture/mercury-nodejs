@@ -27,6 +27,21 @@ export function isoUtc(date?: Date): string {
 }
 
 /** Normalize a payload for the wire: Date -> ISO string, safe BigInt -> number. */
+/**
+ * Put a value into a map under a name that comes from outside - a query parameter, a form field, a
+ * cookie, a header. Defined, never assigned: a name every object carries (`__proto__`,
+ * `constructor`, `toString`) is then a key like any other, as it is in the Python twin, where an
+ * assignment would drop the first and find an inherited function under the others.
+ */
+export function put<M extends Record<string, unknown>>(map: M, name: string, value: M[string]): void {
+  Object.defineProperty(map, name, { value, writable: true, enumerable: true, configurable: true });
+}
+
+/** What a map holds under a name of its own - never what every object inherits. */
+export function own<T>(map: Record<string, T>, name: string): T | undefined {
+  return Object.hasOwn(map, name) ? map[name] : undefined;
+}
+
 function sanitize(value: unknown): unknown {
   if (value instanceof Date) return isoUtc(value);
   if (typeof value === 'bigint') return value; // encodes exactly as int64
@@ -35,7 +50,7 @@ function sanitize(value: unknown): unknown {
   if (value !== null && typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (v !== undefined) out[k] = sanitize(v);
+      if (v !== undefined) put(out, k, sanitize(v));
     }
     return out;
   }
@@ -53,7 +68,7 @@ function normalize(value: unknown): unknown {
   if (value !== null && typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = normalize(v);
+      put(out, k, normalize(v));
     }
     return out;
   }
@@ -77,7 +92,7 @@ function asStringMap(value: unknown): Record<string, string> {
   const result: Record<string, string> = {};
   if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      result[k] = asText(v);
+      put(result, k, asText(v));
     }
   }
   return result;
@@ -112,7 +127,7 @@ export class EventEnvelope {
   // fluent helpers mirroring the engine API vocabulary
   setTo(route: string): this { this.to = route; return this; }
   setFrom(route: string): this { this.sender = route; return this; }
-  setHeader(key: string, value: unknown): this { this.headers[key] = String(value); return this; }
+  setHeader(key: string, value: unknown): this { put(this.headers, key, String(value)); return this; }
   setBody(body: unknown): this { this.body = body; return this; }
   setStatus(status: number): this { this.status = Math.trunc(status); return this; }
   setCorrelationId(cid: string): this { this.cid = cid; return this; }

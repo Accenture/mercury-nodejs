@@ -25,7 +25,8 @@
  * (`new EventEnvelope().setStatus(201).setHeader('Location', url).setBody(result)`); an error is a
  * thrown `AppException(status, message)`.
  */
-import { asText } from './envelope.js';
+import { wholeNumber } from './config.js';
+import { asText, own, put } from './envelope.js';
 import { isMapping, QueryValues } from './rest-routing.js';
 
 /**
@@ -56,7 +57,7 @@ function textMap(value: unknown): Record<string, string> {
   const result: Record<string, string> = {};
   if (isMapping(value)) {
     for (const [key, item] of Object.entries(value)) {
-      result[key] = asText(item);
+      put(result, key, asText(item));
     }
   }
   return result;
@@ -66,7 +67,7 @@ function textMap(value: unknown): Record<string, string> {
 function copyQuery(values: QueryValues): QueryValues {
   const result: QueryValues = {};
   for (const [key, value] of Object.entries(values)) {
-    result[key] = Array.isArray(value) ? [...value] : value;
+    put(result, key, Array.isArray(value) ? [...value] : value);
   }
   return result;
 }
@@ -79,7 +80,7 @@ export class AsyncHttpRequest {
   private _headers: Record<string, string> = {};
   private _body: unknown = undefined;
   private _hasBody = false;
-  private _query: QueryValues = {};
+  private readonly _query: QueryValues = {};
   private _path: Record<string, string> = {};
   private _cookies: Record<string, string> = {};
   private _session: Record<string, string> = {};
@@ -120,7 +121,7 @@ export class AsyncHttpRequest {
       const query = parameters.query;
       if (isMapping(query)) {
         for (const [key, value] of Object.entries(query)) {
-          this._query[key] = Array.isArray(value) ? value.map((v) => asText(v)) : asText(value);
+          put(this._query, key, Array.isArray(value) ? value.map((v) => asText(v)) : asText(value));
         }
       }
       this._path = textMap(parameters.path);
@@ -239,7 +240,7 @@ export class AsyncHttpRequest {
   }
 
   pathParameter(name: string): string | undefined {
-    return this._path[name];
+    return own(this._path, name);
   }
 
   get queryParametersMap(): QueryValues {
@@ -248,7 +249,7 @@ export class AsyncHttpRequest {
 
   /** The first value of a query parameter. */
   queryParameter(name: string): string | undefined {
-    const value = this._query[name];
+    const value = own(this._query, name);
     if (Array.isArray(value)) {
       return value.length ? value[0] : undefined;
     }
@@ -257,7 +258,7 @@ export class AsyncHttpRequest {
 
   /** Every value of a repeated query parameter. */
   queryParameters(name: string): string[] {
-    const value = this._query[name];
+    const value = own(this._query, name);
     if (value === undefined) {
       return [];
     }
@@ -269,7 +270,7 @@ export class AsyncHttpRequest {
   }
 
   cookie(name: string): string | undefined {
-    return this._cookies[name];
+    return own(this._cookies, name);
   }
 
   get session(): Record<string, string> {
@@ -277,7 +278,7 @@ export class AsyncHttpRequest {
   }
 
   sessionInfo(name: string): string | undefined {
-    return this._session[name];
+    return own(this._session, name);
   }
 
   get remoteIp(): string | undefined {
@@ -288,16 +289,10 @@ export class AsyncHttpRequest {
     return Boolean(this._https);
   }
 
-  /** The entry's timeout in seconds; a caller-sent `x-ttl` (milliseconds) wins. */
+  /** The entry's timeout in seconds; a caller-sent `x-ttl` (milliseconds) wins when it is a whole number. */
   get timeoutSeconds(): number | undefined {
-    const ttl = this.header('x-ttl');
-    if (ttl !== undefined) {
-      const trimmed = ttl.trim();
-      if (/^[+-]?\d+$/.test(trimmed)) {
-        return Math.max(1, Math.floor(Number.parseInt(trimmed, 10) / 1000));
-      }
-    }
-    return this._timeout;
+    const ttl = wholeNumber(this.header('x-ttl'));
+    return ttl === undefined ? this._timeout : Math.max(1, Math.floor(ttl / 1000));
   }
 
   get queryString(): string | undefined {
@@ -368,10 +363,10 @@ export class AsyncHttpRequest {
     const kept: Record<string, string> = {};
     for (const [key, item] of Object.entries(this._headers)) {
       if (key.toLowerCase() !== lowered) {
-        kept[key] = item;
+        put(kept, key, item);
       }
     }
-    kept[name] = value;
+    put(kept, name, value);
     this._headers = kept;
     return this;
   }
@@ -383,22 +378,22 @@ export class AsyncHttpRequest {
   }
 
   setQueryParameter(name: string, value: string | string[]): this {
-    this._query[name] = Array.isArray(value) ? [...value] : value;
+    put(this._query, name, Array.isArray(value) ? [...value] : value);
     return this;
   }
 
   setPathParameter(name: string, value: string): this {
-    this._path[name] = value;
+    put(this._path, name, value);
     return this;
   }
 
   setCookie(name: string, value: string): this {
-    this._cookies[name] = value;
+    put(this._cookies, name, value);
     return this;
   }
 
   setSessionInfo(name: string, value: string): this {
-    this._session[name] = value;
+    put(this._session, name, value);
     return this;
   }
 

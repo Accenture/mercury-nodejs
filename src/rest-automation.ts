@@ -31,18 +31,18 @@
  *   under the `static-content` rules - the `no-cache-pages` headers and the `filter` function.
  *
  * Off by default: with the switch off, the host is exactly what it was. No framework and no new
- * dependency: the edge is `node:http`, and a multipart body is parsed by the runtime's own `Response`.
+ * dependency: the edge is `node:http`, and a multipart body is read by the pack's own reader
+ * (`parseUpload`), as the Python twin reads it.
  */
 import { randomBytes, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
 import { isAbsolute, join } from 'node:path';
-import { MIMEType } from 'node:util';
 import { appOrigin } from './actuator.js';
 import { AsyncHttpRequest, UploadedFile } from './async-http-request.js';
 import { DeliveryTimeout, EventBus, Mailbox, raceMs, roundTripRecord } from './bus.js';
-import { AppConfig } from './config.js';
-import { EventEnvelope, isoUtc } from './envelope.js';
+import { AppConfig, parseYaml, switchValue, wholeNumber } from './config.js';
+import { EventEnvelope, isoUtc, own, put } from './envelope.js';
 import {
   CLIENT_GONE,
   DATA,
@@ -73,7 +73,7 @@ import {
   parseBody,
   parseCookies,
   parseQuery,
-  parseYaml,
+  parseUpload,
   ParsedBody,
   prettyJson,
   QueryValues,
@@ -97,20 +97,19 @@ export const TRACEPARENT_HEADER = 'http.traceparent.header';
 export const DEFAULT_TRACE_ID_HEADER = 'X-Trace-Id';
 export const DEFAULT_CORRELATION_ID_HEADER = 'X-Correlation-Id';
 const TRACEPARENT = 'traceparent';
+// the one header name the server's own map of a request's headers cannot hold
+const PROTO = '__proto__';
 // the bound on the files of one upload, all of them together (the pack's bounded form of the
 // engines' streaming upload)
 export const UPLOAD_MAX_BYTES = 'rest.upload.max.bytes';
 export const DEFAULT_UPLOAD_MAX_BYTES = 16 * 1024 * 1024;
-// what the parts' boundaries and headers may add to a multipart body beyond the files it carries:
-// a body past the bound plus this is refused before it is parsed, so the memory a request takes
-// stays bounded as it is in the Python pack's part-by-part reading
+// what an upload's body may take on the wire beyond the parts' contents - its delimiters and the
+// parts' headers - before it is refused unread
 const MULTIPART_HEADROOM = 1024 * 1024;
 const MULTIPART_FORM_DATA = 'multipart/form-data';
 // the host's limit on a request body it reads into memory - the Python pack's client_max_size
 export const MAX_BODY_BYTES = 16 * 1024 * 1024;
-// an upload's parts are text fields and files: the refusal of a part that is multipart itself
-const NESTED_PART = 'Upload takes text fields and files, not a nested multipart part';
-// the answer when a reply cannot be rendered - a body the serializer refuses
+// the answer when a reply cannot be rendered - a body a serializer refuses, JSON's or the wire codec's
 const UNRENDERABLE = 'Reply cannot be rendered';
 // the edge's own service name in the trace records (the engines' REST edge)
 export const HTTP_REQUEST = 'http.request';
@@ -130,10 +129,17 @@ const HEX = /^[0-9A-Fa-f]{2}$/;
 // Python pack's edge receives its query string this way (yarl's decoding)
 const STRUCTURAL = new Set(['26', '3D', '2B']);
 
-/** `rest.automation` is on - a boolean or the text `true`. */
+/**
+ * `rest.automation` is on: the boolean, or the text `true` or `false` in any letter case; no value
+ * and an empty one are off. The Java engine reads any other value as off without a word, which is
+ * how a switch meant to be on stays off - so here it stops the start, by name.
+ */
 export function enabled(config: AppConfig): boolean {
-  const value = config.get(REST_AUTOMATION, false);
-  return value === true || (typeof value === 'string' && value.trim().toLowerCase() === 'true');
+  const on = switchValue(config.get(REST_AUTOMATION), false);
+  if (on === undefined) {
+    throw new AppException(400, `${REST_AUTOMATION} must be true or false`);
+  }
+  return on;
 }
 
 /**
@@ -190,7 +196,7 @@ export function loadTable(config: AppConfig): RoutingTable {
     if (data === null || data === undefined) {
       log.warn(`REST automation configuration is empty - ${path} (the default endpoints only)`);
     } else {
-      table = RoutingTable.load(substituteValues(data, (value) => config.resolveText(value)));
+      table = RoutingTable.load(substituteValues(data, (value) => config.resolveProperty(value)));
       log.info(`Loading REST automation from ${path}`);
     }
   }
@@ -246,7 +252,7 @@ export function restError(res: http.ServerResponse, status: number, message: str
  * structure that contains itself. The reason goes to the log; the response and the trace record
  * carry the one message both packs answer.
  */
-function unrendered(service: string | undefined, cause: unknown): AppException {
+export function unrendered(service: string | undefined, cause: unknown): AppException {
   const reason = cause instanceof Error ? cause.message : String(cause);
   log.error(`Unable to render the reply of ${service || 'unknown'} - ${reason}`);
   return new AppException(500, UNRENDERABLE);
@@ -282,7 +288,7 @@ function chunkBytes(body: unknown): Buffer {
  * content type and the idle allowance - the entry's timeout, or the head's `x-ttl` in seconds. The
  * stream's own markers never reach the wire.
  */
-function streamHead(first: EventEnvelope, timeoutMs: number):
+export function streamHead(first: EventEnvelope, timeoutMs: number):
     { headers: Record<string, string>; cookies: string[]; contentType: string | undefined; idleMs: number } {
   const headers: Record<string, string> = {};
   const cookies: string[] = [];
@@ -294,8 +300,8 @@ function streamHead(first: EventEnvelope, timeoutMs: number):
       continue;
     }
     if (key === X_TTL) {
-      const seconds = Number.parseInt(value.trim(), 10);
-      if (Number.isFinite(seconds) && seconds > 0) {
+      const seconds = wholeNumber(value);
+      if (seconds) {
         idleMs = seconds * 1000;
       }
     } else if (key === 'content-type') {
@@ -303,7 +309,7 @@ function streamHead(first: EventEnvelope, timeoutMs: number):
     } else if (key === 'set-cookie') {
       cookies.push(...value.split('|').map((c) => c.trim()).filter((c) => c.length > 0));
     } else {
-      headers[key] = value;
+      put(headers, key, value);
     }
   }
   return { headers, cookies, contentType, idleMs };
@@ -428,8 +434,15 @@ function requestHeaders(req: http.IncomingMessage): Record<string, string> {
   const headers: Record<string, string> = {};
   for (const [name, value] of Object.entries(req.headers)) {
     if (value !== undefined) {
-      headers[name.toLowerCase()] = Array.isArray(value) ? value.join(', ') : value;
+      put(headers, name.toLowerCase(), Array.isArray(value) ? value.join(', ') : value);
     }
+  }
+  // the server assigns each header to its map, so one named __proto__ never gets there: it is
+  // taken from the lines as they arrived, joined as the server joins a repeated header
+  const lines = req.rawHeaders;
+  const dropped = lines.filter((_line, index) => index % 2 === 1 && lines[index - 1].toLowerCase() === PROTO);
+  if (dropped.length > 0) {
+    put(headers, PROTO, dropped.join(', '));
   }
   return headers;
 }
@@ -463,57 +476,6 @@ function readWithin(req: http.IncomingMessage, limit: number, refusal: () => App
 /** A request body within the host's limit on what it reads into memory; one over it is the 413 thrown. */
 export function readBody(req: http.IncomingMessage): Promise<Buffer> {
   return readWithin(req, MAX_BODY_BYTES, () => new AppException(413, `Request body exceeds ${MAX_BODY_BYTES} bytes`));
-}
-
-/** One part of a multipart body as it arrived: whether it is multipart itself, and the bytes of its content. */
-interface ArrivedPart {
-  nested: boolean;
-  size: number;
-}
-
-/** True for a header line that declares a `multipart/*` content type - a part that is multipart itself. */
-function declaresMultipart(line: string): boolean {
-  const colon = line.indexOf(':');
-  if (colon === -1 || line.slice(0, colon).trim().toLowerCase() !== 'content-type') {
-    return false;
-  }
-  const type = (baseContentType(line.slice(colon + 1)) ?? '').toLowerCase();
-  return type === 'multipart' || type.startsWith('multipart/');
-}
-
-/**
- * The parts of a multipart body the runtime has parsed, read off the same delimiters and so in
- * the order of its entries. The runtime hands a part over as a text or a `File`; whether the part
- * declared a `multipart/*` type, and how many bytes a text field arrived as, only the body tells.
- */
-function arrivedParts(body: Buffer, contentType: string): ArrivedPart[] {
-  const boundary = Buffer.from(new MIMEType(contentType).params.get('boundary') ?? '', 'utf-8');
-  const delimiter = Buffer.concat([Buffer.from('--'), boundary]);
-  const parts: ArrivedPart[] = [];
-  let at = body.indexOf(delimiter);
-  while (at !== -1) {
-    // after a delimiter, two more dashes close the body and a line end opens a part
-    at += delimiter.length;
-    if (body.toString('latin1', at, at + 2) === '--') {
-      break;
-    }
-    // the header lines, up to the empty one
-    at += 2;
-    let nested = false;
-    for (let end = body.indexOf('\r\n', at); end > at; end = body.indexOf('\r\n', at)) {
-      nested ||= declaresMultipart(body.toString('latin1', at, end));
-      at = end + 2;
-    }
-    // the content, from the empty line to the line end and the dashes before the next boundary
-    at += 2;
-    const next = body.indexOf(boundary, at);
-    if (next === -1) {
-      break;
-    }
-    parts.push({ nested, size: next - 4 - at });
-    at = next - 2;
-  }
-  return parts;
 }
 
 const uuidHex = (): string => randomUUID().replaceAll('-', '');
@@ -620,18 +582,11 @@ async function within<T>(work: Promise<T>, timeoutMs: number): Promise<T | null>
 
 /**
  * The wait for a built-in service: the entry's timeout, unless the caller sent an `x-ttl` that is a
- * number - then that many milliseconds, a second at least.
+ * whole number - then that many milliseconds, a second at least.
  */
 function callerTtlMs(req: http.IncomingMessage, timeoutMs: number): number {
-  let ttlMs = timeoutMs;
-  const header = req.headers[X_TTL];
-  if (header !== undefined) {
-    const sent = Number.parseInt(String(header).trim(), 10);
-    if (Number.isFinite(sent)) {
-      ttlMs = Math.max(1000, sent);
-    }
-  }
-  return ttlMs;
+  const sent = wholeNumber(req.headers[X_TTL]);
+  return sent === undefined ? timeoutMs : Math.max(1000, sent);
 }
 
 /**
@@ -698,8 +653,13 @@ export class RestAutomation {
     this.cidHeader = (config.getProperty(CORRELATION_ID_HEADER, DEFAULT_CORRELATION_ID_HEADER)
       || DEFAULT_CORRELATION_ID_HEADER).toLowerCase();
     this.traceparentHeader = (config.getProperty(TRACEPARENT_HEADER, TRACEPARENT) || TRACEPARENT).toLowerCase();
-    const bound = Number.parseInt(String(config.get(UPLOAD_MAX_BYTES, DEFAULT_UPLOAD_MAX_BYTES)), 10);
-    this.uploadMaxBytes = Number.isFinite(bound) ? bound : DEFAULT_UPLOAD_MAX_BYTES;
+    // a bound that is no whole number stops the start: a default taken in its place would be a
+    // bound the installation did not set
+    const bound = wholeNumber(config.get(UPLOAD_MAX_BYTES) ?? DEFAULT_UPLOAD_MAX_BYTES);
+    if (bound === undefined) {
+      throw new AppException(400, `${UPLOAD_MAX_BYTES} must be a whole number >= 0`);
+    }
+    this.uploadMaxBytes = bound;
   }
 
   /** The edge when `rest.automation` is on, else undefined. */
@@ -799,23 +759,35 @@ export class RestAutomation {
     const [traceId, parentSpan] = this.resolveTrace(info, headers, traceHeader);
     // a business correlation id is always ensured; one header name serving both roles yields one
     // id, not two
-    let cid = headers[cidHeader];
+    // a header's name comes from the configuration here, and is read as any name from outside
+    let cid = own(headers, cidHeader);
     if (!cid) {
       cid = cidHeader === traceHeader && traceId ? traceId : uuidHex();
     }
-    headers[cidHeader] = cid;
+    put(headers, cidHeader, cid);
     headers[X_TTL] ??= String(info.timeoutSeconds * 1000);
     const queryText = decodeQueryString(url.search.startsWith('?') ? url.search.slice(1) : url.search);
     const query = parseQuery(queryText);
     const cookies = parseCookies(headers.cookie);
     delete headers.cookie;
     const accept = headers.accept;
-    const { parsed, files, raw } = await this.readEntryBody(req, info, method, headers, query);
+    const tracePath = queryText ? `${method} ${path}?${queryText}` : `${method} ${path}`;
+    const edge = traceId ? new RestEdge(this.bus, traceId, tracePath, parentSpan) : undefined;
+    let read: { parsed: ParsedBody; files: UploadedFile[]; raw: Buffer };
+    try {
+      read = await this.readEntryBody(req, info, method, headers, query);
+    } catch (e) {
+      // the engines' edge: a traced request is recorded once its trace is resolved, so a refusal
+      // raised while the body is read - a 400, a 413 - leaves its record
+      if (e instanceof AppException) {
+        edge?.record(e.status, e.message);
+      }
+      throw e;
+    }
+    const { parsed, files, raw } = read;
     const httpRequest = requestModel(req, info, {
       method, path, headers, pathParams: assigned.pathParams, query, queryText, cookies, parsed, files
     });
-    const tracePath = queryText ? `${method} ${path}?${queryText}` : `${method} ${path}`;
-    const edge = traceId ? new RestEdge(this.bus, traceId, tracePath, parentSpan) : undefined;
     return { httpRequest, cid, cidHeader, traceId, tracePath, accept, edge, isHead: method === 'HEAD', raw };
   }
 
@@ -831,7 +803,7 @@ export class RestAutomation {
     if (traceparent === undefined) {
       const custom = (info.traceparentHeader ?? this.traceparentHeader).toLowerCase();
       if (custom !== TRACEPARENT) {
-        traceparent = parseTraceparent(headers[custom]);
+        traceparent = parseTraceparent(own(headers, custom));
       }
     }
     let traceId: string | undefined;
@@ -839,7 +811,7 @@ export class RestAutomation {
     if (traceparent !== undefined) {
       [traceId, parentSpan] = traceparent;
     } else {
-      traceId = headers[traceHeader];
+      traceId = own(headers, traceHeader);
     }
     traceId = info.tracing ? (traceId || uuidHex()) : undefined;
     return [traceId, parentSpan];
@@ -859,7 +831,7 @@ export class RestAutomation {
       // become query parameters, the body stays absent
       const read = await this.readMultipart(req);
       for (const [name, value] of Object.entries(read.fields)) {
-        query[name] = value;
+        put(query, name, value);
       }
       return { parsed: { kind: 'upload', value: null }, files: read.files, raw: Buffer.alloc(0) };
     }
@@ -867,63 +839,24 @@ export class RestAutomation {
     const parsed = parseBody(headers['content-type'], raw);
     if (parsed.kind === 'form') {
       for (const [name, value] of Object.entries(parsed.value as Record<string, string>)) {
-        query[name] = value;
+        put(query, name, value);
       }
     }
     return { parsed, files: [], raw };
   }
 
   /**
-   * The parts of a multipart body: a part with a filename is a file (its field name the upload tag,
-   * its declared type or octet-stream), any other part a text field; a part that is multipart itself
-   * is refused. The parts together, counted in bytes as they arrived, may not exceed
-   * `rest.upload.max.bytes` - a 413 the moment they do.
+   * The parts of a multipart body, read by the pack's own reader (`parseUpload`): a part with a
+   * filename is a file (its field name the upload tag, its declared type or octet-stream), any other
+   * part a text field; what a form does not send is refused by name. The parts together, counted in
+   * bytes as they arrived, may not exceed `rest.upload.max.bytes` - a 413; a body that outgrows the
+   * bound by more than its framing can take is refused while it arrives, the rest of it unread.
    */
   private async readMultipart(req: http.IncomingMessage): Promise<{ files: UploadedFile[]; fields: Record<string, string> }> {
-    const files: UploadedFile[] = [];
-    const fields: Record<string, string> = {};
     const bound = this.uploadMaxBytes;
-    const exceeded = (): AppException => new AppException(413, `Upload exceeds ${bound} bytes`);
-    const contentType = String(req.headers['content-type']);
-    const raw = await readWithin(req, bound + MULTIPART_HEADROOM, exceeded);
-    let form: FormData;
-    try {
-      form = await new Response(raw as BodyInit, { headers: { 'content-type': contentType } }).formData();
-    } catch (e) {
-      throw new AppException(400, `Invalid multipart body - ${(e as Error).message ?? String(e)}`);
-    }
-    const entries = [...form.entries()];
-    const arrived = arrivedParts(raw, contentType);
-    if (arrived.length !== entries.length) {
-      // the runtime read the parts off another boundary than the one the content type declares
-      throw new AppException(400, 'Invalid multipart body - its boundary is not the one the content type declares');
-    }
-    let total = 0;
-    for (const [index, [name, value]] of entries.entries()) {
-      const part = arrived[index];
-      if (part.nested) {
-        throw new AppException(400, NESTED_PART);
-      }
-      if (typeof value === 'string') {
-        // the bytes the field arrived as, never the length of the text they spell
-        total += part.size;
-        if (total > bound) {
-          throw exceeded();
-        }
-        fields[name] = value;
-        continue;
-      }
-      const content = Buffer.from(await value.arrayBuffer()); // NOSONAR - sequential: the bound is a running total
-      total += content.length;
-      if (total > bound) {
-        throw exceeded();
-      }
-      files.push({
-        name: value.name, contentType: value.type || 'application/octet-stream', size: content.length,
-        tag: name || 'file', content
-      });
-    }
-    return { files, fields };
+    const raw = await readWithin(req, bound + MULTIPART_HEADROOM,
+      () => new AppException(413, `Upload exceeds ${bound} bytes`));
+    return parseUpload(raw, req.headers['content-type'], bound);
   }
 
   /**
@@ -1041,7 +974,7 @@ export class RestAutomation {
     for (const [name, value] of Object.entries(first.headers)) {
       const key = name.toLowerCase();
       if (key !== X_EVENT_STREAM && key !== X_EVENT_NAME) {
-        kept[name] = value;
+        put(kept, name, value);
       }
     }
     first.headers = kept;
@@ -1109,7 +1042,7 @@ export class RestAutomation {
       headers = info.headers.response.apply(headers);
     }
     if (!Object.keys(headers).some((name) => name.toLowerCase() === prepared.cidHeader)) {
-      headers[prepared.cidHeader] = prepared.cid;
+      put(headers, prepared.cidHeader, prepared.cid);
     }
     if (info.cors !== undefined) {
       for (const [name, value] of info.cors.headers) {
@@ -1254,7 +1187,17 @@ export class RestAutomation {
       const filtered = await this.runFilter(req, url, service, path);
       Object.assign(extra, filtered.headers);
       if (filtered.getStatus() !== 200) {
-        const [kind, payload] = envelopePayload(filtered);
+        let kind: string | undefined;
+        let payload: Buffer;
+        try {
+          [kind, payload] = envelopePayload(filtered);
+        } catch (e) {
+          // the filter's own reply is the response, and it cannot be rendered: the answer any other
+          // such reply gets
+          const failure = unrendered(filter.service, e);
+          restError(res, failure.status, failure.message);
+          return true;
+        }
         for (const [name, value] of Object.entries(filtered.headers)) {
           res.setHeader(name, value);
         }

@@ -12,11 +12,12 @@
  * - `tools.file.root` names the one directory tree the file tools may touch (`file.read`,
  *   `file.write`, `file.list`, `file.search`, and `file.extract` when mammoth and pdfjs-dist are
  *   installed). Every path is relative to it, resolved with symbolic links followed, and refused
- *   when the result is outside the root.
+ *   when the result is outside the root. A search by regular expression runs in a worker thread,
+ *   ended at `tools.file.search.timeout.ms`.
  * - `tools.web.allow` names the host patterns the two web tools may reach (`web.fetch`, `web.crawl`),
  *   over https unless a host is listed with `http://`; an address in a loopback, private, link-local
  *   or multicast range is refused unless `tools.web.allow.private=true`, and every redirect is
- *   checked again.
+ *   checked again. A URL is read by the tools' own rules, the same in both packs.
  * - `tools.graph.uri` names the one graph database the four knowledge-graph tools reach over the Bolt
  *   protocol (`graph.schema`, `graph.query` in a read transaction; `graph.write` and `graph.ingest`
  *   only when `tools.graph.write=true`, deletion only when `tools.graph.delete=true`); neo4j-driver
@@ -41,12 +42,13 @@
  * Python twin (mercury-python extensions/agent-tools) carries.
  */
 import { lookup as dnsLookup } from 'node:dns/promises';
-import { mkdir, open, readdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
+import { mkdir, open, opendir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
 import { BlockList, isIP } from 'node:net';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import { AppException, appConfig, defaultRegistry, getLogger, isoUtc, loadConfig, platform, preload, VERSION } from 'mercury-composable';
 
 const defaultLog = getLogger('agent-tools');
@@ -58,23 +60,41 @@ export const USER_AGENT = `Mercury-Composable-AgentTools/${VERSION} (+https://gi
 // the token robots.txt rules are matched against
 export const ROBOTS_AGENT = 'MercuryComposable';
 
+// how a number is read, the same in both packs: the largest whole number both hold exactly
+// (2**53 - 1) - above it this pack's numbers round, and the twins would read two different numbers
+// from one value
+export const MAX_WHOLE = Number.MAX_SAFE_INTEGER;
+// the longest wait both packs' timers hold, in milliseconds (2**31 - 1, about 24.8 days): this
+// pack's timers keep a delay in 32 bits with a sign and fire at once on a longer one
+export const MAX_TIMER_MS = 2147483647;
+// the white space ignored around a number, a switch and an entry of a list: the characters
+// JavaScript's trim() and Python's str.strip() both take for white space, so neither pack accepts
+// a character the other refuses
+const BLANKS = '\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000';
+// a run of the digits 0 to 9 and nothing else: \d is those only here
+const DIGITS = /^\d+$/;
+
 // files: the workspace and its limits
 export const FILE_ROOT = 'tools.file.root';
 export const FILE_MAX_BYTES = 'tools.file.max.bytes';
 export const FILE_HIDDEN = 'tools.file.hidden';
 export const FILE_WRITE_EXTENSIONS = 'tools.file.write.extensions';
 export const FILE_LINE_MAX_CHARS = 'tools.file.line.max.chars';
+export const FILE_SEARCH_TIMEOUT_MS = 'tools.file.search.timeout.ms';
 export const FILE_EXTRACT_MAX_CHARS = 'tools.file.extract.max.chars';
 export const DEFAULT_FILE_MAX_BYTES = 256 * 1024;
 export const DEFAULT_LINE_MAX_CHARS = 500;
+export const DEFAULT_SEARCH_TIMEOUT_MS = 10000;
 export const DEFAULT_EXTRACT_MAX_CHARS = 60000;
 export const LIST_DEFAULT = 200;
 export const LIST_CAP = 2000;
 export const SEARCH_DEFAULT = 100;
 export const SEARCH_CAP = 1000;
 export const CONTEXT_CAP = 3;
-// how many directory entries a list or a search walks before it gives up - the tool's own bound
+// how many directory entries a list or a search looks at before it gives up - the tool's own bound
 export const SCAN_LIMIT = 20000;
+// the bound a walk runs with: the constant, until a test lowers it (setScanLimit)
+let scanLimit = SCAN_LIMIT;
 export const WRITE_MODES = ['create', 'overwrite', 'append'];
 export const DOCUMENTS_EXTRA = 'npm install --save-dev mammoth pdfjs-dist';
 
@@ -576,22 +596,58 @@ export function rowJson(row) {
 
 // --- configuration helpers ---------------------------------------------------------------------
 
+// a text without the white space both packs take for it, at its start and at its end - read from
+// the ends, so a text of any length costs its length once
+function trimBlanks(text) {
+  let start = 0;
+  let end = text.length;
+  while (start < end && BLANKS.includes(text[start])) start++;
+  while (end > start && BLANKS.includes(text[end - 1])) end--;
+  return text.slice(start, end);
+}
+
+/** The whole number a run of ASCII digits spells, or undefined above MAX_WHOLE. */
+function whole(digits) {
+  const number = Number(digits);
+  return Number.isSafeInteger(number) ? number : undefined;
+}
+
+/**
+ * The whole number a value is: a number with a whole value - which is all this pack sees of a float
+ * such as 5.0 - or a text of ASCII digits with white space around them at most. Undefined for
+ * anything else: a boolean, a fraction, a sign, an exponent, a digit of another script, a number
+ * beyond MAX_WHOLE.
+ */
+function wholeNumber(value) {
+  if (typeof value === 'string') {
+    const text = trimBlanks(value);
+    return DIGITS.test(text) ? whole(text) : undefined;
+  }
+  return typeof value === 'number' && Number.isSafeInteger(value) ? value : undefined;
+}
+
 function setting(key, defaultValue = undefined) {
   const value = appConfig().get(key, defaultValue);
-  if (value === undefined || value === null || (typeof value === 'string' && !value.trim())) {
+  if (value === undefined || value === null || (typeof value === 'string' && !trimBlanks(value))) {
     return defaultValue;
   }
   return value;
 }
 
-function intSetting(key, defaultValue, { floor = 1, cap = undefined, log = defaultLog } = {}) {
-  const raw = setting(key, defaultValue);
-  const value = Number(String(raw).trim());
-  if (!Number.isInteger(value)) {
-    throw new ToolsError(`${key} must be an integer, not ${JSON.stringify(raw)}`);
+/**
+ * A setting that is a whole number, inside its bounds: under the floor or over the most it stops the
+ * boot by name, over the tool's cap it is lowered to the cap with a warning.
+ */
+function intSetting(key, defaultValue, { floor = 1, cap = undefined, most = MAX_WHOLE, log = defaultLog } = {}) {
+  const value = wholeNumber(setting(key, defaultValue));
+  if (value === undefined) {
+    throw new ToolsError(`${key} must be an integer`);
   }
   if (value < floor) {
     throw new ToolsError(`${key} must be at least ${floor}`);
+  }
+  if (value > most) {
+    throw new ToolsError(`${key} must be at most ${most}`);
   }
   if (cap !== undefined && value > cap) {
     log.warn(`${key}=${value} is over the tool's cap ${cap} - a deployment lowers a limit, never raises it; using ${cap}`);
@@ -600,20 +656,25 @@ function intSetting(key, defaultValue, { floor = 1, cap = undefined, log = defau
   return value;
 }
 
+/**
+ * A setting that is a switch: true or false, the boolean or the text in any letter case. Any other
+ * value stops the boot by name - it is never read as on or as off.
+ */
 function boolSetting(key, defaultValue) {
   const raw = setting(key, defaultValue);
   if (typeof raw === 'boolean') return raw;
-  const text = String(raw).trim().toLowerCase();
-  if (['true', 'yes', 'on', '1'].includes(text)) return true;
-  if (['false', 'no', 'off', '0'].includes(text)) return false;
-  throw new ToolsError(`${key} must be true or false, not ${JSON.stringify(raw)}`);
+  const text = typeof raw === 'string' ? trimBlanks(raw).toLowerCase() : '';
+  if (text !== 'true' && text !== 'false') {
+    throw new ToolsError(`${key} must be true or false`);
+  }
+  return text === 'true';
 }
 
 function listSetting(key) {
   const raw = setting(key);
   if (raw === undefined) return [];
   const items = Array.isArray(raw) ? raw : String(raw).split(',');
-  return items.map((item) => String(item).trim()).filter(Boolean);
+  return items.map((item) => trimBlanks(String(item))).filter(Boolean);
 }
 
 // --- argument helpers - a tool's body is a map of the row's properties ------------------------
@@ -648,7 +709,8 @@ function stringArg(args, name, { defaultValue = undefined } = {}) {
 function integerArg(args, name, { defaultValue, floor, cap }) {
   const value = args[name];
   if (value === undefined || value === null) return Math.min(defaultValue, cap);
-  if (typeof value !== 'number' || !Number.isInteger(value)) {
+  // the row says integer: a number with a whole value, never a text of digits
+  if (typeof value !== 'number' || wholeNumber(value) === undefined) {
     throw new AppException(400, `${name} must be an integer`);
   }
   if (value < floor) {
@@ -701,7 +763,8 @@ export async function loadFileSandbox({ log = defaultLog } = {}) {
     hidden: boolSetting(FILE_HIDDEN, false),
     writeExtensions: extensions,
     lineMaxChars: intSetting(FILE_LINE_MAX_CHARS, DEFAULT_LINE_MAX_CHARS, { floor: 20, log }),
-    extractMaxChars: intSetting(FILE_EXTRACT_MAX_CHARS, DEFAULT_EXTRACT_MAX_CHARS, { floor: 100, log })
+    extractMaxChars: intSetting(FILE_EXTRACT_MAX_CHARS, DEFAULT_EXTRACT_MAX_CHARS, { floor: 100, log }),
+    searchTimeoutMs: intSetting(FILE_SEARCH_TIMEOUT_MS, DEFAULT_SEARCH_TIMEOUT_MS, { floor: MIN_WEB_TIMEOUT_MS, most: MAX_TIMER_MS, log })
   };
 }
 
@@ -925,63 +988,227 @@ export function compileGlob(pattern) {
 
 /**
  * One entry of a walk, in the directory the walk is at: it joins `found` when the glob matches it,
- * and the queue when it is a directory the glob reaches into. True when the scan limit is passed.
+ * and the queue when it is a directory the glob reaches into.
  */
 function scanEntry(entry, { dir, relativeDir, level }, matcher, found, queue) {
   const relativePath = relativeDir ? `${relativeDir}/${entry.name}` : entry.name;
   if (matcher.test(relativePath)) found.push(join(dir, entry.name));
-  if (found.length > SCAN_LIMIT) return true;
   if (entry.isDirectory() && !entry.isSymbolicLink() && matcher.enters(entry.name, level)) {
     queue.push({ dir: join(dir, entry.name), relativeDir: relativePath, level: level + 1 });
+  }
+}
+
+/**
+ * Every entry under a directory that matches a compiled glob, as absolute paths, and whether the walk
+ * was cut: it looks at the scan limit's entries at most, whether they match or not. A symbolic link is
+ * an entry, never descended into.
+ */
+async function globWalk(base, matcher) {
+  const found = [];
+  let looked = 0;
+  const queue = [{ dir: base, relativeDir: '', level: 1 }];
+  while (queue.length) {
+    const here = queue.shift();
+    for await (const entry of entriesOf(here.dir)) { // NOSONAR - sequential: a folder is read as far as the walk goes, after the one before it
+      if (looked >= scanLimit) return { found, bounded: true };
+      looked += 1;
+      scanEntry(entry, here, matcher, found, queue);
+    }
+  }
+  return { found, bounded: false };
+}
+
+/**
+ * The entries of a directory of a walk, one at a time, and none for one that cannot be read. The
+ * directory is read as far as the walk asks, never as a whole, and closed when the walk leaves it.
+ */
+async function* entriesOf(dir) {
+  try {
+    yield* await opendir(dir);
+  } catch {
+    // a directory that cannot be read has no entries for the walk
+  }
+}
+
+/** The direct entries of a directory, as absolute paths, the scan limit's at most, and whether one was left. */
+async function listing(base) {
+  const found = [];
+  for await (const entry of await opendir(base)) {
+    if (found.length >= scanLimit) return { found, bounded: true };
+    found.push(join(base, entry.name));
+  }
+  return { found, bounded: false };
+}
+
+// What the worker thread of a search by regular expression runs. It compiles the expression it is
+// given and says whether it could; then it answers each block of lines - the lines, and how many
+// matches are wanted at most - with the numbers of the lines that match. The engine compiles an
+// expression when it first runs it, so the one run on an empty text finds out an expression it
+// cannot compile, and a later one finds out what only a longer text shows.
+const SEARCH_WORKER = `
+const { parentPort, workerData } = require('node:worker_threads');
+let matcher;
+try {
+  matcher = new RegExp(workerData.pattern, workerData.flags);
+  matcher.test('');
+  parentPort.postMessage({});
+} catch (e) {
+  parentPort.postMessage({ invalid: e.message });
+}
+parentPort.on('message', ({ lines, most }) => {
+  const hits = [];
+  try {
+    for (let number = 0; number < lines.length && hits.length < most; number++) {
+      if (matcher.test(lines[number])) hits.push(number);
+    }
+    parentPort.postMessage({ hits });
+  } catch (e) {
+    parentPort.postMessage({ invalid: e.message });
+  }
+});
+`;
+
+// A literal of more units than this is looked for by the tools' own matcher. The engine's search
+// may compare a literal with a line at every place of the line, as far as the literal goes: for a
+// literal this short that is a bounded number of comparisons a place, for a longer one it is not.
+const LONG_LITERAL = 64;
+
+/** A text as its UTF-16 units, the form in which a literal is a part of a line. */
+function unitsOf(text) {
+  const units = new Uint16Array(text.length);
+  Buffer.from(units.buffer).write(text, 'utf16le');
+  return units;
+}
+
+/** For each place in a literal, how many units before it repeat the literal's start (Knuth, Morris and Pratt). */
+function repeatsOf(needle) {
+  const repeats = new Int32Array(needle.length);
+  let matched = 0;
+  for (let at = 1; at < needle.length; at++) {
+    while (matched > 0 && needle[at] !== needle[matched]) matched = repeats[matched - 1];
+    if (needle[at] === needle[matched]) matched += 1;
+    repeats[at] = matched;
+  }
+  return repeats;
+}
+
+/** Whether a line holds a long literal: a unit of the line is never looked at again once it is passed. */
+function holdsLong(line, needle, repeats) {
+  if (line.length < needle.length) return false;
+  let matched = 0;
+  for (const unit of unitsOf(line)) {
+    while (matched > 0 && unit !== needle[matched]) matched = repeats[matched - 1];
+    if (unit === needle[matched]) matched += 1;
+    if (matched === needle.length) return true;
   }
   return false;
 }
 
-/** Every entry under a directory that matches a compiled glob, as absolute paths, bounded by the scan limit; a symbolic link is an entry, never descended into. */
-async function globWalk(base, matcher) {
-  const found = [];
-  const queue = [{ dir: base, relativeDir: '', level: 1 }];
-  while (queue.length && found.length <= SCAN_LIMIT) {
-    const here = queue.shift();
-    let entries;
-    try {
-      entries = await readdir(here.dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      if (scanEntry(entry, here, matcher, found, queue)) break;
-    }
-  }
-  return found;
+/** What says whether a line holds a literal, in a time bounded by the line's length. */
+function holderOf(needle) {
+  if (needle.length <= LONG_LITERAL) return (line) => line.includes(needle);
+  const units = unitsOf(needle);
+  const repeats = repeatsOf(units);
+  return (line) => holdsLong(line, units, repeats);
 }
 
-/** The pattern of a search as a regular expression: a literal unless it is said to be one, case-insensitive unless told otherwise. */
-function searchMatcher(pattern, { regex, caseSensitive }) {
-  if (!pattern) {
-    throw new AppException(400, 'pattern must not be empty');
-  }
+/**
+ * A search for a literal, made in the host: a line holds the literal when the literal is a part of
+ * it - of its lower-case form, for a search that ignores case. That takes a time bounded by the
+ * line's length, whatever the literal, so a literal needs no worker.
+ */
+function literalSearch(pattern, { caseSensitive }) {
+  const holds = holderOf(caseSensitive ? pattern : pattern.toLowerCase());
+  const hits = (lines, most) => {
+    const found = [];
+    for (let number = 0; number < lines.length && found.length < most; number++) {
+      if (holds(caseSensitive ? lines[number] : lines[number].toLowerCase())) found.push(number);
+    }
+    return found;
+  };
+  return { hits, close: () => undefined };
+}
+
+/**
+ * A search by regular expression, made in a worker thread: the host never compiles or runs the
+ * model's expression, so it stays responsive whatever the expression does. The worker is ended at
+ * the bound, counted from the start of the search, and at the end of the search at the latest -
+ * nothing is left running after it.
+ */
+async function expressionSearch(pattern, { caseSensitive, timeoutMs }) {
+  const worker = new Worker(SEARCH_WORKER, { eval: true, workerData: { pattern, flags: caseSensitive ? '' : 'i' } });
+  let waiting;
+  let gone;
+  // the worker is gone, at the bound or of itself: the answer that is awaited fails, and every later one
+  const end = (failure) => {
+    gone ??= failure;
+    waiting?.reject(gone);
+  };
+  const early = () => new AppException(500, 'the search by regular expression ended before it answered');
+  worker.on('message', (answer) => waiting?.resolve(answer));
+  worker.on('error', () => end(early()));
+  worker.on('exit', () => end(early()));
+  const timer = setTimeout(() => {
+    end(new AppException(408, `the search did not finish within ${timeoutMs} ms (${FILE_SEARCH_TIMEOUT_MS}) - `
+      + 'a simpler regular expression, or a narrower path or glob, finishes sooner'));
+    worker.terminate();
+  }, timeoutMs);
+  /** One request to the worker - none for what it says of itself when it starts - and its answer. */
+  const ask = async (request) => {
+    const answer = await new Promise((resolve, reject) => {
+      waiting = { resolve, reject };
+      if (gone) reject(gone);
+      else if (request) worker.postMessage(request);
+    });
+    if (answer.invalid !== undefined) {
+      throw new AppException(400, `pattern is not a valid regular expression (${answer.invalid})`);
+    }
+    return answer;
+  };
+  /** End the worker at once, whether it has finished or not, and wait until it is gone. */
+  const close = async () => {
+    clearTimeout(timer);
+    await worker.terminate();
+  };
   try {
-    return new RegExp(regex ? pattern : pattern.replace(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`), caseSensitive ? '' : 'i');
+    await ask();
   } catch (e) {
-    throw new AppException(400, `pattern is not a valid regular expression (${e.message})`);
+    await close();
+    throw e;
   }
+  return { hits: async (lines, most) => (lines.length ? (await ask({ lines, most })).hits : []), close };
 }
 
-// the lines of a text file; the newline that ends the file starts no line
+/** What finds the lines a pattern is in: a literal in the host, a regular expression in a worker that can be ended. */
+function lineSearch(pattern, { regex, caseSensitive, timeoutMs }) {
+  return regex ? expressionSearch(pattern, { caseSensitive, timeoutMs }) : literalSearch(pattern, { caseSensitive });
+}
+
+// the lines of a text file, without a byte-order mark at its start - the decoder drops it; the
+// newline that ends the file starts no line
 function linesOf(data) {
   const lines = new TextDecoder('utf-8').decode(data).split(/\r?\n/);
   if (lines.length && lines.at(-1) === '') lines.pop();
   return lines;
 }
 
+// the lines of a file when it can be read and its first bytes are text; undefined for a file a search skips
+async function textLines(path) {
+  let data;
+  try {
+    data = await readFile(path);
+  } catch {
+    return undefined;
+  }
+  return binaryKind(data.subarray(0, 8192)) === undefined ? linesOf(data) : undefined;
+}
+
 /**
- * The lines of one file that match, added to the matches with the lines around them, each cut to
- * the width. True when a match was left out because the result is full.
+ * The lines of one file that match - the ones the hits number, from 0 - added to the matches with the
+ * lines around them, each cut to the width. True when a match was left out because the result is full.
  */
-function matchLines(lines, matcher, shown, matches, { context, width, maxResults }) {
-  for (let index = 0; index < lines.length; index++) {
-    if (!matcher.test(lines[index])) continue;
+function matchLines(lines, hits, shown, matches, { context, width, maxResults }) {
+  for (const index of hits) {
     if (matches.length >= maxResults) return true;
     matches.push({
       path: shown,
@@ -1060,26 +1287,16 @@ export function createFileTools(sandbox, { log = defaultLog, documents = undefin
 
   /**
    * The entries under a directory, sorted by their workspace-relative path; hidden entries and
-   * entries that escape the workspace are left out. `bounded` says the walk hit the scan bound.
+   * entries that escape the workspace are left out. `bounded` says the walk was cut at the scan
+   * bound: it had looked at that many entries and there were more.
    */
   async function walk(base, pattern, { filesOnly }) {
     const found = [];
-    let bounded = false;
-    let foldersOnly = false;
-    let candidates;
-    if (pattern) {
-      const matcher = compileGlob(pattern);
-      foldersOnly = matcher.foldersOnly;
-      candidates = await globWalk(base, matcher);
-    } else {
-      candidates = (await readdir(base)).map((entry) => join(base, entry));
-    }
+    const matcher = pattern ? compileGlob(pattern) : undefined;
+    const foldersOnly = matcher?.foldersOnly ?? false;
+    const { found: candidates, bounded } = await (matcher ? globWalk(base, matcher) : listing(base));
     for (const entry of candidates) {
-      if (found.length >= SCAN_LIMIT) {
-        bounded = true;
-        break;
-      }
-      const exposed = await exposedEntry(entry, { filesOnly, foldersOnly }); // NOSONAR - sequential: the scan bound counts the entries found so far
+      const exposed = await exposedEntry(entry, { filesOnly, foldersOnly }); // NOSONAR - sequential: one entry at a time, in the order the walk found them
       if (exposed) found.push(exposed);
     }
     found.sort((a, b) => byCodeUnit(a.shown, b.shown));
@@ -1211,25 +1428,30 @@ export function createFileTools(sandbox, { log = defaultLog, documents = undefin
     const caseSensitive = flagArg(args, 'case_sensitive', { defaultValue: false });
     const context = integerArg(args, 'context', { defaultValue: 0, floor: 0, cap: CONTEXT_CAP });
     const maxResults = integerArg(args, 'max_results', { defaultValue: SEARCH_DEFAULT, floor: 1, cap: SEARCH_CAP });
-    const matcher = searchMatcher(pattern, { regex, caseSensitive });
-    const { base } = await directoryOf(args, FILE_SEARCH_ROW);
-    const { found, bounded } = await walk(base, fileGlob, { filesOnly: true });
+    if (!pattern) {
+      throw new AppException(400, 'pattern must not be empty');
+    }
+    const lineSearcher = await lineSearch(pattern, { regex, caseSensitive, timeoutMs: sandbox.searchTimeoutMs });
     const limits = { context, width: sandbox.lineMaxChars, maxResults };
     const matches = [];
     let searched = 0;
-    let truncated = bounded;
-    for (const { shown, resolved } of found) {
-      if (truncated && matches.length >= maxResults) break;
-      let data;
-      try {
-        data = await readFile(resolved);
-      } catch {
-        continue;
+    let truncated = false;
+    try {
+      const { base } = await directoryOf(args, FILE_SEARCH_ROW);
+      const { found, bounded } = await walk(base, fileGlob, { filesOnly: true });
+      truncated = bounded;
+      for (const { shown, resolved } of found) {
+        if (truncated && matches.length >= maxResults) break;
+        const lines = await textLines(resolved);
+        if (lines === undefined) continue;
+        searched += 1;
+        // one match more than the result has room for says that the result was cut
+        const hits = await lineSearcher.hits(lines, maxResults - matches.length + 1);
+        if (matchLines(lines, hits, shown, matches, limits)) truncated = true;
+        if (truncated && matches.length >= maxResults) break;
       }
-      if (binaryKind(data.subarray(0, 8192)) !== undefined) continue;
-      searched += 1;
-      if (matchLines(linesOf(data), matcher, shown, matches, limits)) truncated = true;
-      if (truncated && matches.length >= maxResults) break;
+    } finally {
+      await lineSearcher.close();
     }
     log.info(`file.search 200 ${matches.length} matches in ${searched} files${truncated ? ' (cut)' : ''}`);
     return { matches, files_searched: searched, truncated };
@@ -1315,14 +1537,17 @@ function everyPage(total) {
   return Array.from({ length: total }, (_, i) => i + 1);
 }
 
-/** One part of a page selection, `7` or `1-3`, as its first and its last page. */
+/**
+ * One part of a page selection, `7` or `1-3`, as its first and its last page. A page number is a
+ * whole number as both packs read one, MAX_WHOLE at most.
+ */
 function pageSpan(part) {
   const match = /^(\d+)(?:-(\d+))?$/.exec(part);
-  if (!match) {
+  const start = match ? whole(match[1]) : undefined;
+  const end = match?.[2] === undefined ? start : whole(match[2]);
+  if (start === undefined || end === undefined) {
     throw new AppException(400, 'pages must be page numbers and ranges such as 1-3,7');
   }
-  const start = Number(match[1]);
-  const end = match[2] === undefined ? start : Number(match[2]);
   if (start < 1 || end < start) {
     throw new AppException(400, 'pages must be page numbers and ranges such as 1-3,7, counted from 1');
   }
@@ -1334,10 +1559,10 @@ export function pageRange(spec, total) {
   if (total <= 0) return [];
   // no selection, or a blank one, is every page
   if (spec === undefined || spec === null) return everyPage(total);
-  if (!spec.trim()) return everyPage(total);
+  if (!trimBlanks(spec)) return everyPage(total);
   const wanted = [];
   for (const token of spec.split(',')) {
-    const part = token.trim();
+    const part = trimBlanks(token);
     if (!part) continue;
     const [start, end] = pageSpan(part);
     for (let number = start; number <= Math.min(end, total); number++) {
@@ -1388,6 +1613,240 @@ async function docxText(documents, data, relativePath) {
     return htmlToText(converted.value).text;
   } catch (e) {
     throw new AppException(400, `${relativePath} could not be read as a Word document (${e?.name ?? 'error'})`);
+  }
+}
+
+// --- how a web address is read: the same in both packs -------------------------------------------
+//
+// A URL - the url argument, the Location of a redirect, a link of a page - is taken apart by the
+// rules below and written back in one form, so both packs take the same text for the same address,
+// compare it and ask for it in the same words, and neither depends on its runtime's own reader:
+//
+// - what a browser strips is stripped first: the controls and the space at the ends, and every tab
+//   and line break inside;
+// - the scheme is http or https, in any letter case, followed by two slashes;
+// - no credentials; the host is a name in letters, digits, hyphens, dots and underscores, written
+//   in lower case, or an IPv4 address in dotted decimal - four numbers from 0 to 255 without leading
+//   zeros, and no other spelling of a number - or an IPv6 address in brackets, without a zone,
+//   written in its one short form; the port is ASCII digits from 1 to 65535, left out when it is
+//   the scheme's own;
+// - in the path and the query a character a URI does not carry as it is becomes its UTF-8 bytes
+//   percent-encoded, an escape keeps its two digits in upper case - or becomes the letter, digit,
+//   hyphen, dot, underscore or tilde it stands for - and the path loses its . and .. segments;
+// - an empty path is /, an empty query is none, and the fragment is no part of the address;
+// - an address longer than 8192 characters in that form is refused.
+
+// a map: a scheme comes from a URL's text, and matches the table's own keys only
+const DEFAULT_PORTS = new Map([['http', 80], ['https', 443]]);
+// what a URL is told when it is no http(s) address, or none the reader can take apart
+const NOT_A_WEB_ADDRESS = 'url must start with https:// (or http:// for a host listed with it)';
+const INVALID_PORT = 'url has an invalid port';
+const INVALID_HOST = 'url has an invalid host (a name is written in letters, digits, hyphens, dots and underscores)';
+const NOT_DOTTED_DECIMAL = 'is not an address in dotted decimal (four numbers from 0 to 255, without leading zeros)';
+// the longest address the tools take, counted in its one form: about what a server's request line
+// holds. A page may write a link of any length, and a robots.txt is asked about every one of them
+export const MAX_URL_LENGTH = 8192;
+const TOO_LONG = `url is longer than ${MAX_URL_LENGTH} characters`;
+const SCHEME = /^([A-Za-z][A-Za-z0-9+.-]*):/;
+const HOST_NAME = /^[A-Za-z0-9._-]+$/;
+// a host whose last label spells a number - digits, or 0x and hexadecimal digits - is an address
+const NUMBER_LABEL = /(?:^|\.)(?:\d+|0x[0-9a-f]*)$/;
+const DOTTED_DECIMAL = /^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/;
+// what an address is rewritten at: an escape, and a character a URI does not carry as it is
+const REWRITTEN = /%[0-9A-Fa-f]{2}|[^A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=]/gu;
+const UNRESERVED = /^[A-Za-z0-9\-._~]$/;
+const UTF8 = new TextEncoder();
+
+// a URL without what a browser strips before it reads one: the controls and the space at its ends,
+// and every tab and line break inside
+function stripped(text) {
+  let start = 0;
+  let end = text.length;
+  while (start < end && text.codePointAt(start) <= 0x20) start++;
+  while (end > start && text.codePointAt(end - 1) <= 0x20) end--;
+  return text.slice(start, end).replace(/[\t\n\r]/g, '');
+}
+
+// an escape in its one form - the character itself when a URI never needs it escaped, else its two
+// digits in upper case - and any other character as its UTF-8 bytes, percent-encoded; half of a
+// surrogate pair is the replacement character, as the encoder writes it
+function rewritten(text) {
+  if (text.length === 3) {
+    const char = String.fromCodePoint(Number.parseInt(text.slice(1), 16));
+    return UNRESERVED.test(char) ? char : text.toUpperCase();
+  }
+  return Array.from(UTF8.encode(text), (byte) => `%${byte.toString(16).toUpperCase().padStart(2, '0')}`).join('');
+}
+
+/** A path, a query or a fragment in its one form: what a URI carries as it is stays, and the rest is percent-encoded. */
+function escaped(text) {
+  return text.replace(REWRITTEN, rewritten);
+}
+
+/**
+ * A path in its one form, without its . and .. segments (RFC 3986, 5.2.4): a .. takes the segment
+ * before it and never the root, and a path that ends in one ends in a slash.
+ */
+function pathOf(text) {
+  const kept = [];
+  const segments = escaped(text || '/').split('/').slice(1);
+  segments.forEach((segment, index) => {
+    if (segment === '..' && kept.length) kept.pop();
+    if (segment !== '.' && segment !== '..') kept.push(segment);
+    else if (index === segments.length - 1) kept.push('');
+  });
+  return `/${kept.join('/')}`;
+}
+
+/**
+ * An IPv6 address in its one short form: its groups in lower-case hexadecimal without leading zeros,
+ * and the first of its longest runs of two or more zero groups as a double colon - the form the URL
+ * standard writes, which the runtime gives of a text that is such an address. Undefined for a text
+ * the runtime's reader does not take.
+ */
+function ipv6Text(text) {
+  try {
+    return new URL(`http://[${text}]/`).hostname.slice(1, -1);
+  } catch {
+    return undefined;
+  }
+}
+
+// the port a URL names - ASCII digits, from 1 to 65535 - or the scheme's own for none
+function urlPort(text, defaultPort) {
+  if (!text) return defaultPort;
+  const port = DIGITS.test(text) ? whole(text) : undefined;
+  if (port === undefined || port < 1 || port > 65535) {
+    throw new AppException(400, INVALID_PORT);
+  }
+  return port;
+}
+
+// what the brackets of a URL hold, as the short form of the IPv6 address it is; a zone, an IPv4
+// address and anything else is no address the tools read
+function bracketedAddress(inside) {
+  const address = inside.includes('%') || isIP(inside) !== 6 ? undefined : ipv6Text(inside);
+  if (address === undefined) {
+    throw new AppException(400, NOT_A_WEB_ADDRESS);
+  }
+  return address;
+}
+
+// the host a URL names outside brackets, in lower case: a name, or an IPv4 address in dotted decimal -
+// which a host is as soon as its last label spells a number - without the dots at its end
+function urlHost(name) {
+  const host = name.toLowerCase();
+  const bare = withoutTrailingDots(host);
+  if (!bare) {
+    throw new AppException(400, 'url has no host');
+  }
+  if (!HOST_NAME.test(name)) {
+    throw new AppException(400, INVALID_HOST);
+  }
+  if (!NUMBER_LABEL.test(bare)) return host;
+  if (!DOTTED_DECIMAL.test(bare) || bare.split('.').some((part) => Number(part) > 255)) {
+    throw new AppException(400, `${name} ${NOT_DOTTED_DECIMAL}`);
+  }
+  return bare;
+}
+
+// the host and the port of a URL's authority: an address in brackets and what follows them, or a
+// name up to its first colon
+function urlHostAndPort(authority, defaultPort) {
+  if (!authority.startsWith('[')) {
+    const colon = authority.indexOf(':');
+    const name = colon < 0 ? authority : authority.slice(0, colon);
+    return { host: urlHost(name), port: urlPort(colon < 0 ? '' : authority.slice(colon + 1), defaultPort) };
+  }
+  const close = authority.indexOf(']');
+  const rest = authority.slice(close + 1);
+  if (close < 0 || (rest && !rest.startsWith(':'))) {
+    throw new AppException(400, NOT_A_WEB_ADDRESS);
+  }
+  return { host: bracketedAddress(authority.slice(1, close)), port: urlPort(rest.slice(1), defaultPort) };
+}
+
+// a URL or a reference as its part before the query, its query - undefined for none - and its fragment
+function splitReference(text) {
+  const hash = text.indexOf('#');
+  const rest = hash < 0 ? text : text.slice(0, hash);
+  const mark = rest.indexOf('?');
+  return {
+    head: mark < 0 ? rest : rest.slice(0, mark),
+    query: mark < 0 ? undefined : rest.slice(mark + 1),
+    fragment: hash < 0 ? '' : text.slice(hash + 1)
+  };
+}
+
+/**
+ * A web address taken apart, each part in its one form - the scheme, the host (an IPv6 address
+ * without its brackets), the port it means, the path, the query and the fragment, empty for none -
+ * with what is made of them: the authority (the host, in brackets when it is an IPv6 address, and
+ * the port when it is not the scheme's own), the target (the path and the query, as a request names
+ * them), the url (the address in its one form, without its fragment) and the href (with it).
+ */
+function webAddress(scheme, host, port, path, query, fragment = '') {
+  const bracketed = host.includes(':') ? `[${host}]` : host;
+  const authority = port === DEFAULT_PORTS.get(scheme) ? bracketed : `${bracketed}:${port}`;
+  const target = query ? `${path}?${query}` : path;
+  const url = `${scheme}://${authority}${target}`;
+  const href = fragment ? `${url}#${fragment}` : url;
+  // an address the tools take: a longer one is a 400, so what is asked of a robots.txt and of a server has a bound
+  if (href.length > MAX_URL_LENGTH) {
+    throw new AppException(400, TOO_LONG);
+  }
+  return { scheme, host, port, path, query, fragment, authority, target, url, href };
+}
+
+/** A URL taken apart by the rules above; one they do not take is a 400 that names the rule. */
+export function readUrl(text) {
+  const { head, query, fragment } = splitReference(stripped(text));
+  const scheme = SCHEME.exec(head);
+  const name = scheme ? scheme[1].toLowerCase() : '';
+  if (!scheme || !DEFAULT_PORTS.has(name) || !head.startsWith('//', scheme[0].length)) {
+    throw new AppException(400, NOT_A_WEB_ADDRESS);
+  }
+  const rest = head.slice(scheme[0].length + 2);
+  const slash = rest.indexOf('/');
+  const authority = slash < 0 ? rest : rest.slice(0, slash);
+  if (authority.includes('@')) {
+    throw new AppException(400, 'url must not carry credentials');
+  }
+  const { host, port } = urlHostAndPort(authority, DEFAULT_PORTS.get(name));
+  return webAddress(name, host, port, pathOf(slash < 0 ? '' : rest.slice(slash)), escaped(query ?? ''), escaped(fragment));
+}
+
+/**
+ * A reference as the address it names when it is read at a base address (RFC 3986, 5.2): an address
+ * of its own, one that starts at the base's scheme, at its host or at its path, or the base itself
+ * with another query or fragment. A reference that names the base's own scheme and no host is read
+ * as what follows the scheme, the loose reading of 5.2.2.
+ */
+function resolved(base, text) {
+  const { head: written, query, fragment } = splitReference(text);
+  const scheme = SCHEME.exec(written);
+  if (scheme && (scheme[1].toLowerCase() !== base.scheme || written.startsWith('//', scheme[0].length))) return readUrl(text);
+  const head = scheme ? written.slice(scheme[0].length) : written;
+  if (head.startsWith('//')) return readUrl(`${base.scheme}:${text}`);
+  let path = base.path;
+  if (head.startsWith('/')) path = head;
+  else if (head) path = base.path.slice(0, base.path.lastIndexOf('/') + 1) + head;
+  const ownQuery = !head && query === undefined ? base.query : query ?? '';
+  return webAddress(base.scheme, base.host, base.port, pathOf(path), escaped(ownQuery), escaped(fragment));
+}
+
+/**
+ * A reference found at an address - a link of a page, the Location of a redirect - as the address it
+ * names, in its one form and with its fragment. A reference that names no web address stays as it
+ * is written, without what a browser strips from it.
+ */
+export function resolveUrl(base, reference) {
+  const text = stripped(reference);
+  try {
+    return resolved(readUrl(base), text).href;
+  } catch (e) {
+    if (!(e instanceof AppException)) throw e;
+    return text;
   }
 }
 
@@ -1589,12 +2048,16 @@ class HtmlText {
     if (BLOCK_TAGS.has(tag)) this.openBlock();
   }
 
-  /** Open a link when the element has a target a reader can follow; the link that was open is closed first. */
+  /**
+   * Open a link when the element has a target a reader can follow - not a fragment, a script, a mail
+   * or a phone link, told once what a browser strips from a target is gone; the link that was open
+   * is closed first.
+   */
   startLink(attrs) {
-    const href = attrs.find(([name]) => name === 'href')?.[1];
-    if (href && !/^(#|javascript:|mailto:|tel:)/i.test(href)) {
+    const target = stripped(attrs.find(([name]) => name === 'href')?.[1] ?? '');
+    if (target && !/^(#|javascript:|mailto:|tel:)/i.test(target)) {
       this.endLink();
-      this.href = this.baseUrl ? safeJoin(this.baseUrl, href) : href;
+      this.href = this.baseUrl ? resolveUrl(this.baseUrl, target) : target;
       this.linkText = [];
     }
   }
@@ -1663,15 +2126,6 @@ class HtmlText {
 
   get rendered() {
     return this.blocks.join('\n\n');
-  }
-}
-
-// a reference joined to the address it was read at; one that cannot be read as an address stays as written
-function safeJoin(base, href) {
-  try {
-    return new URL(href, base).href;
-  } catch {
-    return href;
   }
 }
 
@@ -1806,7 +2260,7 @@ export function parseHostRules(entries) {
 
 // one entry as a rule: its scheme - https unless it names one - its host pattern in lower case, and its port
 function hostRule(entry) {
-  let text = entry.trim();
+  let text = trimBlanks(entry);
   let scheme = 'https';
   if (text.includes('://')) {
     [scheme, text] = [text.slice(0, text.indexOf('://')).toLowerCase(), text.slice(text.indexOf('://') + 3)];
@@ -1834,25 +2288,34 @@ function hostAndPort(entry, text) {
   if (text.startsWith('[')) {
     const close = text.indexOf(']');
     if (close < 0) throw notAHostPattern(entry);
-    const inside = text.slice(1, close);
+    const address = addressText(text.slice(1, close));
     const rest = text.slice(close + 1);
-    if (isIP(inside)) {
+    if (address !== undefined) {
       if (rest && !rest.startsWith(':')) throw notAHostPattern(entry);
-      return { host: inside, port: rest ? portOf(entry, rest.slice(1)) : undefined };
+      return { host: address, port: rest ? portOf(entry, rest.slice(1)) : undefined };
     }
   }
   if ((text.match(/:/g) ?? []).length === 1) {
     return { host: text.slice(0, text.indexOf(':')), port: portOf(entry, text.slice(text.indexOf(':') + 1)) };
   }
-  return { host: text, port: undefined };
+  return { host: addressText(text) ?? text, port: undefined };
 }
 
+// an address as a URL's host names it - an IPv6 address in its one short form - or undefined for a
+// text that is no address, or one with a zone, which no URL the tools read can name
+function addressText(text) {
+  const family = text.includes('%') ? 0 : isIP(text);
+  if (!family) return undefined;
+  return family === 6 ? ipv6Text(text) : text;
+}
+
+// the port an entry names: ASCII digits, from 1 to 65535
 function portOf(entry, text) {
-  const port = /^\d+$/.test(text) ? Number(text) : Number.NaN;
-  if (Number.isNaN(port)) {
+  if (!DIGITS.test(text)) {
     throw new ToolsError(`${WEB_ALLOW}: ${entry} - the port must be a number`);
   }
-  if (port < 1 || port > 65535) {
+  const port = whole(text);
+  if (port === undefined || port < 1 || port > 65535) {
     throw new ToolsError(`${WEB_ALLOW}: ${entry} - the port must be between 1 and 65535`);
   }
   return port;
@@ -1933,11 +2396,6 @@ export function addressKind(address) {
   return ADDRESS_RANGES.find((range) => range.family === family && range.subnet.check(text, `ipv${family}`))?.kind;
 }
 
-// the port a URL means when it names none
-function defaultPortOf(scheme) {
-  return scheme === 'https' ? 443 : 80;
-}
-
 /** The allowlist and the limits of the web tools. */
 export class WebSandbox {
   constructor({ rules, allowPrivate = false, maxBytes = DEFAULT_WEB_MAX_BYTES, timeoutMs = DEFAULT_WEB_TIMEOUT_MS,
@@ -1969,27 +2427,12 @@ export class WebSandbox {
   /**
    * The URL a tool may fetch, by the allowlist alone (no network): an http(s) URL without
    * credentials, whose host is listed for its scheme and port. Anything else is a 400 that names
-   * the rule; the fragment is dropped.
+   * the rule. The URL comes back in its one form, the fragment dropped.
    */
   checkUrl(url) {
-    let parsed;
-    try {
-      parsed = new URL(url.trim());
-    } catch {
-      throw new AppException(400, 'url must start with https:// (or http:// for a host listed with it)');
-    }
-    const scheme = parsed.protocol.replace(/:$/, '').toLowerCase();
-    if (scheme !== 'http' && scheme !== 'https') {
-      throw new AppException(400, 'url must start with https:// (or http:// for a host listed with it)');
-    }
-    if (parsed.username || parsed.password) {
-      throw new AppException(400, 'url must not carry credentials');
-    }
-    const host = withoutTrailingDots(parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase());
-    if (!host) {
-      throw new AppException(400, 'url has no host');
-    }
-    const port = parsed.port ? Number(parsed.port) : defaultPortOf(scheme);
+    const address = readUrl(trimBlanks(url));
+    const { scheme, port } = address;
+    const host = withoutTrailingDots(address.host);
     const { listed, allowed } = this.matches(host, scheme, port);
     if (!allowed) {
       if (listed && scheme === 'http') {
@@ -2000,10 +2443,8 @@ export class WebSandbox {
       }
       throw new AppException(400, `${host} is not one of the sites this agent may reach (${WEB_ALLOW})`);
     }
-    parsed.hash = '';
-    parsed.username = '';
-    parsed.password = '';
-    return { url: parsed.href, scheme, host, port, hostname: parsed.hostname, pathname: parsed.pathname, search: parsed.search };
+    const hostname = address.host.includes(':') ? `[${address.host}]` : address.host;
+    return { url: address.url, scheme, host, port, hostname, pathname: address.path, search: address.query ? `?${address.query}` : '' };
   }
 
   /**
@@ -2045,9 +2486,9 @@ export function loadWebSandbox({ log = defaultLog } = {}) {
     rules: parseHostRules(entries),
     allowPrivate: boolSetting(WEB_ALLOW_PRIVATE, false),
     maxBytes: intSetting(WEB_MAX_BYTES, DEFAULT_WEB_MAX_BYTES, { floor: 1024, log }),
-    timeoutMs: intSetting(WEB_TIMEOUT_MS, DEFAULT_WEB_TIMEOUT_MS, { floor: MIN_WEB_TIMEOUT_MS, log }),
+    timeoutMs: intSetting(WEB_TIMEOUT_MS, DEFAULT_WEB_TIMEOUT_MS, { floor: MIN_WEB_TIMEOUT_MS, most: MAX_TIMER_MS, log }),
     crawlMaxPages: intSetting(WEB_CRAWL_MAX_PAGES, CRAWL_PAGES_CAP, { cap: CRAWL_PAGES_CAP, log }),
-    crawlDelayMs: intSetting(WEB_CRAWL_DELAY_MS, DEFAULT_CRAWL_DELAY_MS, { floor: 0, log }),
+    crawlDelayMs: intSetting(WEB_CRAWL_DELAY_MS, DEFAULT_CRAWL_DELAY_MS, { floor: 0, most: MAX_TIMER_MS, log }),
     pageMaxChars: intSetting(WEB_PAGE_MAX_CHARS, DEFAULT_PAGE_MAX_CHARS, { floor: 100, log })
   });
 }
@@ -2156,52 +2597,137 @@ function requestOnce(target, pinned, { timeoutMs, maxBytes }) {
   });
 }
 
-/**
- * A line of robots.txt without its comment, which runs from a `#` to the end of the line. A `#` that a
- * line break of another kind follows - a lone carriage return, a Unicode separator - starts none.
- */
-function withoutComment(line) {
-  const lastBreak = Math.max(line.lastIndexOf('\n'), line.lastIndexOf('\r'), line.lastIndexOf('\u2028'), line.lastIndexOf('\u2029'));
-  const hash = line.indexOf('#', lastBreak + 1);
-  return hash < 0 ? line : line.slice(0, hash);
+// --- robots.txt, read by RFC 9309 - the same reader in both packs --------------------------------
+
+// a text without the spaces and the tabs at its start and at its end - read from the ends, so a
+// line of any length costs its length once
+function trimSpaces(text) {
+  let start = 0;
+  let end = text.length;
+  while (start < end && (text[start] === ' ' || text[start] === '\t')) start++;
+  while (end > start && (text[end - 1] === ' ' || text[end - 1] === '\t')) end--;
+  return text.slice(start, end);
 }
 
-/** A minimal robots.txt: the rules of the group for our token, else the `*` group; the longest matching rule wins, Allow over Disallow on a tie. */
-export function parseRobots(text) {
+// one line of robots.txt as its field, in lower case, and its value; undefined for a line without a
+// colon. A comment runs from a # to the end of the line.
+function robotsLine(line) {
+  const hash = line.indexOf('#');
+  const text = hash < 0 ? line : line.slice(0, hash);
+  const colon = text.indexOf(':');
+  if (colon < 0) return undefined;
+  return { field: trimSpaces(text.slice(0, colon)).toLowerCase(), value: trimSpaces(text.slice(colon + 1)) };
+}
+
+/**
+ * The groups of a robots.txt, each as the agents it names and its rules - whether a rule allows, and
+ * its path pattern. A group starts at a user-agent line, takes the user-agent lines that follow it,
+ * and then the Allow and Disallow lines up to the next user-agent line; any other line counts for
+ * nothing. A line ends at a carriage return, a line feed, or the two together, and a user-agent line
+ * names the product token it starts with: letters, hyphens and underscores.
+ */
+function robotsGroups(text) {
   const groups = [];
-  let current;
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = withoutComment(rawLine).trim();
-    if (!line) continue;
-    const colon = line.indexOf(':');
-    if (colon < 0) continue;
-    const field = line.slice(0, colon).trim().toLowerCase();
-    const value = line.slice(colon + 1).trim();
+  for (const line of text.split(/\r\n?|\n/)) {
+    const { field, value } = robotsLine(line) ?? {};
     if (field === 'user-agent') {
-      if (!current || current.rules.length) {
-        current = { agents: [], rules: [] };
-        groups.push(current);
-      }
-      current.agents.push(value.toLowerCase());
-    } else if ((field === 'allow' || field === 'disallow') && current) {
-      current.rules.push({ allow: field === 'allow', path: value });
+      if (!groups.length || groups.at(-1).rules.length) groups.push({ agents: [], rules: [] });
+      groups.at(-1).agents.push(value === '*' ? '*' : /^[A-Za-z_-]*/.exec(value)[0].toLowerCase());
+    } else if ((field === 'allow' || field === 'disallow') && groups.length) {
+      groups.at(-1).rules.push({ allow: field === 'allow', written: value });
     }
   }
+  return groups;
+}
+
+/**
+ * A part of a robots pattern - what stands between two of its stars - with what a long part is
+ * looked for by. The engine's own search may compare a part with the path at every place of the
+ * path, as far as the part goes: for a short part that is a bounded number of comparisons a place,
+ * for a long one it is not.
+ */
+function partOf(text) {
+  if (text.length <= LONG_LITERAL) return { text };
+  const units = unitsOf(text);
+  return { text, units, repeats: repeatsOf(units) };
+}
+
+/** Where a long part starts in a subject's units at or after a place, or -1: a unit is never looked at again once it is passed. */
+function placeOfLong(subject, { units, repeats }, from) {
+  let matched = 0;
+  for (let at = from; at < subject.length; at++) {
+    while (matched > 0 && subject[at] !== units[matched]) matched = repeats[matched - 1];
+    if (subject[at] === units[matched]) matched += 1;
+    if (matched === units.length) return at - matched + 1;
+  }
+  return -1;
+}
+
+/**
+ * Whether a subject is the parts of a pattern in their order, with any run of characters where a
+ * star stood between two of them: the first part starts the subject, the last one ends it, and each
+ * part between them is looked for once, from where the part before it ended. So the time is bounded
+ * by the subject's length plus the pattern's, never by their product - a robots.txt is another
+ * site's text, and it is asked about every page.
+ */
+function inOrder(parts, subject) {
+  const first = parts[0].text;
+  const last = parts.at(-1).text;
+  if (parts.length === 1) return subject === first;
+  let at = first.length;
+  const end = subject.length - last.length;
+  if (end < at || !subject.startsWith(first) || !subject.endsWith(last)) return false;
+  let units; // the subject as its units, made once and only when a part is long
+  for (let index = 1; index < parts.length - 1; index++) {
+    const part = parts[index];
+    let found;
+    if (part.units) {
+      units ??= unitsOf(subject);
+      found = placeOfLong(units, part, at);
+    } else {
+      found = subject.indexOf(part.text, at);
+    }
+    if (found < 0 || found + part.text.length > end) return false;
+    at = found + part.text.length;
+  }
+  return true;
+}
+
+/**
+ * The rules of a robots.txt for the tools, by RFC 9309: the rules of every group that names the
+ * tools' product token, in any letter case - or, when no group names it, of every group for `*`. A
+ * rule without a pattern says nothing. A pattern is compared in the form the tools give a path, and
+ * matched part by part between its stars - with a star added at its end unless a $ ends it there -
+ * so a rule takes a time bounded by its length plus the path's, however many stars it has.
+ *
+ * canFetch says whether a path - with its query, as an address names the two - may be fetched: the
+ * rule with the longest pattern that matches decides, an Allow before a Disallow of the same length;
+ * a path no rule matches is allowed, and so is /robots.txt itself.
+ */
+export function parseRobots(text) {
+  const groups = robotsGroups(text);
   const token = ROBOTS_AGENT.toLowerCase();
-  const group = groups.find((g) => g.agents.some((a) => a !== '*' && token.includes(a))) ?? groups.find((g) => g.agents.includes('*'));
+  const agent = groups.some((group) => group.agents.includes(token)) ? token : '*';
+  const rules = [];
+  for (const group of groups.filter((candidate) => candidate.agents.includes(agent))) {
+    for (const { allow, written } of group.rules) {
+      const pattern = escaped(written);
+      if (pattern) {
+        const matched = pattern.endsWith('$') ? pattern.slice(0, -1) : `${pattern}*`;
+        rules.push({ allow, length: pattern.length, parts: matched.split('*').map(partOf) });
+      }
+    }
+  }
   return {
     canFetch(path) {
-      if (!group) return true;
-      let best;
-      for (const rule of group.rules) {
-        if (!rule.path) continue;
-        const pattern = '^' + rule.path.split('*').map((p) => p.replace(/[.+?^${}()|[\]\\]/g, String.raw`\$&`)).join('.*').replace(/\\\$$/, '$');
-        if (!new RegExp(pattern).test(path)) continue;
-        if (!best || rule.path.length > best.path.length || (rule.path.length === best.path.length && rule.allow && !best.allow)) {
-          best = rule;
-        }
+      const subject = escaped(path);
+      if (subject === '/robots.txt') return true;
+      let best = { length: 0, allow: true };
+      for (const rule of rules) {
+        const better = rule.length > best.length || (rule.length === best.length && rule.allow && !best.allow);
+        if (better && inOrder(rule.parts, subject)) best = rule;
       }
-      return best ? best.allow : true;
+      return best.allow;
     }
   };
 }
@@ -2211,29 +2737,34 @@ function under(path, include) {
   return include.startsWith('/') ? path.startsWith(include) : path.includes(include);
 }
 
-// the site a URL is on, as a crawl compares it: its scheme, its host as the URL names it and its port, the scheme's own when it names none
-function siteOf(parsed) {
-  const scheme = parsed.protocol.replace(/:$/, '').toLowerCase();
-  const port = parsed.port ? Number(parsed.port) : defaultPortOf(scheme);
-  return `${scheme}://${parsed.hostname.toLowerCase()}:${port}`;
+// the site an address is on, as a crawl compares it: its scheme, its host and the port it means - the scheme's own when it names none
+function siteOf(address) {
+  return `${address.scheme}://${address.host}:${address.port}`;
 }
 
-/** The links of a page that a crawl goes on to: on its own site and inside its include, each once and without its fragment, one link deeper. */
+// a link as the address it is, or undefined for one that is no web address the tools read
+function linkAddress(link) {
+  try {
+    return readUrl(link);
+  } catch (e) {
+    if (!(e instanceof AppException)) throw e;
+    return undefined;
+  }
+}
+
+/**
+ * The links of a page that a crawl goes on to, one link deeper: the ones on its own site and inside
+ * its include, each once, in its one form and without its fragment. A link that is no web address
+ * the tools read is passed over.
+ */
 function followLinks(links, depth, crawl) {
   for (const link of links) {
-    let candidate;
-    try {
-      candidate = new URL(link);
-    } catch {
-      continue;
-    }
-    if (siteOf(candidate) !== crawl.site) continue;
-    if (crawl.include && !under(candidate.pathname, crawl.include)) continue;
-    candidate.hash = '';
-    const normalized = candidate.href;
-    if (!crawl.seen.has(normalized)) {
-      crawl.seen.add(normalized);
-      crawl.queue.push([normalized, depth + 1]);
+    const address = linkAddress(link);
+    if (address === undefined || siteOf(address) !== crawl.site) continue;
+    if (crawl.include && !under(address.path, crawl.include)) continue;
+    if (!crawl.seen.has(address.url)) {
+      crawl.seen.add(address.url);
+      crawl.queue.push([address.url, depth + 1]);
     }
   }
 }
@@ -2260,7 +2791,7 @@ export function createWebTools(sandbox, { log = defaultLog } = {}) {
       }
       const location = response.headers.location;
       if (REDIRECT_STATUSES.includes(response.status) && location) {
-        current = safeJoin(target.url, location);
+        current = resolveUrl(target.url, location);
         continue;
       }
       const [type, ...params] = String(response.headers['content-type'] ?? '').split(';');
@@ -2279,7 +2810,7 @@ export function createWebTools(sandbox, { log = defaultLog } = {}) {
     const url = stringArg(args, 'url');
     const mode = choiceArg(args, 'as', FETCH_MODES, { defaultValue: 'text' });
     const fetched = await fetch(url);
-    const host = new URL(fetched.url).hostname;
+    const host = readUrl(fetched.url).host;
     if (!isHtmlType(fetched.contentType) && !isTextType(fetched.contentType)) {
       log.info(`web.fetch ${host} ${fetched.status} ${fetched.data.length} bytes - not text`);
       throw new AppException(400, `the response is ${fetched.contentType || 'of an unknown type'}, not text`);
@@ -2299,7 +2830,7 @@ export function createWebTools(sandbox, { log = defaultLog } = {}) {
     };
   }
 
-  /** The site's robots.txt, read through the same checks; a site without one allows all. */
+  /** The site's robots.txt, read through the same checks; a site without one, or with one that cannot be read, allows all. */
   async function robots(start) {
     const robotsUrl = `${start.scheme}://${hostHeader(start)}/robots.txt`;
     let fetched;
@@ -2363,15 +2894,17 @@ export function createWebTools(sandbox, { log = defaultLog } = {}) {
       throw new AppException(400, 'include must be a string');
     }
     const start = sandbox.checkUrl(url);
-    const site = siteOf(new URL(start.url));
+    const site = siteOf(readUrl(start.url));
     const rules = await robots(start);
+    // the include is compared with a link's path, so it is put in the form a path is given
+    if (typeof include === 'string') include = escaped(include);
     const crawl = {
       host: start.host, site, include, maxDepth, queue: [[start.url, 0]], seen: new Set([start.url]), pages: [],
       visited: 0, truncated: false, budget: crawlResultMaxChars
     };
     while (crawl.queue.length && crawl.pages.length < maxPages) {
       const [current, depth] = crawl.queue.shift();
-      if (rules && !rules.canFetch(new URL(current).pathname)) continue;
+      if (rules && !rules.canFetch(readUrl(current).target)) continue;
       const spent = await visitPage(crawl, current, depth);
       if (spent) break;
     }
@@ -2432,7 +2965,7 @@ export async function loadGraphSandbox({ log = defaultLog, driver = undefined } 
     write: boolSetting(GRAPH_WRITE, false),
     delete: boolSetting(GRAPH_DELETE, false),
     maxRows: intSetting(GRAPH_MAX_ROWS, ROWS_DEFAULT, { cap: ROWS_CAP, log }),
-    timeoutMs: intSetting(GRAPH_TIMEOUT_MS, DEFAULT_GRAPH_TIMEOUT_MS, { floor: MIN_WEB_TIMEOUT_MS, log }),
+    timeoutMs: intSetting(GRAPH_TIMEOUT_MS, DEFAULT_GRAPH_TIMEOUT_MS, { floor: MIN_WEB_TIMEOUT_MS, most: MAX_TIMER_MS, log }),
     ingestMaxNodes: intSetting(GRAPH_INGEST_MAX_NODES, DEFAULT_INGEST_MAX_NODES, { log }),
     neo4j
   };
@@ -2617,12 +3150,13 @@ function propertiesOf(value, where) {
   if (!isMap(value)) {
     throw new AppException(400, `${where}.properties must be a map`);
   }
-  const checked = {};
+  const checked = [];
   for (const [name, item] of Object.entries(value)) {
     checkProperty(name, item, where);
-    if (item !== null && item !== undefined) checked[name] = item;
+    if (item !== null && item !== undefined) checked.push([name, item]);
   }
-  return checked;
+  // made of its entries, so a property named __proto__ is one of them like any other
+  return Object.fromEntries(checked);
 }
 
 function keyOf(value, where) {
@@ -3304,4 +3838,9 @@ if (isMain) {
 /** A test hook: the crawl's text budget (the module constant, until this is called) may be lowered to prove the cut. */
 export function setCrawlResultMaxChars(value) {
   crawlResultMaxChars = value;
+}
+
+/** A test hook: the scan bound of a walk (the module constant, until this is called) may be lowered to prove the cut. */
+export function setScanLimit(value) {
+  scanLimit = value;
 }

@@ -21,6 +21,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import workerThreads from 'node:worker_threads';
 import neo4j from 'neo4j-driver';
 import { AppException, appConfig, FunctionRegistry, Platform, PostOffice } from 'mercury-composable';
 import * as tools from '../extensions/agent-tools/agent-tools.mjs';
@@ -80,6 +81,25 @@ function includes(text, part) {
 /** The rows of a block of probes: the words of every line that is not a comment. */
 function probes(block) {
   return block.split('\n').filter((line) => line && !line.startsWith('#')).map((line) => line.trim().split(/\s+/));
+}
+/** The rows of a block that says `probe => answer`: every line that is not a comment. */
+function answers(block) {
+  const lines = block.split('\n').filter((line) => line && !line.startsWith('#'));
+  return lines.map((line) => [line.slice(0, line.indexOf(' => ')), line.slice(line.indexOf(' => ') + 4)]);
+}
+/** A probe's text with every \uXXXX in it as the character it names. */
+function decoded(text) {
+  return text.replace(/\\u([0-9a-f]{4})/g, (_, digits) => String.fromCodePoint(Number.parseInt(digits, 16)));
+}
+/** What a call answers, as the probes write it: the answer as JSON, the status and the message of a refusal, or the message the boot stops with. */
+async function told(call) {
+  try {
+    return JSON.stringify(await call());
+  } catch (e) {
+    if (e instanceof tools.ToolsError) return e.message;
+    if (e instanceof AppException) return `${e.status} ${e.message}`;
+    throw e;
+  }
 }
 
 // --- the workspace -------------------------------------------------------------------------------
@@ -179,6 +199,101 @@ test('arguments are checked against the row', async () => {
     assert.equal(got.status, 400);
     includes(got.message, message);
   }
+});
+
+// The probes of the number rule and of the switch rule. The Python twin's test file carries the
+// same two texts, line for line: a value is a number, or a switch, to both packs or to neither.
+const NUMBER_PROBES = String.raw`
+# a value as JSON, what an argument that is a whole number makes of it - max_bytes of file_read, on a file of 20
+# characters: how many it read, or the refusal - and what a setting makes of it - tools.file.max.bytes: the
+# number it is, or why the boot stops
+5 => 5 | 5
+5.0 => 5 | 5
+1 => 1 | 1
+9007199254740991 => 20 | 9007199254740991
+null => 20 | 262144
+5.5 => 400 max_bytes must be an integer | tools.file.max.bytes must be an integer
+0 => 400 max_bytes must be at least 1 | tools.file.max.bytes must be at least 1
+-1 => 400 max_bytes must be at least 1 | tools.file.max.bytes must be at least 1
+9007199254740992 => 400 max_bytes must be an integer | tools.file.max.bytes must be an integer
+1e20 => 400 max_bytes must be an integer | tools.file.max.bytes must be an integer
+1e400 => 400 max_bytes must be an integer | tools.file.max.bytes must be an integer
+-1e400 => 400 max_bytes must be an integer | tools.file.max.bytes must be an integer
+true => 400 max_bytes must be an integer | tools.file.max.bytes must be an integer
+false => 400 max_bytes must be an integer | tools.file.max.bytes must be an integer
+[5] => 400 max_bytes must be an integer | tools.file.max.bytes must be an integer
+{} => 400 max_bytes must be an integer | tools.file.max.bytes must be an integer
+# a text of digits is a number to a setting, with white space around it at most, and never to an argument
+"5" => 400 max_bytes must be an integer | 5
+" 5 " => 400 max_bytes must be an integer | 5
+"\u00a05\u3000" => 400 max_bytes must be an integer | 5
+"00000000000000000000005" => 400 max_bytes must be an integer | 5
+"9007199254740991" => 400 max_bytes must be an integer | 9007199254740991
+"9007199254740992" => 400 max_bytes must be an integer | tools.file.max.bytes must be an integer
+"" => 400 max_bytes must be an integer | 262144
+"5 0" => 400 max_bytes must be an integer | tools.file.max.bytes must be an integer
+"\ufeff5" => 400 max_bytes must be an integer | tools.file.max.bytes must be an integer
+"+5" => 400 max_bytes must be an integer | tools.file.max.bytes must be an integer
+"-5" => 400 max_bytes must be an integer | tools.file.max.bytes must be an integer
+"1_0" => 400 max_bytes must be an integer | tools.file.max.bytes must be an integer
+"\u0665" => 400 max_bytes must be an integer | tools.file.max.bytes must be an integer
+"\uff15" => 400 max_bytes must be an integer | tools.file.max.bytes must be an integer
+"5.0" => 400 max_bytes must be an integer | tools.file.max.bytes must be an integer
+"1e1" => 400 max_bytes must be an integer | tools.file.max.bytes must be an integer
+"0x5" => 400 max_bytes must be an integer | tools.file.max.bytes must be an integer
+"true" => 400 max_bytes must be an integer | tools.file.max.bytes must be an integer
+`;
+
+const SWITCH_PROBES = String.raw`
+# a value as JSON, what an argument that is a switch makes of it - regex of file_search: the switch it is, or
+# the refusal - and what a setting makes of it - tools.file.hidden: the switch it is, or why the boot stops
+true => true | true
+false => false | false
+null => false | false
+"" => 400 regex must be true or false | false
+"true" => 400 regex must be true or false | true
+"TRUE" => 400 regex must be true or false | true
+"False" => 400 regex must be true or false | false
+" true " => 400 regex must be true or false | true
+"yes" => 400 regex must be true or false | tools.file.hidden must be true or false
+"no" => 400 regex must be true or false | tools.file.hidden must be true or false
+"on" => 400 regex must be true or false | tools.file.hidden must be true or false
+"off" => 400 regex must be true or false | tools.file.hidden must be true or false
+"1" => 400 regex must be true or false | tools.file.hidden must be true or false
+"0" => 400 regex must be true or false | tools.file.hidden must be true or false
+"maybe" => 400 regex must be true or false | tools.file.hidden must be true or false
+1 => 400 regex must be true or false | tools.file.hidden must be true or false
+0 => 400 regex must be true or false | tools.file.hidden must be true or false
+5 => 400 regex must be true or false | tools.file.hidden must be true or false
+[] => 400 regex must be true or false | tools.file.hidden must be true or false
+`;
+
+test('numbers and switches are read by one rule in both packs', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agent-tools-numbers-'));
+  writeFileSync(join(root, 'twenty.txt'), 'abcdefghijklmnopqrst');
+  writeFileSync(join(root, 'lines.txt'), 'abc\na.c\n');
+  const { files } = await fileTools(root);
+  const setting = async (key, value, field) => {
+    configure({ [tools.FILE_ROOT]: root, [key]: value });
+    const answer = await told(async () => (await tools.loadFileSandbox({ log: ledger() }))[field]);
+    configure({ [key]: undefined });
+    return answer;
+  };
+  const read = async (value) => (await files.read({}, { path: 'twenty.txt', max_bytes: value })).text.length;
+  // as an expression a.c is in both lines, as a literal in one
+  const isExpression = async (value) => (await files.search({}, { pattern: 'a.c', regex: value, glob: 'lines.txt' })).matches.length === 2;
+  const wrong = [];
+  for (const [written, expected] of answers(NUMBER_PROBES)) {
+    const value = JSON.parse(written);
+    const got = `${await told(() => read(value))} | ${await setting(tools.FILE_MAX_BYTES, value, 'maxBytes')}`;
+    if (got !== expected) wrong.push([written, expected, got]);
+  }
+  for (const [written, expected] of answers(SWITCH_PROBES)) {
+    const value = JSON.parse(written);
+    const got = `${await told(() => isExpression(value))} | ${await setting(tools.FILE_HIDDEN, value, 'hidden')}`;
+    if (got !== expected) wrong.push([written, expected, got]);
+  }
+  assert.deepEqual(wrong, [], 'an argument is what its row says; a setting is a number or a switch');
 });
 
 test('file.write creates, refuses an existing file, overwrites and appends', async () => {
@@ -469,19 +584,21 @@ test('a search walks the files its glob names', async () => {
     'a pattern that ends in a slash names folders, and a search reads files');
 });
 
-/** The folders a call reads, relative to a root: the directory reader is wrapped for the time of the call. */
+/** The folders a call reads, relative to a root: the directory readers are wrapped for the time of the call. */
 async function foldersRead(root, call) {
   const read = [];
-  const readdir = fsPromises.readdir;
-  fsPromises.readdir = (path, ...rest) => {
-    read.push(relative(root, String(path)) || '.');
-    return readdir(path, ...rest);
-  };
+  const readers = { opendir: fsPromises.opendir, readdir: fsPromises.readdir };
+  for (const [name, reader] of Object.entries(readers)) {
+    fsPromises[name] = (path, ...rest) => {
+      read.push(relative(root, String(path)) || '.');
+      return reader(path, ...rest);
+    };
+  }
   syncBuiltinESMExports();
   try {
     await call();
   } finally {
-    fsPromises.readdir = readdir;
+    Object.assign(fsPromises, readers);
     syncBuiltinESMExports();
   }
   return read.sort();
@@ -536,6 +653,168 @@ test('file.search counts lines by the line feed', async () => {
   assert.deepEqual(await found('needle'), [[3, 'needle']], 'a line ends at a line feed, and nowhere else');
   assert.deepEqual(await found('eleven'), [[2, 'eleven']]);
   assert.deepEqual(await found('four'), [[1, first]], 'the carriage return before a line feed ends the line');
+});
+
+/** The worker threads started during a call, in the order they were started: the class is wrapped for the time of the call. */
+async function workersOf(call) {
+  const started = [];
+  const Worker = workerThreads.Worker;
+  workerThreads.Worker = class extends Worker {
+    constructor(...args) {
+      super(...args);
+      started.push(this);
+    }
+  };
+  syncBuiltinESMExports();
+  try {
+    await call();
+  } finally {
+    workerThreads.Worker = Worker;
+    syncBuiltinESMExports();
+  }
+  return started;
+}
+
+test('a search by regular expression ends at its bound', async () => {
+  const root = workspace();
+  writeFileSync(join(root, 'long.txt'), `${'a'.repeat(40)}b\n`);
+  const { files } = await fileTools(root, { 'tools.file.search.timeout.ms': 400 });
+  let ticks = 0;
+  const ticking = setInterval(() => { ticks += 1; }, 10);
+  const began = performance.now();
+  let outcome;
+  const workers = await workersOf(async () => {
+    outcome = await refusal(files.search({}, { pattern: '(a+)+$', regex: true, glob: 'long.txt' }));
+  });
+  const took = performance.now() - began;
+  clearInterval(ticking);
+  assert.deepEqual(outcome, { status: 408, message: 'the search did not finish within 400 ms (tools.file.search.timeout.ms) - a simpler '
+    + 'regular expression, or a narrower path or glob, finishes sooner' });
+  assert.ok(took < 3000, 'the search ends at its bound, whatever the expression');
+  assert.ok(ticks >= 10, 'the host went on while the expression ran');
+  assert.deepEqual(workers.map((worker) => worker.threadId), [-1], 'the worker was ended and waited for: nothing is left running');
+});
+
+test('a search by regular expression runs outside the host and leaves nothing running', async () => {
+  const { files } = await fileTools(workspace());
+  const workers = await workersOf(async () => {
+    const found = await files.search({}, { pattern: String.raw`def \w+\(`, regex: true });
+    assert.deepEqual(found.matches.map((m) => [m.path, m.line]), [['src/app.py', 1], ['src/app.py', 5]]);
+    const cased = await files.search({}, { pattern: 'TODO|later', regex: true, case_sensitive: true, context: 1 });
+    assert.deepEqual(cased.matches.map((m) => [m.line, m.before, m.after]),
+      [[1, [], ['value = 1']], [3, ['value = 1'], ['TODO_COUNT = 2']], [4, ['# todo: later'], []]]);
+    const cut = await files.search({}, { pattern: 't.d.', regex: true, max_results: 2 });
+    assert.deepEqual([cut.matches.length, cut.truncated], [2, true]);
+    // An expression the engine reads and then cannot compile when it first runs it: 40,000 lookaheads
+    // need more registers than the engine has. That is a count, the same on every platform - how deep
+    // an expression may nest is the size of a stack, and differs from one platform to the next.
+    const tooLarge = '(?=a)'.repeat(40000);
+    assert.ok(new RegExp(tooLarge), 'the engine reads the expression: what it cannot do is compile it');
+    for (const body of [{ pattern: '(', regex: true }, { pattern: '(', regex: true, path: 'empty' },
+      { pattern: tooLarge, regex: true }, { pattern: tooLarge, regex: true, path: 'empty' }]) {
+      const got = await refusal(files.search({}, body));
+      assert.equal(got.status, 400, 'an expression that cannot be compiled is refused, files or none');
+      assert.ok(got.message.startsWith('pattern is not a valid regular expression ('), got.message.slice(0, 80));
+    }
+    assert.equal((await files.search({}, { pattern: 'todo' })).files_searched, 5);
+  });
+  assert.equal(workers.length, 7, 'a worker for each search by regular expression, none for a literal');
+  assert.deepEqual(workers.map((worker) => worker.threadId), Array(7).fill(-1), 'each worker was ended and waited for');
+});
+
+test('a literal is searched in the host, in a time bounded by the line', async () => {
+  const root = workspace();
+  writeFileSync(join(root, 'wide.txt'), `${'a'.repeat(300_000)}\nNeedle In The Hay\n`);
+  // a line of one letter, a line that repeats its own start, and a line with a character of two units
+  const repeated = `${'aab'.repeat(31)}aac`;
+  const said = `A Long Line of plain words, with one sign ${String.fromCodePoint(0x1f600)} in the middle of it, goes on past 64 units`;
+  writeFileSync(join(root, 'wider.txt'), `${'a'.repeat(600_000)}\n${repeated}\n${said}\n`);
+  const { files } = await fileTools(root);
+  const workers = await workersOf(async () => {
+    // literals that nearly match at every place of a line
+    for (const [pattern, glob] of [
+      [`${'a'.repeat(40_000)}b`, 'wide.txt'],
+      [`${'a'.repeat(150_000)}b${'a'.repeat(150_000)}`, 'wider.txt'],
+      [`ab${'a'.repeat(299_998)}`, 'wider.txt']
+    ]) {
+      const began = performance.now();
+      assert.deepEqual((await files.search({}, { pattern, glob })).matches, []);
+      assert.ok(performance.now() - began < 5000, 'a literal of any length costs the length of the line');
+    }
+    const found = await files.search({}, { pattern: 'needle in the HAY', glob: 'wide.txt' });
+    assert.deepEqual(found.matches.map((m) => [m.line, m.text]), [[2, 'Needle In The Hay']]);
+    assert.deepEqual((await files.search({}, { pattern: 'needle in the HAY', glob: 'wide.txt', case_sensitive: true })).matches, []);
+    // literals of 64 units and of more: the same answers on either side of that length
+    for (const [pattern, lines] of [
+      [repeated.slice(3), [2]],
+      [repeated.slice(3, 67), [2]],
+      [repeated.slice(3, 68), [2]],
+      [said.slice(2).toUpperCase(), [3]],
+      [`${said.slice(2)}!`, []]
+    ]) {
+      const long = await files.search({}, { pattern, glob: 'wider.txt' });
+      assert.deepEqual(long.matches.map((m) => m.line), lines, pattern);
+    }
+    const cased = { pattern: said.slice(2).toUpperCase(), glob: 'wider.txt', case_sensitive: true };
+    assert.deepEqual((await files.search({}, cased)).matches, []);
+  });
+  assert.deepEqual(workers, [], 'a literal needs no worker');
+});
+
+test('a byte-order mark is no part of a text', async () => {
+  const root = workspace();
+  const mark = Buffer.from([0xef, 0xbb, 0xbf]);
+  writeFileSync(join(root, 'bom.txt'), Buffer.concat([mark, Buffer.from('# title\nbody\n')]));
+  writeFileSync(join(root, 'bom.html'), Buffer.concat([mark, Buffer.from('<html><body><p>hello</p></body></html>')]));
+  writeFileSync(join(root, 'two.txt'), Buffer.concat([mark, mark, Buffer.from('x\n')]));
+  const { files } = await fileTools(root);
+  assert.deepEqual(await files.read({}, { path: 'bom.txt' }), { path: 'bom.txt', bytes: 16, text: '# title\nbody\n', truncated: false });
+  assert.equal((await files.read({}, { path: 'bom.txt', max_bytes: 4 })).text, '#');
+  assert.equal((await files.read({}, { path: 'bom.txt', max_bytes: 2 })).text, '');
+  assert.equal((await files.read({}, { path: 'two.txt' })).text, '\ufeffx\n', 'the mark at the start, once');
+  const first = (await files.search({}, { pattern: '^#', regex: true, glob: 'bom.txt' })).matches;
+  assert.deepEqual(first.map((m) => [m.line, m.text]), [[1, '# title']]);
+  assert.equal((await files.search({}, { pattern: 'title', glob: 'bom.txt' })).matches[0].text, '# title');
+  assert.equal((await files.extract({}, { path: 'bom.txt' })).text, '--- page 1 ---\n# title\nbody');
+  assert.equal((await files.extract({}, { path: 'bom.html' })).text, '--- page 1 ---\nhello');
+  for (const [charset, data, text] of [
+    [undefined, Buffer.concat([mark, Buffer.from('User-agent: *\n')]), 'User-agent: *\n'],
+    ['utf-8', Buffer.concat([mark, Buffer.from('hi')]), 'hi'],
+    ['utf-16le', Buffer.from([0xff, 0xfe, 0x68, 0x00, 0x69, 0x00]), 'hi'],
+    ['iso-8859-1', Buffer.concat([mark, Buffer.from('hi')]), '\u00ef\u00bb\u00bfhi']
+  ]) {
+    assert.equal(tools.decodeBody({ url: 'http://h/x', status: 200, contentType: 'text/plain', charset, data, truncated: false }), text, charset);
+  }
+});
+
+test('a walk looks at the scan limit and says that it was cut', async () => {
+  const files = await globFiles();
+  try {
+    tools.setScanLimit(5);
+    let cut;
+    const read = await foldersRead(files.root, async () => { cut = await files.list({}, { glob: '**/nothing-is-named-so' }); });
+    assert.deepEqual(cut, { entries: [], truncated: true }, 'the walk stopped, and the result says so');
+    assert.deepEqual(read, ['.'], 'five entries of the root were looked at, and no folder beneath it');
+    const listed = await files.list({}, {});
+    assert.equal(listed.truncated, true);
+    assert.ok(listed.entries.length <= 5);
+    const searched = await files.search({}, { pattern: 'leaf', glob: '**/leaf.*' });
+    assert.equal(searched.truncated, true);
+    assert.ok(searched.files_searched <= 5);
+    // a folder of two entries: the walk is cut only when an entry is left
+    tools.setScanLimit(2);
+    for (const body of [{ path: 'src/pkg/deep' }, { path: 'src/pkg/deep', glob: '*' }]) {
+      const whole = await files.list({}, body);
+      assert.deepEqual([whole.entries.map((e) => e.path), whole.truncated], [['src/pkg/deep/leaf.py', 'src/pkg/deep/leaf.txt'], false], JSON.stringify(body));
+    }
+    tools.setScanLimit(1);
+    for (const body of [{ path: 'src/pkg/deep' }, { path: 'src/pkg/deep', glob: '*' }]) {
+      const part = await files.list({}, body);
+      assert.deepEqual([part.entries.length, part.truncated], [1, true], JSON.stringify(body));
+    }
+  } finally {
+    tools.setScanLimit(tools.SCAN_LIMIT);
+  }
 });
 
 // --- HTML to text --------------------------------------------------------------------------------
@@ -616,6 +895,67 @@ test('an address that cannot be read stays as written', () => {
   assert.deepEqual(links, ['http://[bad', '//[bad/x', 'http://h:port/x', 'https://h/ok']);
 });
 
+// The probes of a link. The Python twin's test file carries the same text, line for line.
+const LINK_PROBES = String.raw`
+# a link as a page at http://h/dir/page?q=1 writes it - \uXXXX for a character that cannot stand in a line - and
+# the address it names, a dash for a target that is no link to follow
+# a reference is read at the page's address: from its scheme, its host, its folder or itself
+/docs/a => http://h/docs/a
+b => http://h/dir/b
+./b => http://h/dir/b
+../b => http://h/b
+../../b => http://h/b
+b/../c/./d/ => http://h/dir/c/d/
+?x=2 => http://h/dir/page?x=2
+b?x=2#top => http://h/dir/b?x=2#top
+//other.example/x => http://other.example/x
+//OTHER.example:80/x => http://other.example/x
+https://h/x => https://h/x
+HTTP://H:80/x/../y#frag => http://h/y#frag
+http://h./x => http://h./x
+http:x => http://h/dir/x
+http:/x => http://h/x
+https:x => https:x
+# what a browser strips is gone before the scheme is read
+\u0020/docs/a\u0020 => http://h/docs/a
+\u0009/docs/a\u000a => http://h/docs/a
+/do\u0009cs/\u000aa => http://h/docs/a
+\u0020javascript:run() => -
+\u0009JavaScript:run() => -
+java\u000ascript:run() => -
+\u0020mailto:x@example.com => -
+\u0020Tel:+1 => -
+\u0020#top => -
+\u0020\u0009 => -
+\u00a0/docs/a => http://h/dir/%C2%A0/docs/a
+# a backslash is no slash: it is a character a URI does not carry as it is
+\\other.example\x => http://h/dir/%5C%5Cother.example%5Cx
+/a\b?c\d => http://h/a%5Cb?c%5Cd
+# the form of the path and the query
+/a b?c d => http://h/a%20b?c%20d
+/café => http://h/caf%C3%A9
+/%41%2f => http://h/A%2F
+# no web address: the target stays as it is written
+ftp://h/x => ftp://h/x
+x:y => x:y
+data:text/plain,hi => data:text/plain,hi
+http://[bad => http://[bad
+http://h:port/x => http://h:port/x
+http://0177.0.0.1/ => http://0177.0.0.1/
+//h:99999/x => //h:99999/x
+`;
+
+test('a link is read as a browser reads it', () => {
+  const wrong = [];
+  for (const [written, expected] of answers(LINK_PROBES)) {
+    const { text, links } = tools.htmlToText(`<p><a href="${decoded(written)}">x</a></p>`, 'http://h/dir/page?q=1', { markdown: true });
+    const got = text === 'x' ? '-' : text.slice(4, -1);
+    const followed = got === '-' ? [] : [got.split('#', 1)[0]];
+    if (got !== expected || JSON.stringify(links) !== JSON.stringify(followed)) wrong.push([written, expected, got, links]);
+  }
+  assert.deepEqual(wrong, [], 'a link names one address in both packs, written in one form');
+});
+
 // --- the web sandbox without a network -----------------------------------------------------------
 
 test('host rules are parsed with scheme and port', () => {
@@ -650,6 +990,53 @@ test('an allowlist entry that starts with a class is a pattern', () => {
     assert.deepEqual(refusalSync(() => sandbox.checkUrl(url)),
       { status: 400, message: `${host} is not one of the sites this agent may reach (${tools.WEB_ALLOW})` });
   }
+});
+
+// The probes of an allowlist entry. The Python twin's test file carries the same text.
+const ENTRY_PROBES = String.raw`
+# an entry of tools.web.allow - \uXXXX for a character that cannot stand in a line - and the rule it is: its
+# pattern, its scheme and its port, a dash for none; or why the boot stops
+host:8443 => host https 8443
+host:080 => host https 80
+host:65535 => host https 65535
+http://host:8 => host http 8
+[::1]:8080 => ::1 https 8080
+# an address is written in its one form, as a URL's host is
+[0:0:0:0:0:0:0:1]:8080 => ::1 https 8080
+[::FFFF:127.0.0.1] => ::ffff:7f00:1 https -
+0:0:0:0:0:0:0:1 => ::1 https -
+[127.0.0.1] => 127.0.0.1 https -
+# a port is the digits 0 to 9, from 1 to 65535
+host:+8 => tools.web.allow: host:+8 - the port must be a number
+host:-8 => tools.web.allow: host:-8 - the port must be a number
+host: 8 => tools.web.allow: host: 8 - the port must be a number
+host:1_0 => tools.web.allow: host:1_0 - the port must be a number
+host:8.0 => tools.web.allow: host:8.0 - the port must be a number
+host:0x50 => tools.web.allow: host:0x50 - the port must be a number
+host:\u0668\u0660 => tools.web.allow: host:\u0668\u0660 - the port must be a number
+host:\uff18\uff10 => tools.web.allow: host:\uff18\uff10 - the port must be a number
+host:\u00b2 => tools.web.allow: host:\u00b2 - the port must be a number
+host: => tools.web.allow: host: - the port must be a number
+[::1]:+8 => tools.web.allow: [::1]:+8 - the port must be a number
+host:0 => tools.web.allow: host:0 - the port must be between 1 and 65535
+host:65536 => tools.web.allow: host:65536 - the port must be between 1 and 65535
+host:99999999999999999999999999 => tools.web.allow: host:99999999999999999999999999 - the port must be between 1 and 65535
+`;
+
+test('an allowlist entry names its port in the digits 0 to 9', () => {
+  const wrong = [];
+  for (const [written, expected] of answers(ENTRY_PROBES)) {
+    let got;
+    try {
+      const rule = tools.parseHostRules([decoded(written)])[0];
+      got = `${rule.pattern} ${rule.scheme} ${rule.port ?? '-'}`;
+    } catch (e) {
+      if (!(e instanceof tools.ToolsError)) throw e;
+      got = e.message;
+    }
+    if (got !== decoded(expected)) wrong.push([written, expected, got]);
+  }
+  assert.deepEqual(wrong, [], 'a port is ASCII digits from 1 to 65535, an address is in its one form');
 });
 
 test('an exclamation mark negates a class only when it is first', () => {
@@ -1023,6 +1410,134 @@ test('a literal host is classified by the address it names', async () => {
   assert.deepEqual(wrong, [], 'the spelling of a literal never changes the kind of its address');
 });
 
+// The probes of the tools' own reader of a URL. The Python twin's test file carries the same
+// text, line for line.
+const URL_READ_PROBES = String.raw`
+# a URL - \uXXXX for a character that cannot stand in a line - and the one form the tools read it in, or the
+# refusal; every host is listed, over http too
+# the scheme and the host in lower case, the scheme's own port left out, an empty path a slash
+https://docs.example.com/a/b?x=1#frag => https://docs.example.com/a/b?x=1
+https://DOCS.example.com => https://docs.example.com/
+HtTpS://Docs.Example.Com:443/x => https://docs.example.com/x
+http://docs.example.com:80/x => http://docs.example.com/x
+https://docs.example.com:80/x => https://docs.example.com:80/x
+https://docs.example.com:0443/x => https://docs.example.com/x
+https://docs.example.com:/x => https://docs.example.com/x
+https://docs.example.com:65535/x => https://docs.example.com:65535/x
+https://docs.example.com?x=1 => https://docs.example.com/?x=1
+https://docs.example.com#frag => https://docs.example.com/
+https://docs.example.com/p? => https://docs.example.com/p
+https://docs.example.com/p?x=1?y=2 => https://docs.example.com/p?x=1?y=2
+http://a_b.example/ => http://a_b.example/
+http://A.B./x => http://a.b./x
+http://xn--bcher-kva.example/ => http://xn--bcher-kva.example/
+# what a browser strips: the controls and the space at the ends, every tab and line break inside; and the white
+# space both packs take, around the argument
+\u0020https://docs.example.com/x\u0020 => https://docs.example.com/x
+\u0009https://docs.example.com/x\u000a => https://docs.example.com/x
+\u0000https://docs.example.com/x\u001f => https://docs.example.com/x
+ht\u0009tps://docs.exa\u000ample.com/x\u000d => https://docs.example.com/x
+\u00a0https://docs.example.com/x\u3000 => https://docs.example.com/x
+\ufeffhttps://docs.example.com/x => 400 url must start with https:// (or http:// for a host listed with it)
+https://docs.example.com/x\u0085 => https://docs.example.com/x%C2%85
+# a backslash is no slash: it is a character a URI does not carry as it is
+https:\\docs.example.com\x => 400 url must start with https:// (or http:// for a host listed with it)
+https://docs.example.com\x/ => 400 url has an invalid host (a name is written in letters, digits, hyphens, dots and underscores)
+https://docs.example.com/a\b?c\d => https://docs.example.com/a%5Cb?c%5Cd
+# no web address: another scheme, or no two slashes after it
+ftp://docs.example.com/ => 400 url must start with https:// (or http:// for a host listed with it)
+docs.example.com/page => 400 url must start with https:// (or http:// for a host listed with it)
+//docs.example.com/x => 400 url must start with https:// (or http:// for a host listed with it)
+https:/docs.example.com/x => 400 url must start with https:// (or http:// for a host listed with it)
+https:docs.example.com => 400 url must start with https:// (or http:// for a host listed with it)
+# credentials, a host, a port
+https://user@docs.example.com/ => 400 url must not carry credentials
+https://user:pw@docs.example.com/ => 400 url must not carry credentials
+https://@docs.example.com/ => 400 url must not carry credentials
+https://docs.example.com/@x?y=@ => https://docs.example.com/@x?y=@
+https:///path => 400 url has no host
+https:// => 400 url has no host
+https://:443/ => 400 url has no host
+https://./ => 400 url has no host
+https://docs.example.com:0/x => 400 url has an invalid port
+https://docs.example.com:65536/x => 400 url has an invalid port
+https://docs.example.com:x/ => 400 url has an invalid port
+https://docs.example.com:+8/ => 400 url has an invalid port
+https://docs.example.com:8_0/ => 400 url has an invalid port
+https://docs.example.com:\u0668/ => 400 url has an invalid port
+https://docs.example.com:8:9/ => 400 url has an invalid port
+http://[::1]:x/ => 400 url has an invalid port
+# a name is letters, digits, hyphens, dots and underscores
+http://b\u00fccher.example/ => 400 url has an invalid host (a name is written in letters, digits, hyphens, dots and underscores)
+http://ex%61mple.com/ => 400 url has an invalid host (a name is written in letters, digits, hyphens, dots and underscores)
+http://exa mple.com/ => 400 url has an invalid host (a name is written in letters, digits, hyphens, dots and underscores)
+http://a!b.example/ => 400 url has an invalid host (a name is written in letters, digits, hyphens, dots and underscores)
+http://\u212a.example/ => 400 url has an invalid host (a name is written in letters, digits, hyphens, dots and underscores)
+http://\uff11\uff12\uff17.\uff10.\uff10.\uff11/ => 400 url has an invalid host (a name is written in letters, digits, hyphens, dots and underscores)
+# a host whose last label spells a number is an address, written in dotted decimal and no other way
+http://1.2.3.4/ => http://1.2.3.4/
+http://1.2.3.4./ => http://1.2.3.4/
+http://0.0.0.0/ => http://0.0.0.0/
+http://255.255.255.255:8080/ => http://255.255.255.255:8080/
+http://0177.0.0.1/ => 400 0177.0.0.1 is not an address in dotted decimal (four numbers from 0 to 255, without leading zeros)
+http://2130706433/ => 400 2130706433 is not an address in dotted decimal (four numbers from 0 to 255, without leading zeros)
+http://0x7f.1/ => 400 0x7f.1 is not an address in dotted decimal (four numbers from 0 to 255, without leading zeros)
+http://0X7F000001/ => 400 0X7F000001 is not an address in dotted decimal (four numbers from 0 to 255, without leading zeros)
+http://127.1/ => 400 127.1 is not an address in dotted decimal (four numbers from 0 to 255, without leading zeros)
+http://127.000.000.001/ => 400 127.000.000.001 is not an address in dotted decimal (four numbers from 0 to 255, without leading zeros)
+http://1.2.3.256/ => 400 1.2.3.256 is not an address in dotted decimal (four numbers from 0 to 255, without leading zeros)
+http://1.2.3.4.5/ => 400 1.2.3.4.5 is not an address in dotted decimal (four numbers from 0 to 255, without leading zeros)
+http://foo.1/ => 400 foo.1 is not an address in dotted decimal (four numbers from 0 to 255, without leading zeros)
+http://0x/ => 400 0x is not an address in dotted decimal (four numbers from 0 to 255, without leading zeros)
+http://1e3/ => http://1e3/
+http://1.2.3.4x/ => http://1.2.3.4x/
+# an IPv6 address stands in brackets, without a zone, and is written in its one short form
+http://[::1]:8080/a => http://[::1]:8080/a
+http://[0:0:0:0:0:0:0:1]/ => http://[::1]/
+http://[::FFFF:127.0.0.1]/ => http://[::ffff:7f00:1]/
+http://[2001:DB8:0:0:1:0:0:1]/ => http://[2001:db8::1:0:0:1]/
+http://[1:0:0:2:0:0:0:3]:80/ => http://[1:0:0:2::3]/
+http://[fe80::1%25eth0]/ => 400 url must start with https:// (or http:// for a host listed with it)
+http://[fe80::1%eth0]/ => 400 url must start with https:// (or http:// for a host listed with it)
+http://[127.0.0.1]/ => 400 url must start with https:// (or http:// for a host listed with it)
+http://[::1]x/ => 400 url must start with https:// (or http:// for a host listed with it)
+http://[bad/ => 400 url must start with https:// (or http:// for a host listed with it)
+# the path and the query: what a URI does not carry as it is becomes its bytes percent-encoded, an escape keeps
+# its digits in upper case or becomes the letter, digit, hyphen, dot, underscore or tilde it stands for, and the
+# path loses its . and .. segments
+https://docs.example.com/a b?c d => https://docs.example.com/a%20b?c%20d
+https://docs.example.com/café?é => https://docs.example.com/caf%C3%A9?%C3%A9
+https://docs.example.com/😀 => https://docs.example.com/%F0%9F%98%80
+https://docs.example.com/<x>{y}|z^\u0060" => https://docs.example.com/%3Cx%3E%7By%7D%7Cz%5E%60%22
+https://docs.example.com/a;b=c,d/(x)!$&'*+@:[] => https://docs.example.com/a;b=c,d/(x)!$&'*+@:[]
+https://docs.example.com/%41%7e%2f%3a%c3%a9 => https://docs.example.com/A~%2F%3A%C3%A9
+https://docs.example.com/a%zzb%?% => https://docs.example.com/a%25zzb%25?%25
+https://docs.example.com/a/../b => https://docs.example.com/b
+https://docs.example.com/a/./b/ => https://docs.example.com/a/b/
+https://docs.example.com/a/%2e%2E/b => https://docs.example.com/b
+https://docs.example.com/a/b/.. => https://docs.example.com/a/
+https://docs.example.com/a/b/. => https://docs.example.com/a/b/
+https://docs.example.com/../../x => https://docs.example.com/x
+https://docs.example.com/a//b/.../c => https://docs.example.com/a//b/.../c
+https://docs.example.com/p?a/../b => https://docs.example.com/p?a/../b
+`;
+
+test('a url is read by one rule in both packs', () => {
+  const sandbox = new tools.WebSandbox({ rules: tools.parseHostRules(['http://*']) });
+  const wrong = [];
+  for (const [written, expected] of answers(URL_READ_PROBES)) {
+    let got;
+    try {
+      got = sandbox.checkUrl(decoded(written)).url;
+    } catch (e) {
+      if (!(e instanceof AppException)) throw e;
+      got = `${e.status} ${e.message}`;
+    }
+    if (got !== expected) wrong.push([written, expected, got]);
+  }
+  assert.deepEqual(wrong, [], 'a URL has one form, and what is no URL is refused by the same words');
+});
+
 test('pin refuses private addresses unless allowed', async () => {
   const lookup = async (host) => (host === 'no-such-host.invalid' ? Promise.reject(new Error('ENOTFOUND')) : [{ address: '127.0.0.1', family: 4 }]);
   const closed = new tools.WebSandbox({ rules: tools.parseHostRules(['http://127.0.0.1', 'http://169.254.169.254', 'localhost']), lookup });
@@ -1053,6 +1568,205 @@ test('robots.txt rules: the longest match wins, Allow over Disallow on a tie', (
   assert.equal(ours.canFetch('/docs'), true, 'our own group wins over *');
 });
 
+// The probes of the robots.txt reader. The Python twin's test file carries the same text.
+const ROBOTS_PROBES = String.raw`
+# robots.txt files - each line of one after a bar, \r for a carriage return and \t for a tab - and under
+# each file the paths a crawl asks about, with the answer
+# the longest pattern that matches decides, and an Allow wins a tie
+| User-agent: *
+| Disallow: /private/
+| Allow: /private/public
+| Disallow: /tie
+| Allow: /tie
+/docs/a allowed
+/private/secret refused
+/private/public/page allowed
+/private allowed
+/tie/x allowed
+/robots.txt allowed
+# the groups that name the tools' token, in any letter case and with a version, are one group, and no other counts
+| User-agent: mercurycomposable
+| Disallow: /only-us
+|
+| User-agent: *
+| Disallow: /
+|
+| User-agent: MERCURYCOMPOSABLE/1.0
+| Disallow: /also-us
+/only-us/x refused
+/also-us refused
+/docs allowed
+# a group named by a part of the token is another agent's; the groups for * are one group
+| User-agent: mercury
+| Disallow: /
+| User-agent: e
+| Disallow: /
+| User-agent: *
+| Disallow: /a
+| User-agent: *
+| Disallow: /b
+/a refused
+/b/x refused
+/c allowed
+# the tools' own group decides even when it says nothing
+| User-agent: MercuryComposable
+| Disallow:
+| User-agent: *
+| Disallow: /
+/anything allowed
+# a star is any run of characters, a $ at the end of a pattern is the end of the path, and any other $ is itself
+| User-agent: *
+| Disallow: /*.pdf$
+| Disallow: /a*b
+| Disallow: /img/*/raw
+| Allow: /img/*/raw/ok$
+| Disallow: /end$
+| Disallow: /dollar$x
+/x.pdf refused
+/x.pdf?download allowed
+/dir/x.pdf refused
+/aXXb/more refused
+/ab refused
+/a allowed
+/img/1/raw/x refused
+/img/1/2/raw refused
+/img/1/raw/ok allowed
+/img/1/raw/ok/more refused
+/end refused
+/end/ allowed
+/ended allowed
+/dollar$x/y refused
+# a pattern is matched against the path and the query, both in the form the tools give an address
+| User-agent: *
+| Disallow: /p?x=1
+| Disallow: /*?print=
+| Disallow: /caf%C3%A9
+| Disallow: /a%2fb
+| Disallow: /%7Euser
+| Disallow: /sp ace
+/p?x=1 refused
+/p?x=12 refused
+/p?y=1 allowed
+/doc?print=1 refused
+/doc allowed
+/café refused
+/caf%c3%a9/x refused
+/a%2Fb refused
+/a/b allowed
+/~user/x refused
+/%7euser refused
+/sp%20ace refused
+# a comment runs from a # to the end of its line; a line ends at a carriage return too; a field is read in any
+# letter case, with spaces and tabs around it; a line without a colon, another record and a rule before any
+# user-agent line count for nothing
+| # a comment
+| Disallow: /before-any-agent
+| USER-AGENT : * # everyone
+| \tdisallow\t:\t/tab # and a comment
+| Crawl-delay: 10
+| Sitemap: https://h/sitemap.xml
+| Disallow /no-colon
+| DISALLOW: /upper\rDisallow: /cr
+| Allow: /upper/ok#fragment
+/before-any-agent allowed
+/tab/x refused
+/no-colon allowed
+/upper/x refused
+/cr refused
+/upper/ok allowed
+# only an Allow or a Disallow line ends the run of user-agent lines that starts a group
+| User-agent: other
+| Crawl-delay: 5
+| User-agent: *
+| Disallow: /shared
+| User-agent: third
+| Disallow: /third
+/shared refused
+/third allowed
+# a file without a group allows, and so does an empty one
+| Disallow: /
+/anything allowed
+|
+/anything allowed
+# a pattern is matched from the start of the path, whatever it starts with
+| User-agent: *
+| Disallow: *.gif$
+| Disallow: private
+/x.gif refused
+/private allowed
+# a rule of many stars is matched item by item
+| User-agent: *
+| Disallow: /*a*a*a*a*b
+/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa allowed
+/aaaab refused
+`;
+
+/** The files of a block of robots probes, each with the paths asked about and the answers. */
+function robotsFiles(block) {
+  const files = [];
+  for (const line of block.split('\n')) {
+    if (!line || line.startsWith('#')) continue;
+    if (!line.startsWith('|')) {
+      files.at(-1).asked.push(line.split(' '));
+      continue;
+    }
+    if (!files.length || files.at(-1).asked.length) files.push({ lines: [], asked: [] });
+    files.at(-1).lines.push(line.slice(2).replaceAll(String.raw`\r`, '\r').replaceAll(String.raw`\t`, '\t'));
+  }
+  return files.map(({ lines, asked }) => [`${lines.join('\n')}\n`, asked]);
+}
+
+test('robots.txt is read by RFC 9309 in both packs', () => {
+  const wrong = [];
+  for (const [text, asked] of robotsFiles(ROBOTS_PROBES)) {
+    const robots = tools.parseRobots(text);
+    for (const [path, answer] of asked) {
+      const got = robots.canFetch(path) ? 'allowed' : 'refused';
+      if (got !== answer) wrong.push([text, path, answer, got]);
+    }
+  }
+  assert.deepEqual(wrong, [], "the longest pattern that matches decides, in the tools' group or in *");
+});
+
+test('a robots rule of many stars is answered in bounded time', () => {
+  const began = performance.now();
+  for (const stars of [4, 5, 12]) {
+    const robots = tools.parseRobots(`User-agent: *\nDisallow: /${'*a'.repeat(stars)}*b\n`);
+    assert.equal(robots.canFetch(`/${'a'.repeat(200)}`), true);
+    assert.equal(robots.canFetch(`/${'a'.repeat(5000)}`), true);
+    assert.equal(robots.canFetch(`/${'a'.repeat(5000)}b`), false);
+  }
+  const many = tools.parseRobots(`User-agent: *\n${'Disallow: /*a*a*a*a*b\n'.repeat(2000)}`);
+  assert.equal(many.canFetch(`/${'a'.repeat(200)}`), true);
+  assert.ok(performance.now() - began < 5000, "the time is bounded by the rule's length times the path's, however many stars");
+});
+
+// A rule is matched part by part between its stars, so its time is its length plus the path's.
+// Matched item by item, half a megabyte of such rules took seconds a question, on the event loop.
+test('a robots txt of long rules is answered in a time bounded by its length', () => {
+  const rule = `Disallow: /*${'a'.repeat(1000)}b`;
+  const robots = tools.parseRobots(`User-agent: *\n${Array(490).fill(rule).join('\n')}\n`);
+  const tiny = tools.parseRobots(`User-agent: *\n${'Disallow: *z\n'.repeat(40000)}`);
+  const began = performance.now();
+  assert.equal(robots.canFetch(`/${'a'.repeat(2000)}`), true);
+  assert.equal(robots.canFetch(`/${'a'.repeat(2000)}b`), false);
+  assert.equal(tiny.canFetch(`/${'a'.repeat(8000)}`), true);
+  assert.ok(performance.now() - began < 2000, "the time is bounded by the file's length and the path's");
+});
+
+// An address has a longest length, counted in its one form: a page may write a link of any length,
+// and every link is asked of a robots.txt and of a server.
+test('an address longer than the bound is refused', () => {
+  const atTheBound = `https://docs.example.com/${'a'.repeat(tools.MAX_URL_LENGTH - 25)}`;
+  assert.equal(tools.readUrl(atTheBound).href.length, tools.MAX_URL_LENGTH);
+  for (const text of [`${atTheBound}a`, `${atTheBound}?q`, `${atTheBound}#f`]) {
+    assert.deepEqual(refusalSync(() => tools.readUrl(text)), { status: 400, message: 'url is longer than 8192 characters' });
+  }
+  // a link that long names no address the tools take: it stays as it is written
+  const link = `/${'a'.repeat(tools.MAX_URL_LENGTH)}`;
+  assert.equal(tools.resolveUrl('https://docs.example.com/', link), link);
+});
+
 // --- the fixture site ----------------------------------------------------------------------------
 
 const SITE_PAGES = {
@@ -1066,8 +1780,20 @@ const SITE_PAGES = {
   '/private/secret': ['Secret', '<p>Robots keep out.</p>'],
   '/detour': ['Detour', '<p>See <a href="/redirect-mapped">the copy</a> and <a href="/docs/c">C</a>.</p>'],
   '/tangle': ['Tangle', '<p><a href="http://[bad">one</a>, <a href="http://127.0.0.1:port/x">two</a>, '
-    + '<a href="/redirect-unreadable">three</a>, <a href="/docs/c">C</a>.</p>']
+    + '<a href="/redirect-unreadable">three</a>, <a href="/docs/c">C</a>.</p>'],
+  '/wild': ['Wild', '<p><a href="/wild/a.tmp">one</a>, <a href="/wild/b?print=1">two</a>, '
+    + '<a href="/wild/b?view=1">three</a>, <a href="/wild/c.tmp?x">four</a>.</p>'],
+  '/wild/a.tmp': ['Tmp', '<p>A file to leave alone.</p>'],
+  '/wild/b': ['B', '<p>A page, printed or viewed.</p>'],
+  '/wild/c.tmp': ['C', '<p>A file with a query.</p>']
 };
+// the fixture site's robots.txt: what a test puts here is served until the test puts it back
+const SITE_ROBOTS = { text: 'User-agent: *\nDisallow: /private/\n' };
+// one page under many spellings, as the fixture site links it from /same on its own port
+const SAME_PAGE = '<p><a href="http://FIXTURE.test:PORT/docs/c">one</a> '
+  + '<a href="HTTP://fixture.test:PORT/docs/./c">two</a> <a href="/docs/%63">three</a> '
+  + '<a href="/docs/c#part">four</a> <a href="/docs/c?">five</a> <a href="/x/../docs/c">six</a> '
+  + '<a href="//fixture.TEST:PORT/docs/c">seven</a></p>';
 const page = (title, body) => `<!DOCTYPE html><html><head><title>${title}</title></head><body>${body}</body></html>`;
 
 let site;
@@ -1080,8 +1806,11 @@ before(async () => {
       response.end(body);
     };
     if (SITE_PAGES[url.pathname]) return send(200, 'text/html; charset=utf-8', page(...SITE_PAGES[url.pathname]));
+    // the path and the query exactly as the request named them
+    if (url.pathname.startsWith('/echo/')) return send(200, 'text/plain', request.url);
     switch (url.pathname) {
-      case '/robots.txt': return send(200, 'text/plain', 'User-agent: *\nDisallow: /private/\n');
+      case '/robots.txt': return send(200, 'text/plain', SITE_ROBOTS.text);
+      case '/same': return send(200, 'text/html; charset=utf-8', page('Same', SAME_PAGE.replaceAll('PORT', String(server.address().port))));
       case '/plain.txt': return send(200, 'text/plain; charset=utf-8', 'plain text body\n');
       case '/data.json': return send(200, 'application/json', JSON.stringify({ a: 1 }));
       case '/image.png': return send(200, 'image/png', Buffer.concat([Buffer.from('\x89PNG\r\n\x1a\n', 'latin1'), Buffer.alloc(64)]));
@@ -1295,6 +2024,44 @@ test('an address that cannot be read fails no fetch and no crawl', async () => {
   assert.equal(reply.visited, 2);
 });
 
+test('a crawl asks robots.txt about the path and the query', async () => {
+  const { web } = webTools();
+  const served = SITE_ROBOTS.text;
+  SITE_ROBOTS.text = 'User-agent: *\nDisallow: /private/\nDisallow: /wild/*.tmp$\nDisallow: /*?print=\n\n'
+    + 'User-agent: mercury\nDisallow: /wild/\n';
+  try {
+    const reply = await web.webCrawl({}, { url: `${site}/wild` });
+    assert.deepEqual(reply.pages.map((p) => p.url), [`${site}/wild`, `${site}/wild/b?view=1`, `${site}/wild/c.tmp?x`],
+      "a star, a $ and a query are obeyed, and a group for another agent is not the tools'");
+    assert.equal(reply.visited, 3);
+  } finally {
+    SITE_ROBOTS.text = served;
+  }
+});
+
+test('a crawl knows a site and a page by one form', async () => {
+  const sandbox = new tools.WebSandbox({ rules: tools.parseHostRules(['http://*']), allowPrivate: true, timeoutMs: 500, crawlDelayMs: 0,
+    lookup: async () => [{ address: '127.0.0.1', family: 4 }] });
+  const web = tools.createWebTools(sandbox, { log: ledger() });
+  const port = server.address().port;
+  const reply = await web.webCrawl({}, { url: `HTTP://Fixture.TEST:${port}/same` });
+  assert.deepEqual(reply.pages.map((p) => p.url), [`http://fixture.test:${port}/same`, `http://fixture.test:${port}/docs/c`]);
+  assert.equal(reply.visited, 2, 'a page is fetched once, however its links spell it');
+});
+
+test('a request names the path and the query as they were checked', async () => {
+  const { web } = webTools();
+  for (const [written, asked] of [
+    ['/echo/a%3Ab%2fc?q=%27x%27&r=%3d', '/echo/a%3Ab%2Fc?q=%27x%27&r=%3D'],
+    ['/echo/x/../y/%2e%2e/z a?b c#d', '/echo/z%20a?b%20c'],
+    ["/echo/(a);b=c,d~e!$'*+@:[]", "/echo/(a);b=c,d~e!$'*+@:[]"],
+    ['/echo/café/%7Euser?é', '/echo/caf%C3%A9/~user?%C3%A9']
+  ]) {
+    const reply = await web.webFetch({}, { url: `${site}${written}` });
+    assert.deepEqual([reply.url, reply.text], [`${site}${asked}`, asked], written);
+  }
+});
+
 // --- the clock -----------------------------------------------------------------------------------
 
 test('time.now in UTC and in a zone', async () => {
@@ -1426,6 +2193,19 @@ test('planIngest refuses by rule', () => {
     assert.equal(got.status, 400);
     includes(got.message, message);
   }
+});
+
+test('a property named __proto__ is kept like any other', () => {
+  const args = JSON.parse('{"nodes": [{"key": "k", "label": "L", "properties": {"__proto__": 1, "ok": 2}},'
+    + ' {"key": "m", "label": "L", "properties": {"__proto__": ["a"], "constructor": "c"}}],'
+    + ' "relationships": [{"from": "k", "to": "m", "type": "T", "properties": {"__proto__": true}}]}');
+  const plan = tools.planIngest(args, { maxNodes: 5 });
+  assert.deepEqual(plan.nodes.get('L').map((row) => Object.entries(row.properties)),
+    [[['__proto__', 1], ['ok', 2]], [['__proto__', ['a']], ['constructor', 'c']]]);
+  assert.deepEqual(Object.entries(plan.relationships.get('T')[0].properties), [['__proto__', true]]);
+  const nested = JSON.parse('{"nodes": [{"key": "k", "label": "L", "properties": {"__proto__": {"a": 1}}}]}');
+  assert.deepEqual(refusalSync(() => tools.planIngest(nested, { maxNodes: 5 })),
+    { status: 400, message: 'nodes[0].properties.__proto__ must be a scalar or a list of scalars' });
 });
 
 // --- the knowledge graph: the tools over a fake backend ----------------------------------------
@@ -1765,8 +2545,13 @@ test('pages are numbers in the digits 0 to 9', () => {
   }
   assert.deepEqual(tools.pageRange(' 2 ', 12), [2]);
   assert.deepEqual(tools.pageRange('00002, 1-3', 12), [2, 1, 3]);
-  assert.deepEqual(tools.pageRange('9'.repeat(5000), 12), [], 'a page beyond the document selects nothing');
-  assert.deepEqual(tools.pageRange(`2-${'9'.repeat(5000)}`, 3), [2, 3]);
+  assert.deepEqual(tools.pageRange('\u00a02\u3000,\u20283', 12), [2, 3], 'white space both packs take');
+  assert.deepEqual(tools.pageRange('9007199254740991', 12), [], 'a page beyond the document selects nothing');
+  assert.deepEqual(tools.pageRange('2-9007199254740991', 3), [2, 3]);
+  for (const spec of ['9007199254740992', '9007199254740993-9007199254740992', '2-9007199254740992', '9'.repeat(5000), `2-${'9'.repeat(5000)}`,
+    '\u00852', '\ufeff2', '2\u001f']) {
+    assert.deepEqual(refusalSync(() => tools.pageRange(spec, 12)), { status: 400, message: 'pages must be page numbers and ranges such as 1-3,7' }, spec.slice(0, 20));
+  }
 });
 
 // --- the boot: what registers, the health route, describe ---------------------------------------
@@ -1812,6 +2597,33 @@ test('a bad sandbox stops the boot by name', async () => {
   const { instance: noDriver, log: noDriverLog } = app({ [tools.GRAPH_URI]: 'bolt://graph.example:7687' }, { driver: false });
   await assert.rejects(noDriver.boot(), tools.ToolsError);
   includes(noDriverLog.text(), 'the Bolt driver is not installed - npm install --save-dev neo4j-driver');
+});
+
+test('a setting that is no number and no switch stops the boot by name', async () => {
+  const root = { [tools.FILE_ROOT]: workspace() };
+  const sites = { [tools.WEB_ALLOW]: 'docs.example.com' };
+  const graph = { [tools.GRAPH_URI]: 'bolt://graph.example:7687' };
+  for (const [settings, message] of [
+    [{ [tools.TIME_ENABLED]: 'yes' }, 'tools.time must be true or false'],
+    [{ ...root, [tools.FILE_HIDDEN]: 1 }, 'tools.file.hidden must be true or false'],
+    [{ ...root, [tools.FILE_MAX_BYTES]: '1_0' }, 'tools.file.max.bytes must be an integer'],
+    [{ ...root, 'tools.file.search.timeout.ms': 99 }, 'tools.file.search.timeout.ms must be at least 100'],
+    [{ ...root, 'tools.file.search.timeout.ms': 2147483648 }, 'tools.file.search.timeout.ms must be at most 2147483647'],
+    [{ ...sites, [tools.WEB_ALLOW_PRIVATE]: 'on' }, 'tools.web.allow.private must be true or false'],
+    [{ ...sites, [tools.WEB_TIMEOUT_MS]: 2147483648 }, 'tools.web.timeout.ms must be at most 2147483647'],
+    [{ ...sites, [tools.WEB_CRAWL_DELAY_MS]: '4294967296' }, 'tools.web.crawl.delay.ms must be at most 2147483647'],
+    [{ ...graph, [tools.GRAPH_WRITE]: '1' }, 'tools.graph.write must be true or false'],
+    [{ ...graph, [tools.GRAPH_TIMEOUT_MS]: 2147483648 }, 'tools.graph.timeout.ms must be at most 2147483647']
+  ]) {
+    const { instance, log } = app(settings);
+    await assert.rejects(instance.boot(), (e) => e instanceof tools.ToolsError && e.message === `Built-in tools cannot start - ${message}`, message);
+    assert.ok(log.lines.includes(`ERROR Built-in tools cannot start - ${message}`), message);
+  }
+  resetConfig();
+  configure({ ...root, 'tools.file.search.timeout.ms': ' 250 ' });
+  assert.equal((await tools.loadFileSandbox({ log: ledger() })).searchTimeoutMs, 250);
+  configure({ 'tools.file.search.timeout.ms': undefined });
+  assert.equal((await tools.loadFileSandbox({ log: ledger() })).searchTimeoutMs, 10000);
 });
 
 test('a full configuration registers every file, web and clock tool and serves them through the bus', async () => {

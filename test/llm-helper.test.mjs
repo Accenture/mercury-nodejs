@@ -16,16 +16,16 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { AnthropicBedrock, AnthropicBedrockMantle } from '@anthropic-ai/bedrock-sdk';
 import Anthropic from '@anthropic-ai/sdk';
-import { AppException } from 'mercury-composable';
+import { AppException, FunctionRegistry } from 'mercury-composable';
 import {
-  anthropicBackend, blockOf, createLlmHelper, defaultBackend, defaultStore, failure,
-  MemoryStore, recordFrom, REDIS_SAVE, RedisStore, redisStore, TRANSCRIPT_PREFIX, transcript
+  anthropicBackend, blockOf, createLlmHelper, defaultAudit, defaultBackend, defaultStore, failure,
+  MemoryStore, postgresAuditStore, recordFrom, REDIS_SAVE, RedisStore, redisStore, TRANSCRIPT_PREFIX, transcript
 } from '../extensions/llm-helper/llm-helper.mjs';
 import { delta, fakeBackend, FakeStream, FakeWriter, settings, silent, statusError } from './fixtures/llm-helper-fakes.mjs';
 
 const VECTORS_FILE = new URL('./vectors/llm-helper-vectors.json', import.meta.url);
 // the Python twin pins the same digest: change the file in both packs or in neither
-const VECTORS_SHA256 = 'eff1bfef426d6ac815f9a14ffc8de962eeac1894cbef0015b517b61c42b20b78';
+const VECTORS_SHA256 = 'cda5392eb56599b3ad8f5a5942af3e12a87c5c29972ab4d963050ddc0fe330ca';
 const VECTORS = JSON.parse(readFileSync(VECTORS_FILE, 'utf8'));
 const CHAT_CASES = VECTORS.cases.filter((c) => c.route === 'llm.chat');
 const STREAM_CASES = VECTORS.cases.filter((c) => c.route === 'llm.stream');
@@ -413,6 +413,123 @@ for (const probe of NUMBERS.probes) {
   });
 }
 
+// --- the shared contract: how a switch of the configuration is read --------------------------
+//
+// "switches" in llm-helper-vectors.json is one list of values and what each reads as: true, false,
+// the switch's default, or nothing - a value that is refused by name instead of being read as off.
+
+const SWITCHES = VECTORS.switches;
+const BOTH_STORES = { 'llm.transcript.store': 'redis', 'llm.transcript.audit': 'postgres' };
+
+/** A PostgreSQL driver and a Redis driver that reach no server: the pool and the client as the
+ * helper builds them from the connection keys, and the options they were built with. */
+function noServers() {
+  const built = {};
+  class Pool {
+    constructor(options) { built.pool = options; }
+
+    async connect() { return { release() {} }; }
+
+    async end() { return undefined; }
+
+    on() {}
+  }
+  const redis = { createClient: (options) => { built.redis = options; return { on() {} }; } };
+  return {
+    built,
+    pg: { importer: async () => ({ Pool }), log: silent },
+    redis: { importer: async () => redis, log: silent }
+  };
+}
+
+/** Whether the audit store's pool is built to connect with TLS. */
+async function postgresTls(config) {
+  const drivers = noServers();
+  await postgresAuditStore(settings(config), drivers.pg);
+  return drivers.built.pool.ssl !== false;
+}
+
+/** Whether the transcript store's client is built to connect with TLS. */
+async function redisTls(config) {
+  const drivers = noServers();
+  await redisStore(settings(config), drivers.redis);
+  return drivers.built.redis.socket.tls;
+}
+
+for (const [key, fallback, tls] of [
+  ['llm.transcript.audit.postgres.ssl', true, postgresTls],
+  ['llm.transcript.redis.ssl', false, redisTls]
+]) {
+  for (const probe of SWITCHES.probes) {
+    // the TLS switch of each store, as the store it builds: TLS, none, or the refusal by name
+    test(`a switch is read as the python twin reads it: ${key} ${probe.name}`, async () => {
+      const config = probe.value === null ? BOTH_STORES : { ...BOTH_STORES, [key]: probe.value };
+      let answer;
+      try {
+        answer = await tls(config);
+      } catch (error) {
+        answer = refusalFrom(error);
+      }
+      const wanted = probe.on === 'default' ? fallback : probe.on;
+      assert.deepEqual(answer, wanted ?? [500, SWITCHES.refusal.replace('{name}', key)]);
+    });
+  }
+}
+
+test('a switch that is wrong is refused before the model is called', async () => {
+  // the start refuses a switch that is wrong. A call that still meets one - a setting changed at
+  // run time - is a 500 by name on both routes, before any token is spent
+  const audited = { 'llm.transcript.store': 'memory', 'llm.transcript.audit': 'postgres' };
+  const single = helperFor({ provider: REPLY, config: { ...audited, 'llm.transcript.audit.single': 'yes' } });
+  await assert.rejects(single.helper.chat({}, { prompt: 'x' }), (error) => {
+    assert.deepEqual(refusalFrom(error), [500, 'llm.transcript.audit.single must be true or false']);
+    return true;
+  });
+  await single.helper.stream({}, { body: { prompt: 'x' } });
+  assert.deepEqual(refusalFrom(single.out.error), [500, 'llm.transcript.audit.single must be true or false']);
+  const batches = helperFor({ provider: REPLY, config: { 'llm.log.batches': 'on' } });
+  await batches.helper.stream({}, { body: { prompt: 'x' } });
+  assert.deepEqual(refusalFrom(batches.out.error), [500, 'llm.log.batches must be true or false']);
+  assert.equal(single.ledger.calls.length + batches.ledger.calls.length, 0, 'a wrong switch costs no model call');
+});
+
+// --- the shared contract: what stops the application when it starts ---------------------------
+//
+// "start" in llm-helper-vectors.json names, for each of the three start-up steps, settings that are
+// wrong and settings that are not: a wrong one stops the application by name, in the step's own
+// voice, where it used to be refused on the first request that needed it.
+
+const START = VECTORS.start;
+
+for (const c of START.cases) {
+  // a start-up step with the case's settings: it passes without a word, or it logs the refusal in
+  // its own voice and stops the application
+  test(`a setting that is wrong stops the start by name: ${c.name}`, async () => {
+    const errors = [];
+    const drivers = noServers();
+    const prop = settings(c.config);
+    const helper = createLlmHelper({
+      prop, backend: () => fakeBackend(undefined).backend, store: defaultStore(prop, drivers.redis),
+      audit: defaultAudit(prop, drivers.pg), registry: new FunctionRegistry(),
+      log: { info() {}, warn() {}, error: (line) => errors.push(line) }, trace: () => {}
+    });
+    const boot = { settings: helper.settingsBoot, attachments: helper.attachmentsBoot, audit: helper.auditBoot }[c.boot];
+    try {
+      if (c.refused === null) {
+        await boot();
+      } else {
+        await assert.rejects(boot(), (error) => {
+          assert.equal(error.message, c.refused);
+          return true;
+        });
+      }
+    } finally {
+      await helper.auditShutdown();
+    }
+    assert.deepEqual(errors, c.refused === null ? [] : [START.voices[c.boot].replace('{message}', c.refused)]);
+  });
+}
+
 // --- the loop turn: what a vector cannot pin -----------------------------------------------
 
 test('a stored block is the JSON the SDK would send back', () => {
@@ -615,6 +732,24 @@ test('the redis store without the redis package is a 503 that names it', async (
     assert.ok(error.message.includes('npm install redis'), error.message);
     return true;
   });
+});
+
+test('the redis store without the redis package stops the start by name', async () => {
+  // the store is built when the helper starts, so a client that is not installed is found then,
+  // as the audit store's driver is, and not on the first loop turn
+  const missing = Object.assign(new Error("Cannot find package 'redis'"), { code: 'ERR_MODULE_NOT_FOUND' });
+  const errors = [];
+  const prop = settings({ 'llm.transcript.store': 'redis' });
+  const helper = createLlmHelper({
+    prop, backend: () => fakeBackend(undefined).backend,
+    store: defaultStore(prop, { importer: async () => { throw missing; } }),
+    log: { info() {}, warn() {}, error: (line) => errors.push(line) }, trace: () => {}
+  });
+  await assert.rejects(helper.settingsBoot(), (error) => {
+    assert.equal(error.status, 503);
+    return true;
+  });
+  assert.deepEqual(errors, ['llm.helper cannot start - The redis transcript store needs redis - npm install redis']);
 });
 
 test('the redis store connects on the first command, within its timeout', async () => {

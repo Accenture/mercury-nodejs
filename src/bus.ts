@@ -32,6 +32,7 @@
  * The bus is internal: application code uses preload() and PostOffice, never
  * this module - the same way engine developers never touch the engine bus.
  */
+import { timerMs } from './config.js';
 import { EventEnvelope, isoUtc } from './envelope.js';
 import { AppException } from './exceptions.js';
 import { getLogger } from './log.js';
@@ -239,7 +240,7 @@ export class Mailbox<T> {
 export async function raceMs<T>(pending: Promise<T>, timeoutMs: number): Promise<T | null> {
   let timer: NodeJS.Timeout | undefined;
   const expiry = new Promise<null>((resolve) => {
-    timer = setTimeout(() => resolve(null), Math.max(1, timeoutMs));
+    timer = setTimeout(() => resolve(null), timerMs(Math.max(1, timeoutMs)));
   });
   try {
     return await Promise.race([pending, expiry]);
@@ -326,7 +327,7 @@ export class EventBus {
           delivery.settled = true;
           reject(new DeliveryTimeout(ttlMs));
         }
-      }, Math.max(100, ttlMs));
+      }, timerMs(Math.max(100, ttlMs)));
       // deliberately referenced: an in-flight RPC is pending work and holds the
       // process open (at most until its deadline); an idle bus holds nothing
       delivery.resolve = (reply) => {
@@ -376,8 +377,8 @@ export class EventBus {
         continue;
       }
       const reply = delivery.service.interceptor
-        ? await this.executeInterceptor(delivery)
-        : await this.execute(delivery);
+        ? await this.executeInterceptor(delivery) // NOSONAR - sequential: a worker runs one delivery at a time
+        : await this.execute(delivery); // NOSONAR - sequential: a worker runs one delivery at a time
       if (delivery.resolve) {
         if (!delivery.settled) {
           delivery.settled = true;

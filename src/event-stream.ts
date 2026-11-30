@@ -28,7 +28,7 @@
  */
 import type * as http from 'node:http';
 import { Mailbox, raceMs } from './bus.js';
-import { appConfig } from './config.js';
+import { appConfig, durationMs, MAX_TIMER_MS } from './config.js';
 import { EventEnvelope } from './envelope.js';
 import { AppException } from './exceptions.js';
 import { getLogger } from './log.js';
@@ -166,28 +166,25 @@ export function dataFrame(event: EventEnvelope, firstFrame: boolean): Buffer {
   return sseFrame(streamEventName(event), event.body as string);
 }
 
+// the engines' key of the keep-alive comment interval of a Server-Sent Events reply
+const KEEP_ALIVE = 'event.stream.keep.alive';
+
 /**
  * SSE keep-alive comment interval in ms (`event.stream.keep.alive`,
- * default 30s; 0 disables - the engines' config key).
+ * default 30s; 0 disables - the engines' config key): a whole number of
+ * seconds, or such a number and, right after it, one of `ms`, `s`, `m`,
+ * `h`, `d`, up to the longest delay a timer holds (2147483647 ms). The Java
+ * engine reads any other value as no keep-alive at all, without a word; here
+ * it is refused by name - and the host reads the setting when it starts, so
+ * a wrong one stops the start.
  */
 export function keepAliveMs(): number {
-  const raw = String(appConfig().getProperty('event.stream.keep.alive', '30s') ?? '30s')
-    .trim().toLowerCase();
-  if (raw === '0' || raw === '0s' || raw === '0ms' || raw === '0m') {
-    return 0;
+  const ms = durationMs(appConfig().get(KEEP_ALIVE) ?? '30s');
+  if (ms === undefined || ms > MAX_TIMER_MS) {
+    throw new AppException(400, `${KEEP_ALIVE} must be a duration such as 30s, 2m or 500ms`
+      + ' (seconds, ms, s, m, h, d), or 0 for none');
   }
-  const parse = (text: string): number => Number.parseInt(text, 10);
-  let value: number;
-  if (raw.endsWith('ms')) {
-    value = parse(raw.slice(0, -2));
-  } else if (raw.endsWith('s')) {
-    value = parse(raw.slice(0, -1)) * 1000;
-  } else if (raw.endsWith('m')) {
-    value = parse(raw.slice(0, -1)) * 60_000;
-  } else {
-    value = parse(raw) * 1000;
-  }
-  return Number.isFinite(value) ? value : 30_000;
+  return ms;
 }
 
 /** The outcome of `nextSegment` when the client left before the next keep-alive comment could be written. */

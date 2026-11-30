@@ -14,9 +14,10 @@ import { fileURLToPath } from 'node:url';
 import { AsyncHttpRequest } from '../src/async-http-request.js';
 import { appConfig, loadConfig } from '../src/config.js';
 import { EventEnvelope } from '../src/envelope.js';
-import { EventStreamWriter } from '../src/event-stream.js';
+import { EventStreamWriter, keepAliveMs } from '../src/event-stream.js';
 import { AppException } from '../src/exceptions.js';
 import { FunctionRegistry } from '../src/registry.js';
+import { streamHead } from '../src/rest-automation.js';
 import {
   acceptFallbackType,
   CorsInfo,
@@ -28,6 +29,7 @@ import {
   parseCookies,
   parseQuery,
   parseTimeout,
+  parseUpload,
   renderPayload,
   RouteInfo,
   RoutingTable,
@@ -39,7 +41,7 @@ import { getTrace } from '../src/trace.js';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const VECTORS_FILE = path.resolve(here, '../../test/vectors/rest-automation-vectors.json');
 // the Python twin pins the same digest: change the file in both packs or in neither
-const VECTORS_SHA256 = '02fb140f780a9b781dc6cfc7a1c48b1b8094a089cae350dbf5e813754517a51d';
+const VECTORS_SHA256 = 'd7fdef7f56529bdc1faffdefda87bb1cfc70c91600faa8049940e2c594ca3d24';
 const MY_CID = 'my_correlation_id';
 
 type Json = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -61,7 +63,7 @@ function routeView(route: RouteInfo): Json {
 test('the vector file is the one the python twin runs', () => {
   const digest = createHash('sha256').update(fs.readFileSync(VECTORS_FILE)).digest('hex');
   assert.equal(digest, VECTORS_SHA256, "update both packs' pins when the shared file changes");
-  assert.equal(vectors.version, 3);
+  assert.equal(vectors.version, 5);
 });
 
 test('vectors: load cases', () => {
@@ -91,7 +93,7 @@ test('vectors: load cases', () => {
 
 test('vectors: timeout cases', () => {
   for (const c of vectors.timeout_cases) {
-    assert.equal(parseTimeout(c.value), c.ms, JSON.stringify(c));
+    assert.equal(orNull(parseTimeout(c.value)), c.ms, JSON.stringify(c));
   }
 });
 
@@ -231,6 +233,33 @@ test('vectors: upload read cases', () => {
       name: f.name, content_type: f.contentType, size: f.size, tag: f.tag, content_base64: f.content.toString('base64')
     }));
     assert.deepEqual(files, c.expect.files, c.name);
+  }
+});
+
+const UPLOAD_BOUND = 16 * 1024 * 1024;
+
+/** A case's body: text, or base64 where the bytes are no UTF-8. */
+const uploadBody = (c: Json): Buffer =>
+  'body_base64' in c ? Buffer.from(c.body_base64, 'base64') : Buffer.from(c.body, 'utf-8');
+
+test('vectors: upload cases', () => {
+  for (const c of vectors.upload_cases) {
+    const bound = c.bound ?? UPLOAD_BOUND;
+    if ('error' in c) {
+      assert.throws(() => parseUpload(uploadBody(c), c.content_type, bound), (e: unknown) => {
+        assert.ok(e instanceof AppException, c.name);
+        assert.equal(e.status, c.status, c.name);
+        assert.equal(e.message, c.error, c.name);
+        return true;
+      }, c.name);
+      continue;
+    }
+    const { files, fields } = parseUpload(uploadBody(c), c.content_type, bound);
+    const found = files.map((f) => ({
+      name: f.name, content_type: f.contentType, size: f.size, tag: f.tag, content_base64: f.content.toString('base64')
+    }));
+    assert.deepEqual(found, c.files, c.name);
+    assert.deepEqual(fields, c.fields, c.name);
   }
 });
 
@@ -1122,6 +1151,67 @@ cors:
       - "Access-Control-Allow-Origin: *"
 `;
 
+const NAMES_YAML = `rest:
+  - service: "names.view"
+    methods: ['GET', 'POST']
+    url: "/names/{__proto__}/{constructor}"
+    authentication: "names.auth"
+    upload: true
+`;
+// what the function behind the entry sees of the requests of the test below, the same in both packs
+const NAMES_SEEN: Json = JSON.parse(`{
+  "path": {"__proto__": "one", "constructor": "two"},
+  "query": {"__proto__": "q1", "constructor": ["q2", "q3"], "toString": "q4"},
+  "cookies": {"__proto__": "k1", "constructor": "k2"},
+  "session": {"__proto__": "s1", "constructor": "s2"},
+  "header": "h1",
+  "absent": {"query": true, "cookie": true, "session": true, "path": true}
+}`);
+
+test('a name every object carries is a name like any other', async () => {
+  // __proto__, constructor and toString - names every object here carries - as a query parameter, a
+  // form field, an upload's field, a cookie, a header, a path parameter and a session key reach the
+  // function as plain values, and one the request does not hold reads as any name it does not
+  // hold: the same request reads the same in both packs
+  const registry = new FunctionRegistry();
+  registry.register('names.auth', async () =>
+    new EventEnvelope().setHeader('__proto__', 's1').setHeader('constructor', 's2').setBody(true));
+  registry.register('names.view', async (_headers, body) => {
+    const request = new AsyncHttpRequest(body);
+    return {
+      path: request.pathParameters, query: request.queryParametersMap, cookies: request.cookies,
+      session: request.session, header: request.header('__proto__'),
+      absent: {
+        query: request.queryParameter('valueOf') === undefined, cookie: request.cookie('toString') === undefined,
+        session: request.sessionInfo('toString') === undefined, path: request.pathParameter('toString') === undefined
+      }
+    };
+  });
+  // written as JSON, where __proto__ is a key like any other: in an object literal it is not
+  const sent: Record<string, string> = JSON.parse('{"Cookie": "__proto__=k1; constructor=k2", "__proto__": "h1"}');
+  const withQuery = (query: Json): Json => ({ ...NAMES_SEEN, query });
+  configured(NAMES_YAML);
+  const served = await start(registry);
+  try {
+    const url = `${served.base}/names/one/two`;
+    let reply = await exchange(`${url}?__proto__=q1&constructor=q2&constructor=q3&toString=q4`, 'GET', sent);
+    assert.equal(reply.status, 200);
+    assert.deepEqual(json(reply.body), NAMES_SEEN);
+    // a form's fields, and an upload's, join the query parameters under the same names
+    reply = await exchange(url, 'POST', { ...sent, 'Content-Type': 'application/x-www-form-urlencoded' },
+      '__proto__=q1&constructor=q2&constructor=q3&toString=q4');
+    assert.equal(reply.status, 200);
+    assert.deepEqual(json(reply.body), withQuery({ ...NAMES_SEEN.query, constructor: 'q3' }));
+    const multipart = multipartBody(textField('__proto__', 'q1'), textField('toString', 'q4'));
+    reply = await exchange(url, 'POST', { ...sent, ...multipart.headers }, multipart.body);
+    assert.equal(reply.status, 200);
+    assert.deepEqual(json(reply.body), withQuery(JSON.parse('{"__proto__": "q1", "toString": "q4"}')));
+  } finally {
+    await served.stop();
+    loadConfig();
+  }
+});
+
 test('a user entry overrides a default and adds CORS', async () => {
   configured(DEFAULT_OVERRIDE_YAML);
   const served = await start(buildRegistry(new Probe()));
@@ -1518,6 +1608,317 @@ test('a segment that cannot be rendered fails the stream in band and is traced',
     const chunkedEdge = await edgeRecord(probe, '/api/unrenderable/lines');
     assert.equal(chunkedEdge.status, 500);
     assert.equal(chunkedEdge.exception, 'Reply cannot be rendered');
+  } finally {
+    await served.stop();
+    loadConfig();
+  }
+});
+
+// ---- the loose ends: one rule for a setting, an upload, a refusal ----
+
+test('the edge reads every upload case as the reader does', async () => {
+  // every upload case of the shared vectors through the edge over HTTP: the files and the fields a
+  // function receives, or the engines' error body with the reader's status and message
+  const byBound = new Map<number, Json[]>();
+  for (const c of vectors.upload_cases as Json[]) {
+    const bound = c.bound ?? UPLOAD_BOUND;
+    byBound.set(bound, [...(byBound.get(bound) ?? []), c]);
+  }
+  for (const [bound, cases] of byBound) {
+    configured(REST_YAML, { 'rest.upload.max.bytes': bound });
+    const served = await start(buildRegistry(new Probe()));
+    try {
+      for (const c of cases) {
+        const headers = { 'Content-Type': c.content_type, Accept: 'application/json' };
+        const { status, body } = await exchange(`${served.base}/api/upload`, 'POST', headers, uploadBody(c));
+        const reply = json(body);
+        if ('error' in c) {
+          assert.equal(status, c.status, c.name);
+          assert.deepEqual(reply, { status: c.status, message: c.error, type: 'error' }, c.name);
+          continue;
+        }
+        assert.equal(status, 200, c.name);
+        assert.deepEqual(reply.files, (c.files as Json[]).map((f) => ({
+          name: f.name, type: f.content_type, size: f.size, tag: f.tag,
+          sha256: sha256(Buffer.from(f.content_base64, 'base64'))
+        })), c.name);
+        assert.deepEqual(reply.query, c.fields, c.name);
+      }
+    } finally {
+      await served.stop();
+      loadConfig();
+    }
+  }
+});
+
+test('an upload that outgrows its bound by more than its framing is refused unread', async () => {
+  // the body is read within the bound and the megabyte its delimiters and headers may take: one that
+  // outgrows that is the 413 of the bound, whatever its parts would have been
+  const headers = { 'Content-Type': `multipart/form-data; boundary=${BOUNDARY}`, Accept: 'application/json' };
+  configured(REST_YAML, { 'rest.upload.max.bytes': 40 });
+  const served = await start(buildRegistry(new Probe()));
+  try {
+    const over = await exchange(`${served.base}/api/upload`, 'POST', headers, Buffer.alloc(40 + 1024 * 1024 + 1, 'x'));
+    assert.equal(over.status, 413);
+    assert.deepEqual(json(over.body), { status: 413, message: 'Upload exceeds 40 bytes', type: 'error' });
+    // a body that small is read, and refused for what it is
+    const within = await exchange(`${served.base}/api/upload`, 'POST', headers, Buffer.alloc(40 + 1024 * 1024, 'x'));
+    assert.equal(within.status, 400);
+    assert.equal(json(within.body).message,
+      'Invalid multipart body - no part is delimited by the boundary the content type declares');
+  } finally {
+    await served.stop();
+    loadConfig();
+  }
+});
+
+const OVERRIDE_YAML = `rest:
+  - service: "plain.text"
+    methods: ['POST']
+    url: "/api/override"
+    tracing: \${rest.test.flag:false}
+    timeout: \${rest.test.timeout:10s}
+`;
+
+/** The override entry's application folder: the rest.yaml beside an application.yml that turns the flag off. */
+function overrideConfigured(settings: Record<string, unknown> = {}): void {
+  const folder = configured(OVERRIDE_YAML);
+  write(path.join(folder, 'resources', 'application.yml'), 'rest.test.flag: false\n');
+  loadConfig(undefined, folder);
+  const config = appConfig();
+  config.set('rest.automation', true);
+  for (const [key, value] of Object.entries(settings)) {
+    config.set(key, value);
+  }
+}
+
+test('a reference in rest.yaml sees an override', () => {
+  // `tracing: ${flag:false}` with -Dflag=true is on, as in the Java engine: a reference reads the
+  // key as a key is read - an override before the file's value
+  try {
+    overrideConfigured();
+    let api = new EventApiServer(buildRegistry(new Probe()));
+    let entry = api.rest?.table.find('POST', '/api/override');
+    assert.ok(entry);
+    assert.equal(entry.info.tracing, false);
+    assert.equal(entry.info.timeoutMs, 10000);
+    overrideConfigured({ 'rest.test.flag': 'true', 'rest.test.timeout': '45s' });
+    api = new EventApiServer(buildRegistry(new Probe()));
+    entry = api.rest?.table.find('POST', '/api/override');
+    assert.ok(entry);
+    assert.equal(entry.info.tracing, true);
+    assert.equal(entry.info.timeoutMs, 45000);
+  } finally {
+    loadConfig();
+  }
+});
+
+const KEEP_ALIVE_RULE = 'event.stream.keep.alive must be a duration such as 30s, 2m or 500ms'
+  + ' (seconds, ms, s, m, h, d), or 0 for none';
+const UPLOAD_BOUND_RULE = 'rest.upload.max.bytes must be a whole number >= 0';
+const TIMEOUT_RULE = "rest[0] 'timeout' must be a duration such as 30s, 2m or 1500ms (seconds, ms, s, m, h, d)";
+const WRONG_SETTINGS: Array<[string, unknown, string]> = [
+  ['rest.automation', 'maybe', 'rest.automation must be true or false'],
+  ['rest.automation', 'yes', 'rest.automation must be true or false'],
+  ['rest.automation', 1, 'rest.automation must be true or false'],
+  ['rest.automation', ' true ', 'rest.automation must be true or false'],
+  ['rest.upload.max.bytes', '12abc', UPLOAD_BOUND_RULE],
+  ['rest.upload.max.bytes', '1_000', UPLOAD_BOUND_RULE],
+  ['rest.upload.max.bytes', '0x10', UPLOAD_BOUND_RULE],
+  ['rest.upload.max.bytes', '1e3', UPLOAD_BOUND_RULE],
+  ['rest.upload.max.bytes', '40.9', UPLOAD_BOUND_RULE],
+  ['rest.upload.max.bytes', 40.9, UPLOAD_BOUND_RULE],
+  ['rest.upload.max.bytes', -5, UPLOAD_BOUND_RULE],
+  ['rest.upload.max.bytes', '-5', UPLOAD_BOUND_RULE],
+  ['rest.upload.max.bytes', '', UPLOAD_BOUND_RULE],
+  ['rest.upload.max.bytes', true, UPLOAD_BOUND_RULE],
+  ['rest.upload.max.bytes', 9007199254740992, UPLOAD_BOUND_RULE],
+  ['event.stream.keep.alive', '1.5s', KEEP_ALIVE_RULE],
+  ['event.stream.keep.alive', '0.5s', KEEP_ALIVE_RULE],
+  ['event.stream.keep.alive', '1_0s', KEEP_ALIVE_RULE],
+  ['event.stream.keep.alive', '1e3ms', KEEP_ALIVE_RULE],
+  ['event.stream.keep.alive', '-1s', KEEP_ALIVE_RULE],
+  ['event.stream.keep.alive', 'soon', KEEP_ALIVE_RULE],
+  ['event.stream.keep.alive', '', KEEP_ALIVE_RULE],
+  // longer than a timer of this pack holds: 2147483647 ms
+  ['event.stream.keep.alive', '2147483648ms', KEEP_ALIVE_RULE],
+  ['event.stream.keep.alive', '25d', KEEP_ALIVE_RULE],
+  ['event.stream.keep.alive', 2147484, KEEP_ALIVE_RULE],
+  ['app.log.context', 'off', 'app.log.context must be true or false'],
+  ['app.log.context', 'yes', 'app.log.context must be true or false'],
+  ['app.log.context', 0, 'app.log.context must be true or false'],
+  ['rest.test.timeout', '1_0s', TIMEOUT_RULE],
+  ['rest.test.timeout', '\u0663s', TIMEOUT_RULE],
+  ['rest.test.timeout', '1e3', TIMEOUT_RULE]
+];
+
+test('a setting that is wrong stops the start by name', () => {
+  // a switch that is neither true nor false, a bound that is no whole number, a keep-alive and an
+  // entry's timeout that are no duration: none of them is read as off or as a default
+  for (const [key, value, message] of WRONG_SETTINGS) {
+    const label = `${key}=${JSON.stringify(value)}`;
+    try {
+      overrideConfigured({ [key]: value });
+      assert.throws(() => new EventApiServer(buildRegistry(new Probe())), (e: unknown) => {
+        assert.ok(e instanceof AppException, label);
+        assert.equal(e.status, 400, label);
+        assert.equal(e.message, message, label);
+        return true;
+      }, label);
+    } finally {
+      loadConfig();
+    }
+  }
+});
+
+test('a switch written yes or on in the file is refused', () => {
+  // yes, no, on and off are text in the packs - the Java engine's reader takes them for booleans, a
+  // spelling no guide documents - so a switch written that way in the file is refused by name: never
+  // read as on, and never as off
+  for (const word of ['yes', 'Yes', 'on', 'ON', 'no', 'off']) {
+    try {
+      const folder = configured(OVERRIDE_YAML);
+      write(path.join(folder, 'resources', 'application.yml'), `rest.automation: ${word}\n`);
+      loadConfig(undefined, folder);
+      assert.equal(appConfig().get('rest.automation'), word);
+      assert.throws(() => new EventApiServer(buildRegistry(new Probe())), (e: unknown) => {
+        assert.ok(e instanceof AppException, word);
+        assert.equal(e.message, 'rest.automation must be true or false', word);
+        return true;
+      }, word);
+    } finally {
+      loadConfig();
+    }
+  }
+});
+
+const RIGHT_SETTINGS: Array<[Record<string, unknown>, number, number]> = [
+  [{}, 16 * 1024 * 1024, 30000],
+  [{ 'rest.upload.max.bytes': '40', 'event.stream.keep.alive': '500ms' }, 40, 500],
+  [{ 'rest.upload.max.bytes': 16000.0, 'event.stream.keep.alive': 2 }, 16000, 2000],
+  [{ 'rest.upload.max.bytes': ' 0 ', 'event.stream.keep.alive': '0' }, 0, 0],
+  [{ 'rest.upload.max.bytes': 9007199254740991, 'event.stream.keep.alive': '1h' }, 9007199254740991, 3600000],
+  [{ 'rest.automation': 'TRUE', 'event.stream.keep.alive': ' 2m ' }, 16 * 1024 * 1024, 120000],
+  [{ 'event.stream.keep.alive': '2147483647ms', 'app.log.context': 'FALSE' }, 16 * 1024 * 1024, 2147483647],
+  [{ 'event.stream.keep.alive': '24d', 'app.log.context': true }, 16 * 1024 * 1024, 2073600000]
+];
+
+test('a number and a duration are read by one rule', () => {
+  for (const [settings, bound, keepAlive] of RIGHT_SETTINGS) {
+    const label = JSON.stringify(settings);
+    try {
+      overrideConfigured(settings);
+      const api = new EventApiServer(buildRegistry(new Probe()));
+      assert.ok(api.rest, label);
+      assert.equal((api.rest as unknown as { uploadMaxBytes: number }).uploadMaxBytes, bound, label);
+      assert.equal(keepAliveMs(), keepAlive, label);
+    } finally {
+      loadConfig();
+    }
+  }
+});
+
+test('the switch is off for false, no value and an empty one', () => {
+  for (const value of [false, 'false', 'FALSE', '', null, undefined]) {
+    try {
+      overrideConfigured({ 'rest.automation': value });
+      assert.equal(new EventApiServer(buildRegistry(new Probe())).rest, undefined, String(value));
+    } finally {
+      loadConfig();
+    }
+  }
+});
+
+test("a head's x-ttl is a whole number of seconds", () => {
+  // the idle allowance a stream's head asks for: digits and nothing else, in both packs
+  const idle = (ttl: string): number => streamHead(new EventEnvelope().setHeader('x-ttl', ttl), 30000).idleMs;
+  assert.equal(idle('5'), 5000);
+  assert.equal(idle(' 5 '), 5000);
+  for (const ttl of ['0', '1_0', '+5', '-5', '5.0', '5e0', '\u0665', 'five', '']) {
+    assert.equal(idle(ttl), 30000, ttl);
+  }
+});
+
+const FILTER_FAILS_YAML = `rest:
+  - service: "plain.text"
+    methods: ['GET']
+    url: "/api/text"
+static-content:
+  filter:
+    path: ["*.html"]
+    service: "http.request.filter"
+`;
+
+test("a filter reply that cannot be rendered is the engines' 500", async () => {
+  // a filter's own reply is the response when its status is not 200; one that cannot be rendered is
+  // answered as any other such reply - never with the host's catch-all
+  configured(FILTER_FAILS_YAML, {}, { 'about.html': '<h1>about</h1>' });
+  const registry = buildRegistry(new Probe());
+  registry.register('http.request.filter', async () =>
+    new EventEnvelope().setStatus(401).setHeader('x-filter', 'demo').setBody({ when: 10n }));
+  const served = await start(registry);
+  try {
+    const { status, lines, body } = await exchange(`${served.base}/about.html`, 'GET', { Accept: 'application/json' });
+    assert.equal(status, 500);
+    assert.equal(header(lines, 'content-type'), 'application/json');
+    assert.equal(body.toString('utf-8'), UNRENDERABLE);
+    assert.equal(header(lines, 'x-filter'), undefined);
+  } finally {
+    await served.stop();
+    loadConfig();
+  }
+});
+
+const TRACED_UPLOAD_YAML = `rest:
+  - service: "upload.probe"
+    methods: ['POST']
+    url: "/api/traced/upload"
+    upload: true
+    tracing: true
+`;
+
+/** The edge's `http.request` records of the requests for `path`, once `count` are seen. */
+async function edgeRecords(probe: Probe, path: string, count: number): Promise<Json[]> {
+  const found = (): Json[] => probe.datasets.map((d) => d.trace)
+    .filter((trace) => trace.service === 'http.request' && trace.path === path);
+  await waitFor(() => found().length >= count);
+  return found();
+}
+
+test('a refusal while the request is read is traced', async () => {
+  // the engines record a traced request once its trace is resolved: a refusal raised while the body
+  // is read - a 400, a 413 - leaves the edge's record, under the caller's span
+  const traceId = '4bf92f3577b34da6a3ce929d0e0e4736';
+  const callerSpan = '00f067aa0ba902b7';
+  const route = 'POST /api/traced/upload';
+  const probe = new Probe();
+  configured(TRACED_UPLOAD_YAML, { 'rest.upload.max.bytes': 40 });
+  const served = await start(buildRegistry(probe));
+  try {
+    const nameless = multipartBody([['Content-Type: text/plain'], Buffer.from('x')]);
+    const refused = await exchange(`${served.base}/api/traced/upload`, 'POST',
+      { ...nameless.headers, traceparent: `00-${traceId}-${callerSpan}-01` }, nameless.body);
+    assert.equal(refused.status, 400);
+    const refusal = "Invalid multipart body - a part is not 'Content-Disposition: form-data' with a name";
+    assert.equal(json(refused.body).message, refusal);
+    let records = await edgeRecords(probe, route, 1);
+    assert.equal(records[0].status, 400);
+    assert.equal(records[0].success, false);
+    assert.equal(records[0].exception, refusal);
+    assert.equal(records[0].id, traceId);
+    assert.equal(records[0].parent_span_id, callerSpan);
+    const large = multipartBody(filePart('doc', 'a.bin', Buffer.alloc(41, 1)));
+    const over = await exchange(`${served.base}/api/traced/upload`, 'POST', large.headers, large.body);
+    assert.equal(over.status, 413);
+    records = await edgeRecords(probe, route, 2);
+    assert.equal(records[1].status, 413);
+    assert.equal(records[1].exception, 'Upload exceeds 40 bytes');
+    // an upload the edge takes is recorded as before, once
+    const fits = multipartBody(filePart('doc', 'a.bin', Buffer.alloc(40, 1)));
+    const taken = await exchange(`${served.base}/api/traced/upload`, 'POST', fits.headers, fits.body);
+    assert.equal(taken.status, 200);
+    records = await edgeRecords(probe, route, 3);
+    assert.deepEqual(records.map((r) => r.status), [400, 413, 200]);
   } finally {
     await served.stop();
     loadConfig();

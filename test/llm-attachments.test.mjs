@@ -30,7 +30,7 @@ import { fakeBackend, FakeWriter, settings, silent } from './fixtures/llm-helper
 const FIXTURES = fileURLToPath(new URL('./fixtures/attachments/', import.meta.url));
 const VECTORS_FILE = new URL('./vectors/llm-attachments-vectors.json', import.meta.url);
 // the Python twin pins the same digests: change a file in both packs or in neither
-const VECTORS_SHA256 = '06b0e85f7fa67c51eb9e63e0833d25a5e96f660c91210e460d3a346f2c574153';
+const VECTORS_SHA256 = '3d76157645db836ad64388d969dfefb644e732e5233fe623a3f0c756e17c2c7e';
 const FIXTURES_SHA256 = {
   'damaged.pdf': '36a27d716a382936c825c5c3cb7bd7a2d38c0af35242d89b186b31faf2eb4ee1',
   'encrypted.pdf': '9f9e621bbe4dad963b3f5846b449dcc7424344335722c670e5d425efc7580dc7',

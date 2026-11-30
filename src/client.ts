@@ -12,6 +12,7 @@
  * back as a normal envelope with status >= 400 — inspect reply.getStatus().
  */
 import { asyncAck, DeliveryTimeout, raceMs, roundTripRecord } from './bus.js';
+import { timerMs } from './config.js';
 import { EventEnvelope, isoUtc } from './envelope.js';
 import {
   DATA,
@@ -193,12 +194,18 @@ export class PostOffice {
       method: 'POST',
       headers: this.httpHeaders(timeoutMs, isAsync, event),
       body: event.toBytes(),
-      signal: AbortSignal.timeout(Math.max(100, timeoutMs) + 100)
+      signal: AbortSignal.timeout(timerMs(Math.max(100, timeoutMs) + 100))
     });
     const payload = new Uint8Array(await response.arrayBuffer());
     try {
       return EventEnvelope.fromBytes(payload);
     } catch (e) {
+      // an edge-level REST error - the peer's /api/event sits behind an entry that answered for
+      // it - is the failure it carries, as the engines' client reads it
+      const failure = restErrorReply(payload, response.status);
+      if (failure) {
+        return failure;
+      }
       throw new AppException(response.status,
         `Invalid event-over-http response - ${(e as Error).message}`);
     }
@@ -481,7 +488,8 @@ function restErrorReply(payload: Uint8Array, httpStatus: number): EventEnvelope 
     return null;
   }
   try {
-    const data: unknown = JSON.parse(Buffer.from(payload).toString('utf-8'));
+    // UTF-8 or nothing, as the Python twin reads the body
+    const data: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(payload));
     if (data && typeof data === 'object' && !Array.isArray(data)) {
       const record = data as Record<string, unknown>;
       if (record['type'] === 'error' && typeof record['message'] === 'string') {

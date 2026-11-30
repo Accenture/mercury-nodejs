@@ -26,7 +26,7 @@ const VECTORS_FILE = new URL('./vectors/ask-person-vectors.json', import.meta.ur
 // the reply page and endpoint are rest.yaml entries: the host reads the extension's file (RFC-0018)
 const REST_YAML = fileURLToPath(new URL('../extensions/ask-person/resources/rest.yaml', import.meta.url));
 // the Python twin runs the same file: change it in both packs or in neither
-const VECTORS_SHA256 = 'd825e6296ff3b5b808c921d94e19b902c05f14fafcdc4cb383bbd6dcfd39fa7f';
+const VECTORS_SHA256 = '969f01fac46a3af11632fc6343fe4379386393dd183b0ed3b5c4e1ec5ac3b9b5';
 const VECTORS = JSON.parse(readFileSync(VECTORS_FILE, 'utf8'));
 
 const KEY = 'test-key-current';
@@ -85,7 +85,7 @@ const readJson = (req) => new Promise((resolveBody) => {
 test('the vector file is the one the Python twin runs', () => {
   assert.equal(createHash('sha256').update(readFileSync(VECTORS_FILE)).digest('hex'), VECTORS_SHA256);
   assert.equal(VECTORS.contract, 'ask-person');
-  assert.equal(VECTORS.version, 2);
+  assert.equal(VECTORS.version, 3);
   for (const section of ['ticket_cases', 'verify_cases', 'message_cases', 'readvice_cases', 'reply_cases', 'outcome_cases',
     'record_cases', 'answer_cases', 'transition_cases']) {
     assert.ok(VECTORS[section].length > 0, section);
@@ -196,6 +196,46 @@ test('the duration grammar and the default requested_at', () => {
   const payload = ask.verifyTicket(event.ticket, [Buffer.from(KEY)], Date.now() / 1000);
   assert.deepEqual(payload, { g: 'order-assistant', c: 'order-1002-case', t: 2, k: 'approval', e: Math.floor(Date.parse(event.expires_at) / 1000) });
   assert.equal(event.link, `${REPLY_URL}/ask/${event.ticket}`);
+});
+
+const BASE64URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+
+function verifies(ticket, now) {
+  try {
+    ask.verifyTicket(ticket, [Buffer.from(KEY)], now);
+    return true;
+  } catch (error) {
+    if (!(error instanceof ask.TicketError)) throw error;
+    return false;
+  }
+}
+
+/**
+ * The texts one character away from a ticket part at its end: a character more, a character fewer, and the last
+ * character replaced - among them every spelling a lenient decoder reads as the part itself.
+ */
+const respelled = (part) => [
+  ...[...BASE64URL, '=', '\n'].map((extra) => part + extra),
+  part.slice(0, -1),
+  ...[...BASE64URL].filter((last) => last !== part.at(-1)).map((last) => part.slice(0, -1) + last)
+];
+
+test('a ticket has one spelling', () => {
+  // for a payload part of every length base64url without padding can have, the ticket as issued verifies and no
+  // other spelling of its payload or its signature does
+  const now = 1795089600;
+  const lengths = new Set();
+  for (let size = 1; size <= 12; size += 1) {
+    const payload = { g: 'order-assistant', c: 'c'.repeat(size), t: 2, k: 'approval', e: now + 3600 };
+    const ticket = ask.issueTicket(payload, Buffer.from(KEY));
+    const [version, encoded, signature] = ticket.split('.');
+    lengths.add(encoded.length % 4);
+    assert.deepEqual(ask.verifyTicket(ticket, [Buffer.from(KEY)], now), payload);
+    const others = [...respelled(encoded).map((part) => `${version}.${part}.${signature}`),
+      ...respelled(signature).map((part) => `${version}.${encoded}.${part}`)];
+    assert.deepEqual(others.filter((other) => verifies(other, now)), [], `a correlation id of ${size} characters`);
+  }
+  assert.deepEqual([...lengths].sort((a, b) => a - b), [0, 2, 3]);
 });
 
 // --- configuration --------------------------------------------------------------------------------

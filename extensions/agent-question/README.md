@@ -26,7 +26,9 @@ application is one of those routes. It is a standalone application on the packag
   them. The person selects which card to answer, in any order; the card's button **automates the click**:
   `POST /questions/{id}/decide` posts `{ticket, decisions, decided_by}` to the main flow's reply endpoint - the link's
   own base, under this app's bearer - and answers with the row as the recorder then left it and the engine's outcome;
-  the feed carries the change to every device.
+  the feed carries the change to every device. A row id and a stream's cursor - `Last-Event-ID`, else `since`, else the
+  beginning - are one to nineteen ASCII digits from start to end, no larger than the record's `BIGINT` columns hold
+  (9223372036854775807); anything else is a 400.
 - **The feed** reads the record's change sequence: a poll every `question.poll` (1 s) and a wake-up from the intake or a
   click, whichever comes first. A wait is `open` until the engine accepts the decision (`answered`) or finds nothing
   waiting (`expired`); an advice has no state - whether a person has read it is the device's, kept by the UI. The
@@ -113,8 +115,8 @@ flow as `decided_by` under its own bearer (`question.reply.token`, the reply end
 ## Tests
 
 `test/agent-question.test.mjs` runs the shared vectors (`test/vectors/agent-question-vectors.json`: the event the intake
-accepts or refuses, the request the click sends, the pages the replay and the history read) and drives the app
-in-process as the reader of the record: the intake waking the feed, the replay and the history pages and the stream, the
-transcripts browsed, a decision forwarded to a fake reply endpoint and the row re-read as the recorder left it, the two
-auth modes with the UI's configuration, the PostgreSQL reader's statements on a recording fake of the pool, and - gated
-on `AGENT_QUESTION_TEST_URL` - the schemas and the rows on a live PostgreSQL.
+accepts or refuses, the request the click sends, the pages the replay and the history read, the row id and the cursor a
+request names) and drives the app in-process as the reader of the record: the intake waking the feed, the replay and the
+history pages and the stream, the transcripts browsed, a decision forwarded to a fake reply endpoint and the row re-read
+as the recorder left it, the two auth modes with the UI's configuration, the PostgreSQL reader's statements on a
+recording fake of the pool, and - gated on `AGENT_QUESTION_TEST_URL` - the schemas and the rows on a live PostgreSQL.

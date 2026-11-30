@@ -79,6 +79,11 @@ export const LIST_LIMIT_MAX = 1000;
 export const TRANSCRIPTS_LIMIT = 50;
 export const TRANSCRIPTS_LIMIT_MAX = 200;
 const CONVERSATION_ID = /^[0-9a-f]{32}$/;
+// a row id and a cursor are ASCII digits from start to end - Number() alone also takes a sign, spaces, a fraction, an
+// exponent and a radix prefix - no more of them than the largest number the record's BIGINT columns hold has, and no
+// larger than it
+const RECORD_NUMBER = /^\d{1,19}$/;
+const RECORD_MAX = 9223372036854775807n;
 
 // configuration keys
 export const STORE = 'question.store';
@@ -260,6 +265,35 @@ export function replyRequest(link, ticket, decisions, who) {
   const at = link.indexOf('/ask/');
   if (at < 0) throw new ReplyError(409, "the row's link does not name a reply endpoint");
   return [`${link.slice(0, at)}/ask/reply`, { ticket, decisions: decisions.map((d) => ({ ...d })), decided_by: who }];
+}
+
+/**
+ * A row id or a cursor as a request names it: one to nineteen ASCII digits from start to end, and no more than the
+ * record's BIGINT columns hold - or null when the text is anything else. A number, or a BigInt past the whole numbers
+ * a number holds exactly, so the value read is the value named.
+ */
+function recordNumber(text) {
+  if (!isText(text) || !RECORD_NUMBER.test(text)) return null;
+  const value = BigInt(text);
+  if (value > RECORD_MAX) return null;
+  return value > Number.MAX_SAFE_INTEGER ? value : Number(value);
+}
+
+/** The row a decision names in /questions/{id}/decide - or an AppException(400). */
+export function rowIdOf(text) {
+  const value = recordNumber(text ?? '');
+  if (value === null) throw new AppException(400, 'the row id must be a whole number');
+  return value;
+}
+
+/**
+ * Where a device's stream starts: the cursor its Last-Event-ID carries, else its since, else the beginning - or an
+ * AppException(400) when the one it gave is not a cursor.
+ */
+export function streamCursor(lastEventId, since) {
+  const value = recordNumber(lastEventId || since || '0');
+  if (value === null) throw new AppException(400, 'Last-Event-ID must be a whole number');
+  return value;
 }
 
 /** The replay's page: the rows whose sequence passed the cursor, oldest change first, and the cursor to continue from. */
@@ -904,8 +938,7 @@ async function follow(out, since) {
  */
 export async function questionEvents(_headers, event) {
   const request = new AsyncHttpRequest(event.body);
-  const since = Number(request.header('last-event-id') || request.queryParameter('since') || '0');
-  if (!Number.isInteger(since)) throw new AppException(400, 'Last-Event-ID must be a whole number');
+  const since = streamCursor(request.header('last-event-id'), request.queryParameter('since'));
   const out = EventStreamWriter.fromRequest(event);
   out.first(200, 'text/event-stream', STREAM_IDLE_SECONDS);
   out.write(null); // the head alone: the stream is open before the first row
@@ -985,9 +1018,7 @@ export async function questionDecide(_headers, requestBody) {
   if (!Array.isArray(decisions) || decisions.length === 0 || !decisions.every(isMap)) {
     throw new AppException(400, 'decisions must be a non-empty list, one per waiting call');
   }
-  const idText = request.pathParameter('id') ?? '';
-  if (!/^\d+$/.test(idText)) throw new AppException(400, 'the row id must be a whole number');
-  const id = Number(idText);
+  const id = rowIdOf(request.pathParameter('id'));
   let row;
   try {
     row = await reader().get(id);

@@ -11,7 +11,11 @@ export default defineConfig({
     outDir: 'dist',
     assetsDir: 'assets',
     sourcemap: false,
-    emptyOutDir: true
+    emptyOutDir: true,
+    // The license notices of every npm package compiled into the bundle, written beside the chunk: their
+    // licenses (MIT, Apache-2.0) ask for the notice to travel with each copy, and the minified chunk carries
+    // none. deploy.mjs copies dist whole, so the file reaches both packs with the bundle it describes.
+    license: { fileName: 'assets/THIRD-PARTY-LICENSES.md' }
   },
   server: {
     port: 5173,

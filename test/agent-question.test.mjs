@@ -1248,6 +1248,20 @@ test('the platform hooks register the entries\' functions and run the boot, and 
   }
 });
 
+test('the UI bundle carries the license notices of the packages compiled into it', () => {
+  // the UI's build writes them beside the chunk (build.license in extensions/agent-question-ui/vite.config.ts); the
+  // bundle has no source map, so it is held to every package the UI declares as a dependency
+  const notices = readFileSync(`${PUBLIC}/assets/THIRD-PARTY-LICENSES.md`, 'utf8');
+  const entries = notices.split('\n').filter((line) => line.startsWith('## '));
+  const ui = JSON.parse(readFileSync(new URL('../extensions/agent-question-ui/package.json', import.meta.url), 'utf8'));
+  const packages = Object.keys(ui.dependencies);
+  assert.ok(packages.includes('react'), 'the UI declares its dependencies');
+  for (const name of packages) {
+    assert.ok(entries.some((entry) => entry.startsWith(`## ${name} - `)),
+      `no notice for ${name} among ${entries.length} entries - npm run release in extensions/agent-question-ui`);
+  }
+});
+
 // --- a live PostgreSQL -----------------------------------------------------------------------------------
 
 const LIVE = process.env.AGENT_QUESTION_TEST_URL;

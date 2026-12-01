@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Changed
+
+1. **Git ignores the package tarball that `npm pack` writes.** Packing a release writes
+   `mercury-composable-<version>.tgz` into the repository's root, where it stayed as an untracked file after the
+   package was published. `.gitignore` now lists `*.tgz`. **Upgrade note:** none - the repository only; `files` in
+   `package.json` decides what the package holds, and nothing in it changes.
+
 ## 4.12.31 (2026-11-30)
 
 The pack's half of the agent work the engines release as 4.12.31, in lockstep with the Python pack, and the pack as an

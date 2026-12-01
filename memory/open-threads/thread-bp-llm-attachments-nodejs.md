@@ -22,4 +22,4 @@
   - **Next:** the schema page in mercury-composable; a live drive on both backends.
   → proposal: RFC-0016 (mercury-composable)
   → serves: vision-mercury-nodejs
-  <!-- id: bp-llm-attachments-nodejs | created: 2026-11-24 | last_used: 2026-11-24 | uses: 1 | tier: working | origin: 2026-11-24-064840 -->
+  <!-- id: bp-llm-attachments-nodejs | created: 2026-11-24 | last_used: 2026-12-01 | uses: 2 | tier: working | origin: 2026-11-24-064840 -->

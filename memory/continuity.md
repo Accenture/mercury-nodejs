@@ -13,13 +13,16 @@
 ## Project State
 
 - **project:** mercury-nodejs (npm: `mercury-composable`)
-- **status:** **4.12.30 PUBLISHED to npm 2026-11-16 and VERIFIED** (PR #125 merge `0591f15`, the tag `v4.12.30` on the merge
-  commit, the GitHub release 09:11:45Z as Latest, CI green on the tag commit; published 09:28:42Z as `latest`, the tarball on
-  the CDN at 09:33:48Z with the registry's sha1 and sha512; all 44 published files identical to a build of the tag from
-  `git archive` - the 41 compiled files - and to the tag commit - `package.json`, README, LICENSE; two runtime dependencies,
-  no LLM or MCP SDK). The 4.12.30 line carries the pack's half of the engines' agent loop (ADR-0033): the loop contract with
-  the transcript stores, the Bedrock backend and the MCP binding (the catch-up [[pack-catch-up-4-12-25]], closed), in
-  lockstep with the Python pack — the Node.js member of the Mercury Composable polyglot initiative: a lightweight
+- **status:** **4.12.31 PUBLISHED to npm 2026-12-01 and VERIFIED** (PR #155 merge `9e6dfdc`, the tag `v4.12.31` on the merge
+  commit, the GitHub release 03:13:44Z, CI green on the tag commit; published 03:53:14Z as `latest`, the registry's sha1
+  and sha512 equal the packed tarball's; all 52 published files identical to the tag - `package.json`, README, LICENSE -
+  and to a build of the tag from `git archive` - the 49 compiled files; `engines.node >=22`). The 4.12.31 line carries the
+  pack's half of the agent work the engines released as 4.12.31 - the transcript audit store (ADR-0035), the built-in
+  agent tools (ADR-0036), ask-a-person with the agent-question app and its React UI (RFC-0014), a single call's
+  attachments and audit, and `rest.yaml` as the router of a pack application - in lockstep with the Python pack, driven
+  live from both engines the same day, after the publication (mercury's
+  `docs/test-reports/release-4-12-31-live-drive.md`; the readings are [[live-drive-readings-20261201]]) — the
+  Node.js member of the Mercury Composable polyglot initiative: a lightweight
   Event-over-HTTP function host + thin client, repurposed August 2026.
 - **last_enabled:** 2026-08-22
 - **last_review:** 2026-11-25 | through 2026-11-25-041747.md (on Eric's word, the lint's cadence counter at 10 - 6 logs since
@@ -63,7 +66,7 @@
   2026-11-17, Node 20 being end of life, commit `3c9bc20`; CI runs on the current LTS, Node 26), compiled to `dist/` (ESM);
   npm package `mercury-composable` v4.12.30 (2026-11-16; the first publication v4.12.1 was 2026-09-01; the Java release
   number it caught up to; the build copies default-log-context.yaml into dist/src); scripts: `build`, `test`, `prepack`
-  <!-- id: stack-typescript-esm-node22 | created: 2026-11-25 | last_used: 2026-11-30 | uses: 3 | tier: active | origin: 2026-11-25-042047 | supersedes: stack-typescript-esm -->
+  <!-- id: stack-typescript-esm-node22 | created: 2026-11-25 | last_used: 2026-12-01 | uses: 4 | tier: active | origin: 2026-11-25-042047 | supersedes: stack-typescript-esm -->
 - Runtime deps: `@msgpack/msgpack` (envelope codec), `yaml` (config) — deliberately minimal; dev dependency
   `@anthropic-ai/sdk` (the LLM helper app's SDK and the tests' error classes; the published package stays free of any
   LLM SDK — 2026-10-01, PR #106) `pg` >=8 is a dev dependency since 2026-11-17 (the transcript audit store, like `redis` for the
@@ -217,7 +220,7 @@
   full run and a resume of a Python-started conversation, the same rows from the same record; #129 added a server-side
   `statement_timeout` beside the client's `query_timeout`, because a paused database stalls a pooled statement where a
   stopped one fails it.
-  <!-- id: transcript-audit-store-nodejs | created: 2026-11-17 | last_used: 2026-11-24 | uses: 7 | tier: archive-candidate | origin: 2026-11-17-082942 -->
+  <!-- id: transcript-audit-store-nodejs | created: 2026-11-17 | last_used: 2026-12-01 | uses: 8 | tier: active | origin: 2026-11-17-082942 -->
 
 - **Ask a person, the main flow, is the Node twin of the Python pack's (RFC-0014 step 4; built here 2026-11-19 in lockstep
   with mercury-python #68).** `extensions/ask-person/ask-person.mjs` serves `person.ask`: the graph's hold path calls it before
@@ -248,7 +251,7 @@
   exact bytes as text with a content type; who is asking is the entries' authentication functions' finding
   (`ask.identity`, `ask.reply.identity`), read from the session map (`who`, `via`); `Platform.addRoutes` is no longer
   used here.
-  <!-- id: ask-person-main-flow-node | created: 2026-11-19 | last_used: 2026-11-25 | uses: 7 | tier: active | origin: 2026-11-19-074617 -->
+  <!-- id: ask-person-main-flow-node | created: 2026-11-19 | last_used: 2026-11-25 | uses: 7 | tier: archive-candidate | origin: 2026-11-19-074617 -->
 - **The agent-question app is the Node twin of the Python pack's first channel of RFC-0014 (step 4; built here 2026-11-19 in
   lockstep with mercury-python #70).** `extensions/agent-question/agent-question.mjs`, a standalone application on the package:
   `agent.question.inbox` upserts a wait on `(graph_id, correlation_id, turn)` and appends an advice, in memory or PostgreSQL
@@ -285,7 +288,7 @@
   turns false), `question.decide`, `transcript.list`, `transcript.show` - private functions replying with the exact
   bytes, who is at the UI the authentication function `question.identity`'s finding in the session map; the
   `question` events carry no `id:` line, the UI keeping its cursor from the row's `seq` ([[agent-question-ui]]).
-  <!-- id: agent-question-app-node | created: 2026-11-19 | last_used: 2026-11-25 | uses: 9 | tier: active | origin: 2026-11-19-074617 -->
+  <!-- id: agent-question-app-node | created: 2026-11-19 | last_used: 2026-11-25 | uses: 9 | tier: archive-candidate | origin: 2026-11-19-074617 -->
 
 - **The React UI is one subproject here, `extensions/agent-question-ui/`, and one bundle committed in both packs
   (RFC-0014 round 4, section 21.4; built and MERGED 2026-11-20, PR #141 merge `344b34f07` / mercury-python #76).** Vite + React 19 + TypeScript on
@@ -414,7 +417,7 @@
 - Engine-mirrored configuration/logging/trace conventions (see the invariant above and
   `instructions.md`); GitHub flow with tests + a CHANGELOG entry per change
   (CONTRIBUTING.md).
-  <!-- id: conv-github-flow-changelog | created: 2026-08-22 | last_used: 2026-11-30 | uses: 12 | tier: active | origin: 2026-08-22-171916 -->
+  <!-- id: conv-github-flow-changelog | created: 2026-08-22 | last_used: 2026-12-01 | uses: 13 | tier: active | origin: 2026-08-22-171916 -->
 - **Each example app lives in a folder of its own, with a README and its own `resources/` (Eric, 2026-10-01; PR #106).**
   `examples/demo-app/` (the minimal polyglot app: `hello.node`, `hello.declarative`, `hello.chain`, `hello.tokens`, the private
   `demo.suffix.helper` and `demo.health`) and `examples/llm-helper/`; run one as
@@ -456,7 +459,7 @@
   loop's pack half driven live through both packs). **How to apply:** a release thread names the live drive and the report
   it left before the publication, and a release with no drive is not cut; the cadence and the supply-chain posture stay
   Eric's (design P5/D6).
-  <!-- id: conv-release-interop-gate | created: 2026-11-25 | last_used: 2026-11-25 | uses: 1 | tier: archive-candidate | origin: 2026-11-25-002457 -->
+  <!-- id: conv-release-interop-gate | created: 2026-11-25 | last_used: 2026-12-01 | uses: 2 | tier: active | origin: 2026-11-25-002457 -->
 
 - **A finding kept on purpose says why on its line, and a code-quality round is re-scanned with the IDE's own analyzer
   (the maintainer's ruling in the round of 2026-11-29: "keep the NOSONAR comments with reasons").** The round of

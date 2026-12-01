@@ -55,7 +55,9 @@ infinite scroll and the transcript browser - is built and maintained here, in
 each host serves from its own origin at the application's root (`static.html.folder`): open `http://127.0.0.1:8092/`.
 The engines' actuator endpoints (`/info`, `/info/routes`, `/health`, `/env`, `/livenessprobe`) stay at their paths
 beside the bundle - a host path always wins over a file - so a container manager's probes work unchanged, and the UI
-offers them as a menu. The development page this app used to generate at `/questions/app` is retired.
+offers them as a menu. The development page this app used to generate at `/questions/app` is retired. The bundle
+carries the license notices of the npm packages compiled into it, written by the UI's build:
+`resources/public/assets/THIRD-PARTY-LICENSES.md`.
 
 The stream is an interceptor (`question.events`) behind an entry with `stream: true`: it opens the head at once with
 a day's idle allowance and follows the feed from a task of its own, so a device never holds a worker; the REST edge

@@ -61,6 +61,14 @@ pile up and touches nothing else in `resources/public`. **The bundle is committe
 of the UI is a build here and a commit in each pack - so a backend serves the UI out of the box: open
 `http://127.0.0.1:8092/` once the backend runs. The published npm and PyPI packages ship no extension.
 
+**The bundle carries the license notices of what is compiled into it.** `build.license` in `vite.config.ts` makes
+the build write `dist/assets/THIRD-PARTY-LICENSES.md`: one entry for each npm package in the chunk - React,
+`oidc-client-ts`, the Material Design icon paths and what they bring in - with its version, its license and the
+license text. Those licenses ask for the notice to travel with every copy, and the minified chunk carries none. The
+deploy brings the file into both packs beside the chunk. It is generated: never edit it, and expect it to change when
+a dependency compiled into the bundle is added, removed or moves to another version. Each pack's `agent-question`
+test fails when the file is missing or lacks a dependency's entry.
+
 ## Sign-in
 
 `GET /questions/config` tells the UI how the backend is protected. `none` is development. `oauth2` makes the UI a

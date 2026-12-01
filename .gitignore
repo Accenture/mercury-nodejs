@@ -3,6 +3,8 @@ dist/
 *.tsbuildinfo
 .DS_Store
 npm-debug.log*
+# the package tarball that `npm pack` writes, left over after a release
+*.tgz
 
 # === agent-memory: AI infrastructure (personal / per-machine — do not commit) ===
 # Steering files (CLAUDE.md, GEMINI.md, AGENTS.md, .cursorrules, .windsurfrules,

@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+## 4.12.31 (2026-11-30)
+
+The pack's half of the agent work the engines release as 4.12.31, in lockstep with the Python pack, and the pack as an
+application server. **The audit:** every model turn of an agent loop is recorded in a transcript audit store on
+PostgreSQL, off the turn's path (Added 2; ADR-0035 in mercury-composable); a single call without tools joins it behind
+a switch (Added 10), and so do the questions, answers and advices of ask-a-person (Added 7). **Tools for an agent
+loop:** twelve built-in tools - files inside one workspace, the web inside an allowlist, a knowledge graph inside one
+database and a clock - each with a published catalog row (Added 1; ADR-0036), and recipes for the tools of existing
+MCP servers (Added 3). **Ask a person:** `person.ask` carries a loop's wait to a person and brings the decision back
+through a signed resume link (Added 4), the agent-question app is the inbox (Added 5, Changed 1 to 4), and its React
+UI, the one front-end of both packs' backends, is built here (Added 8). **Documents:** a single `llm.chat` call takes
+images and PDF pages by reference (Added 11), and the helper takes uploads into the folder they are read from
+(Added 13). **The application server:** `rest.yaml` is the router of a Node.js application as it is of an engine
+application (Added 12 and 13, Changed 10, Documentation 1), the host serves static content (Added 6) and tells an
+application when it starts to stop (Added 9). **One rule for a value:** every YAML file is read by YAML 1.2.2, and a
+setting, a number, a time and a switch are read by one rule in both packs, a wrong value stopping the start by its
+key's name (Fixed 3 to 11). CI tests on Node 26 and the floor is `node >= 22` (Changed 6). Driven live from the
+engines through this pack: the transcript audit store, the agent tools, and ask-a-person with its UI
+(`transcript-audit-live-drive.md`, `agent-tools-live-drive.md`, `ask-a-person-live-drive.md` and
+`agent-question-ui-live-drive.md` in the engine repository). The published package keeps its two runtime dependencies
+and no LLM or MCP SDK.
+
+**Upgrade notes - READ:** a configuration file is read by YAML 1.2.2, so a switch or a flag written `yes` or `on`
+stops the start, and a file with a tag such as `!!binary` does not load (Fixed 10); the LLM helper reads its settings
+when it starts, so a wrong value it never exercised stops the start (Fixed 8); the package's floor is `node >= 22`, so
+an installation on Node 20 stays on 4.12.30 (Changed 6); a `-D` value that held a literal `${...}` is resolved
+(Changed 7); a request body over 16 MiB is refused (Fixed 6). For an application that ran the unreleased extensions
+from `main`, the entries under Fixed and Changed carry their own notes, `graph.ingest`'s first (Fixed 2).
+
 ### Added
 
 1. **The built-in agent tools - files inside one workspace, the web inside an allowlist, the agent's knowledge graph
@@ -336,7 +365,7 @@
      `file.write` under a file is 400 `<path> is not a directory`; a redirect to an address that cannot be read is
      a 400.
 
-   **Upgrade note:** the agent tools are in no release yet. For an application that runs them from `main`: an
+   **Upgrade note:** the agent tools are new in this release. For an application that ran them from `main`: an
    IPv4-mapped address, the documentation and benchmarking blocks, and every IPv6 address outside the global unicast
    block are refused unless `tools.web.allow.private=true` - on a network that reaches IPv4 sites through
    `64:ff9b::/96`, that includes every such site.
@@ -641,6 +670,10 @@
     transaction, a paced scan, a cursor - the helper's JSON form of a content block, and the two bindings `reset()`
     replaces in agent-question. **Upgrade note:** none - `CRAWL_RESULT_MAX_CHARS` of the agent tools is a constant
     now; its test hook `setCrawlResultMaxChars` works as before.
+
+13. **The copyright line of `LICENSE` names Accenture Technology, the holder that `author` in `package.json` already
+    names.** It said Accenture. Accenture is the organization and Accenture Technology its technology arm; the five
+    repositories of the Mercury family changed the line together. **Upgrade note:** none.
 
 ### Documentation
 

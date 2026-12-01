@@ -63,14 +63,14 @@
   2026-11-17, Node 20 being end of life, commit `3c9bc20`; CI runs on the current LTS, Node 26), compiled to `dist/` (ESM);
   npm package `mercury-composable` v4.12.30 (2026-11-16; the first publication v4.12.1 was 2026-09-01; the Java release
   number it caught up to; the build copies default-log-context.yaml into dist/src); scripts: `build`, `test`, `prepack`
-  <!-- id: stack-typescript-esm-node22 | created: 2026-11-25 | last_used: 2026-11-25 | uses: 1 | tier: working | origin: 2026-11-25-042047 | supersedes: stack-typescript-esm -->
+  <!-- id: stack-typescript-esm-node22 | created: 2026-11-25 | last_used: 2026-11-30 | uses: 3 | tier: active | origin: 2026-11-25-042047 | supersedes: stack-typescript-esm -->
 - Runtime deps: `@msgpack/msgpack` (envelope codec), `yaml` (config) — deliberately minimal; dev dependency
   `@anthropic-ai/sdk` (the LLM helper app's SDK and the tests' error classes; the published package stays free of any
   LLM SDK — 2026-10-01, PR #106) `pg` >=8 is a dev dependency since 2026-11-17 (the transcript audit store, like `redis` for the
   transcript store), and so are `neo4j-driver` >=6, `mammoth` and `pdfjs-dist` (the agent tools' knowledge-graph tools and
   `file.extract`, 2026-11-17), and `jose` >=6 (the ask-person reply page's and the agent-question app's `oauth2` mode,
   2026-11-19); the published package stays free of any database client and document library.
-  <!-- id: stack-deps-msgpack-yaml | created: 2026-08-22 | last_used: 2026-11-19 | uses: 6 | tier: archive-candidate | origin: 2026-08-22-171916 -->
+  <!-- id: stack-deps-msgpack-yaml | created: 2026-08-22 | last_used: 2026-11-30 | uses: 7 | tier: active | origin: 2026-08-22-171916 -->
 ## Architectural Invariants
 
 > Hard constraints that must never change. These never decay (treated as `core`).
@@ -150,7 +150,7 @@
   2026-11-03 on branch `feat/llm-chat-loop-contract` (`268dc7b`, PR #115): the same contract and messages, a `MemoryStore` and a
   `RedisStore` on the `redis` package with the Python twin's Lua script (a record one pack writes the other reads), the
   shared 66 cases green on memory, a Redis fake and a live Redis.
-  <!-- id: llm-helper-app | created: 2026-10-01 | last_used: 2026-11-25 | uses: 9 | tier: active | origin: 2026-10-02-001255 -->
+  <!-- id: llm-helper-app | created: 2026-10-01 | last_used: 2026-11-25 | uses: 9 | tier: archive-candidate | origin: 2026-10-02-001255 -->
 
 - **A tool of an MCP server is a composable function of the binding, declared in code (Eric's review 2026-11-16; the
   engines' `draft-design-specs/agent-tool-use.md`; supersedes the allowlist-row shape of 2026-11-14; the twin of the
@@ -187,7 +187,7 @@
   exists - every traced execution leaves exactly one; before changing a host or client path, ask which side records it in
   the Java engine and mirror that side; a lineage check parses every record of the trace from every process and verifies
   each parent is a span some record owns.
-  <!-- id: trace-records-engine-parity | created: 2026-11-14 | last_used: 2026-11-25 | uses: 3 | tier: active | origin: 2026-11-14-115318 -->
+  <!-- id: trace-records-engine-parity | created: 2026-11-14 | last_used: 2026-11-25 | uses: 3 | tier: archive-candidate | origin: 2026-11-14-115318 -->
 
 - **The transcript audit store: every model turn recorded by a composable function behind a local event, off the
   turn's path, into PostgreSQL beside the working store - the Node twin of the Python pack's build (RFC-0012 in
@@ -310,7 +310,13 @@
   headless Chrome, PKCE against a Keycloak container, the decision recorded under the token's name; fixes from the
   drive - a case's cards ordered by the time recorded, *Mark all notices as seen*, the Keycloak script's stdin password;
   the graceful-stop finding became [[platform-on-shutdown-hook-node]].
-  <!-- id: agent-question-ui | created: 2026-11-20 | last_used: 2026-11-25 | uses: 3 | tier: active | origin: 2026-11-20-094734 -->
+  **The bundle carries its license notices (2026-11-30, the maintainer: "Please add"; #154, merge `7978554`; the
+  Python twin is mercury-python #93, merge `9745acb`; both MERGED 2026-12-01):** `build.license` in the UI's
+  `vite.config.ts` writes `assets/THIRD-PARTY-LICENSES.md`, one
+  entry per npm package compiled into the chunk (six: React, `react-dom`, `scheduler`, `jwt-decode`, `oidc-client-ts`,
+  `@mdi/js`), and the release deploys it into both packs. It is generated, never edited; a test in each pack fails
+  when it is missing or lacks a dependency's entry. A new dependency of the UI changes the file with the bundle.
+  <!-- id: agent-question-ui | created: 2026-11-20 | last_used: 2026-11-30 | uses: 4 | tier: active | origin: 2026-11-20-094734 -->
 
 - **`Platform.onShutdown` runs the moment the application starts to stop - before the cleanup callbacks and before
   `server.close()` - and an extension that holds a stream or a socket ends it there (2026-11-20, PR #141 MERGED 2026-11-20; the
@@ -323,7 +329,7 @@
   callbacks in order, then the cleanup callbacks last registered first. **How to apply:** a stream or a socket ends in
   `onShutdown`, a store closes in `onCleanup`; never a shorter grace period as the remedy - only the extension knows
   a response is a stream.
-  <!-- id: platform-on-shutdown-hook-node | created: 2026-11-20 | last_used: 2026-11-25 | uses: 2 | tier: active | origin: 2026-11-20-094734 -->
+  <!-- id: platform-on-shutdown-hook-node | created: 2026-11-20 | last_used: 2026-11-25 | uses: 2 | tier: archive-candidate | origin: 2026-11-20-094734 -->
 
 - **The host serves static web content from `resources/public` next to the application file - the engines' `public`
   folder (Eric, 2026-11-20; PR #138, in lockstep with mercury-python #73).** `static.html.folder` is honoured as the
@@ -340,7 +346,7 @@
   static-content filter, its `no-cache-pages` list and its `mime.types` section. **How to apply:** a web bundle goes
   into `resources/public` next to the application file and nothing else is configured; a host path or an extension
   route always wins over a file of the same name; a relative folder is never the working directory's.
-  <!-- id: static-content-resources-public-node | created: 2026-11-20 | last_used: 2026-11-25 | uses: 4 | tier: active | origin: 2026-11-20-075630 -->
+  <!-- id: static-content-resources-public-node | created: 2026-11-20 | last_used: 2026-11-25 | uses: 4 | tier: archive-candidate | origin: 2026-11-20-075630 -->
 
 - **REST automation in the pack: `rest.yaml` is the router in front of the functions, the engines' grammar and never a
   dialect (RFC-0018 in mercury-composable; the Node twin built 2026-11-25 as build plan step 2, from the Python pack's
@@ -381,7 +387,7 @@
   never a mounted route; a behaviour of the edge is first a vector case, then code, in both packs; the grammar's
   messages are the engines' and a pack never grows a dialect; what the engines defer stays deferred until a field
   request; the vector file changes in both packs or in neither.
-  <!-- id: rest-automation-nodejs | created: 2026-11-25 | last_used: 2026-11-25 | uses: 4 | tier: active | origin: 2026-11-25-022427 -->
+  <!-- id: rest-automation-nodejs | created: 2026-11-25 | last_used: 2026-11-30 | uses: 6 | tier: active | origin: 2026-11-25-022427 -->
 
 - **`graph.ingest` reaches a node through the label `_Ingested` and its uniqueness constraint; a match on `key`
   without a label is never written (2026-11-27, PR #150, merge `851896e`, MERGED; the twin of mercury-python #89,
@@ -401,14 +407,14 @@
   its index is the installation's. **How to apply:** a statement that finds an ingested node names the label; a new
   graph tool that writes nodes with a `key` adds it; a schema change never shares a transaction with a write; a
   refusal names its repair; a change to the statements, the messages or the rows is made in both packs the same day.
-  <!-- id: graph-ingest-label-and-constraint | created: 2026-11-27 | last_used: 2026-11-27 | uses: 1 | tier: working | origin: 2026-11-27-205900 -->
+  <!-- id: graph-ingest-label-and-constraint | created: 2026-11-27 | last_used: 2026-11-27 | uses: 1 | tier: active | origin: 2026-11-27-205900 -->
 
 ## Conventions
 
 - Engine-mirrored configuration/logging/trace conventions (see the invariant above and
   `instructions.md`); GitHub flow with tests + a CHANGELOG entry per change
   (CONTRIBUTING.md).
-  <!-- id: conv-github-flow-changelog | created: 2026-08-22 | last_used: 2026-11-25 | uses: 9 | tier: active | origin: 2026-08-22-171916 -->
+  <!-- id: conv-github-flow-changelog | created: 2026-08-22 | last_used: 2026-11-30 | uses: 12 | tier: active | origin: 2026-08-22-171916 -->
 - **Each example app lives in a folder of its own, with a README and its own `resources/` (Eric, 2026-10-01; PR #106).**
   `examples/demo-app/` (the minimal polyglot app: `hello.node`, `hello.declarative`, `hello.chain`, `hello.tokens`, the private
   `demo.suffix.helper` and `demo.health`) and `examples/llm-helper/`; run one as
@@ -429,7 +435,7 @@
   unconfigured during the Bedrock drive ([[llm-helper-app]]); pinned by subprocess tests that run from a decoy working directory.
   Lock-step with the Python pack (`__main__.__file__`, mercury-python #45 merge `a3c5a26`). Upgrade: a layout that kept `resources/` in the
   working directory with the app elsewhere passes `--config` or moves the folder.
-  <!-- id: conv-resources-next-to-the-application-file | created: 2026-10-14 | last_used: 2026-11-25 | uses: 4 | tier: active | origin: 2026-10-14-015422 -->
+  <!-- id: conv-resources-next-to-the-application-file | created: 2026-10-14 | last_used: 2026-11-25 | uses: 4 | tier: archive-candidate | origin: 2026-10-14-015422 -->
 
 - **The previous Node.js port's releases v4.2.40 to v4.3.28 live here as tags and GitHub releases; their branches are gone
   (Eric, 2026-11-13).** Before the August 2026 repurposing this repository held the previous Node.js port, whose releases
@@ -440,7 +446,7 @@
   GitHub keeps only `main` and `gh-pages`. Twins: mercury-composable `historical-releases-tags-and-pages`, mercury
   `historical-releases-tags-and-pages-rust`. **How to apply:** find a legacy release by its tag or release page, never a
   branch; a release published after the fact passes `--latest=false`.
-  <!-- id: historical-releases-tags-and-pages-nodejs | created: 2026-11-13 | last_used: 2026-11-25 | uses: 2 | tier: active | origin: 2026-11-13-025101 -->
+  <!-- id: historical-releases-tags-and-pages-nodejs | created: 2026-11-13 | last_used: 2026-11-25 | uses: 2 | tier: archive-candidate | origin: 2026-11-13-025101 -->
 
 - **The live interop gate is a release convention (Eric, 2026-11-25; the twin of the Python pack's
   `conv-release-interop-gate`, which closed its Blueprint thread `bp-publish-interop-gate` - this pack's closed at publication
@@ -450,7 +456,7 @@
   loop's pack half driven live through both packs). **How to apply:** a release thread names the live drive and the report
   it left before the publication, and a release with no drive is not cut; the cadence and the supply-chain posture stay
   Eric's (design P5/D6).
-  <!-- id: conv-release-interop-gate | created: 2026-11-25 | last_used: 2026-11-25 | uses: 1 | tier: working | origin: 2026-11-25-002457 -->
+  <!-- id: conv-release-interop-gate | created: 2026-11-25 | last_used: 2026-11-25 | uses: 1 | tier: archive-candidate | origin: 2026-11-25-002457 -->
 
 - **A finding kept on purpose says why on its line, and a code-quality round is re-scanned with the IDE's own analyzer
   (the maintainer's ruling in the round of 2026-11-29: "keep the NOSONAR comments with reasons").** The round of
@@ -475,7 +481,7 @@
   #152; the nine of `src/actuator.ts`, `src/bus.ts`, the MCP binding and the demo app, and one more in
   `src/otel/export.ts`, since #153. No marker in the sources is without a reason. The Python pack holds the twin
   of this rule.
-  <!-- id: conv-kept-finding-says-why-and-rescan | created: 2026-11-30 | last_used: 2026-11-30 | uses: 1 | tier: working | origin: 2026-11-30-025548 -->
+  <!-- id: conv-kept-finding-says-why-and-rescan | created: 2026-11-30 | last_used: 2026-11-30 | uses: 3 | tier: active | origin: 2026-11-30-025548 -->
 
 - **A value is read by one rule in both packs and a wrong one is refused by name; a text someone else controls never
   decides how long a tool runs (the loose-ends round, 2026-11-30; PR #153, merge `6c4c5a6`; the Python twin is

@@ -190,7 +190,20 @@
   exists - every traced execution leaves exactly one; before changing a host or client path, ask which side records it in
   the Java engine and mirror that side; a lineage check parses every record of the trace from every process and verifies
   each parent is a span some record owns.
-  <!-- id: trace-records-engine-parity | created: 2026-11-14 | last_used: 2026-11-25 | uses: 3 | tier: archive-candidate | origin: 2026-11-14-115318 -->
+  **Extended 2026-12-05 (the twin of the engines' fix for their HTTP client, mercury-composable #715 and #716):**
+  a function that answers for itself is recorded by the same rule. `stampAnswer` in `bus.ts`, called by
+  `registry.sendEvent`, gives an interceptor's answer - an unmarked envelope sent from inside the execution to the
+  request's reply address - the execution's span, annotations and elapsed time, and the sender and the trace where it
+  has none; the host writes the function's round trip for an interceptor called with the `rpc` tag. A new reply path
+  goes through `sendEvent`, never around it. #158, merge `1dbb20a`, MERGED 2026-12-05; the Python twin is
+  mercury-python #98.
+  **An answer carries the annotations of its execution and no others (the maintainer, 2026-12-05: the packs follow
+  the Java reference implementation):** the worker and `stampAnswer` set an answer's annotations from the
+  execution, as the Java engine's `WorkerHandler` does; this pack had merged them with the envelope's own keys
+  winning, and the Python pack the other way round. A returned envelope transports its body, its headers and its
+  status. An execution without a trace answers with its annotations too, as the Java worker attaches them; a test
+  pins it. #159, merge `5e67a06`, MERGED 2026-12-05; the Python twin is mercury-python #99.
+  <!-- id: trace-records-engine-parity | created: 2026-11-14 | last_used: 2026-12-05 | uses: 5 | tier: active | origin: 2026-11-14-115318 -->
 
 - **The transcript audit store: every model turn recorded by a composable function behind a local event, off the
   turn's path, into PostgreSQL beside the working store - the Node twin of the Python pack's build (RFC-0012 in

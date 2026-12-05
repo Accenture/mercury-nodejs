@@ -97,9 +97,8 @@ export function stampAnswer(event: EventEnvelope,
   if (info.spanId) {
     event.setSpanId(info.spanId);
   }
-  if (Object.keys(info.annotations).length) {
-    event.annotations = { ...info.annotations, ...event.annotations };
-  }
+  // the answer's annotations are the execution's, as a worker's reply holds them
+  event.annotations = { ...info.annotations };
   event.execTime ??= Math.round(Number(process.hrtime.bigint() - execution.started) / 1000) / 1000;
 }
 
@@ -473,9 +472,10 @@ export class EventBus {
       // onto it - the engines' WorkerHandler contract
       reply.setSpanId(info.spanId);
     }
-    if (Object.keys(info.annotations).length) {
-      reply.annotations = { ...info.annotations, ...reply.annotations };
-    }
+    // the answer's annotations are those the execution wrote with annotateTrace: a returned
+    // envelope transports its body, its headers and its status (the Java engine's
+    // WorkerHandler, which sets the response's annotations from the trace)
+    reply.annotations = { ...info.annotations };
     this.forward(emitTrace(delivery, info, startIso, reply.execTime, reply.getStatus(),
       !reply.hasError(), reply.hasError() ? String(reply.body) : undefined));
     return reply;

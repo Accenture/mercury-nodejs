@@ -22,6 +22,15 @@
    `exec_time`, `span_id` and its annotations; a wire request-response call to an interceptor leaves one more record,
    the function's; a function that an interceptor answers through a reply route is traced, as the child of the
    interceptor's span.
+2. **An answer carries the annotations of its execution, and no others.** The worker merged the execution's
+   annotations under those of an envelope that a function returned, so a key that the envelope carried stayed on the
+   answer, over the execution's value for the same key. The Python pack merged them the other way round: a key that
+   both wrote ended with the envelope's value here and with the execution's value there. The Java engine's worker
+   does neither. A returned envelope transports its body, its headers and its status, and the answer's annotations
+   are those the execution wrote; the Rust engine does the same. Both packs now follow that rule, with or without a
+   trace, for a returned answer and for the answer an interceptor sends. **Upgrade note:** read - a function that
+   returned an envelope carrying annotations, such as the reply of a call it passed on, answers without them; an
+   annotation is written with `annotateTrace()`.
 
 ### Changed
 

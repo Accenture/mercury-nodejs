@@ -37,6 +37,16 @@ async function work(): Promise<void> {
   await sleep(WORK_MS + 10);
 }
 
+/** An envelope that carries annotations of its own; the execution annotates, or does not. */
+function labelled(to: string | undefined, note: boolean): EventEnvelope {
+  if (note) {
+    annotateTrace('destination', 'unit-test');
+  }
+  const reply = new EventEnvelope(to, 'labelled');
+  reply.annotations = { destination: 'from-the-envelope', mine: 'x' };
+  return reply;
+}
+
 /** One registry with the functions of these tests, and every trace dataset it emits. */
 class Host {
   readonly registry = new FunctionRegistry();
@@ -85,6 +95,14 @@ class Host {
       this.side.push(raw as EventEnvelope);
     }, { interceptor: true });
     registry.register('unit.callback', async () => null);
+    registry.register('unit.returning.noted', async () => labelled(undefined, true));
+    registry.register('unit.returning.bare', async () => labelled(undefined, false));
+    registry.register('unit.sending.noted', async (_headers, raw) => {
+      registry.sendEvent(labelled((raw as EventEnvelope).replyTo, true));
+    }, { interceptor: true });
+    registry.register('unit.sending.bare', async (_headers, raw) => {
+      registry.sendEvent(labelled((raw as EventEnvelope).replyTo, false));
+    }, { interceptor: true });
   }
 
   of(service: string): Dataset[] {
@@ -198,6 +216,38 @@ test('only the answer takes the execution', () => withHost(async (host) => {
     assert.deepEqual(event.annotations, {});
   }
 }));
+
+for (const route of ['unit.returning.noted', 'unit.sending.noted']) {
+  test(`an answer holds the annotations of its execution and no others (${route})`, () => withHost(async (host) => {
+    // the Java engine's rule: a returned envelope transports its body, its headers and its
+    // status, and the answer's annotations are those the execution wrote with annotateTrace
+    const reply = await host.request(route);
+    assert.equal(reply.body, 'labelled');
+    assert.deepEqual(reply.annotations, NOTE);
+    assert.deepEqual(host.one(route).annotations, NOTE);
+  }));
+}
+
+for (const route of ['unit.returning.bare', 'unit.sending.bare']) {
+  test(`an execution that annotates nothing answers with no annotations (${route})`, () => withHost(async (host) => {
+    const reply = await host.request(route);
+    assert.equal(reply.body, 'labelled');
+    assert.deepEqual(reply.annotations, {});
+    assert.equal(host.one(route).annotations, undefined);
+  }));
+}
+
+for (const route of ['unit.returning.noted', 'unit.sending.noted']) {
+  test(`an execution without a trace answers with its annotations too (${route})`, () => withHost(async (host) => {
+    // the Java engine's worker attaches them whether or not the request carries a trace: a
+    // function there always has a trace context, and without a trace its id is empty
+    const reply = await new PostOffice(undefined, {}, host.registry).request(route, {}, { timeoutMs: 5000 });
+    await sleep(50);
+    assert.equal(reply.traceId, undefined);
+    assert.deepEqual(reply.annotations, NOTE);
+    assert.deepEqual(host.of(route), []);
+  }));
+}
 
 test('a function answered through a reply route runs under the trace', () => withHost(async (host) => {
   const event = new EventEnvelope('unit.manual', {}).setReplyTo('unit.callback')

@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Fixed
+
+1. **The answer of a function that answers for itself carries its execution.** An interceptor answers through its
+   reply address, and the caller writes the trace record of a request-response call from that answer. An answer that
+   a handler built and sent with `registry.sendEvent()` carried nothing of the execution: the record held no
+   `exec_time`, no `span_id` and no annotations, and an engine that called the function through `/api/event` read an
+   answer without them. The answer carried no trace either, so a function that received it through a reply route ran
+   untraced. An unmarked envelope sent from inside an interceptor's execution to the request's reply address now
+   takes the execution's span, its annotations and the time since the execution started, and the sender and the trace
+   where it has none; the error envelope of an uncaught exception takes them too. An envelope to another route is not
+   touched, a stream's segments stay the stream writer's, and an answer passed on from another function keeps that
+   function's `exec_time` and sender. For a request-response call that arrives at `/api/event`, the host now writes
+   the function's round-trip record for an interceptor as it does for a function that returns its answer, also when
+   the call times out; a call without the `rpc` tag keeps the one record its execution writes. The twin of the
+   engines' fix for their HTTP client (mercury-composable #715 and #716). Not covered: a handler that returns before
+   its answer is sent - the worker's own record, written for a call with a reply route, holds the time until the
+   handler returned. **Upgrade note:** read - the record of a request-response call to an interceptor gains
+   `exec_time`, `span_id` and its annotations; a wire request-response call to an interceptor leaves one more record,
+   the function's; a function that an interceptor answers through a reply route is traced, as the child of the
+   interceptor's span.
+
 ### Changed
 
 1. **Git ignores the package tarball that `npm pack` writes.** Packing a release writes

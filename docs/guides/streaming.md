@@ -40,9 +40,12 @@ are dropped.
 
 An interceptor's return value is never auto-replied. To answer single-shot from an
 interceptor (a relay that sometimes buffers, for example), send a plain envelope to
-`event.replyTo` yourself through `registry.sendEvent()`. An uncaught exception
-becomes the standard error envelope to the caller — single-shot before the stream
-starts, in-band after.
+`event.replyTo` yourself through `registry.sendEvent()`. That answer takes the
+execution's span, its trace annotations and its execution time when it is sent, as a
+returned answer does, so the caller's trace record of the call is complete; an answer
+you pass on from another function keeps that function's execution time. An uncaught
+exception becomes the standard error envelope to the caller — single-shot before the
+stream starts, in-band after.
 
 ## How it crosses the wire
 

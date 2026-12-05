@@ -6,7 +6,7 @@
  * TypedLambdaFunction — and return the reply body (or an EventEnvelope for
  * full control of status and reply headers).
  */
-import { EventBus } from './bus.js';
+import { EventBus, stampAnswer } from './bus.js';
 import type { EventEnvelope } from './envelope.js';
 
 /**
@@ -109,6 +109,8 @@ export class FunctionRegistry {
     if (!route) {
       return false;
     }
+    // the answer of a function that answers for itself carries its execution
+    stampAnswer(event);
     if (this.bus.offerSink(route, event)) {
       return true;
     }

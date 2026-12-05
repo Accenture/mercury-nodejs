@@ -55,7 +55,7 @@ import { enabled as logContextEnabled } from './log-context.js';
 import { activate as activateOtelForwarder } from './otel/index.js';
 import { defaultRegistry, FunctionRegistry, ServiceDef } from './registry.js';
 import { readBody, RestAutomation, restError, unrendered } from './rest-automation.js';
-import { MY_CID_TAG, MY_CORRELATION_ID } from './trace.js';
+import { MY_CID_TAG, MY_CORRELATION_ID, RPC_TAG } from './trace.js';
 
 const OCTET_STREAM = 'application/octet-stream';
 // the engines' reserved route name for the Event-over-HTTP ingress
@@ -371,6 +371,12 @@ export class EventApiServer {
     const bus = this.registry.bus;
     const [sinkRoute, queue] = bus.openSink();
     const capable = String(req.headers['accept'] ?? '').includes(TEXT_EVENT_STREAM);
+    // the execution of a request-response call writes no record of its own (the rpc tag), so
+    // the host writes the function's round trip, as it does for a function that returns its
+    // answer; any other call leaves the record its execution writes
+    const rpc = event.tags[RPC_TAG] ? edge : undefined;
+    const dispatched = isoUtc();
+    const started = process.hrtime.bigint();
     try {
       const handlerEvent = new EventEnvelope(event.to, event.body, headers);
       handlerEvent.setReplyTo(sinkRoute);
@@ -398,6 +404,8 @@ export class EventApiServer {
       if (!first) {
         log.warn(`Event ${event.to} timeout for ${ttl} ms ` +
           `(trace_id=${event.traceId ?? 'none'})`);
+        rpc?.recordFunction(event.sender,
+          new EventEnvelope().setStatus(408).setBody(`Timeout for ${ttl} ms`), dispatched, started);
         edge?.recordEdge(408, `Timeout for ${ttl} ms`);
         transportError(res, 408, `Timeout for ${ttl} ms`);
         return;
@@ -409,6 +417,8 @@ export class EventApiServer {
         log.info(`Handled ${event.to} status=${first.getStatus()} ` +
           `exec_time=${first.execTime ?? 0}ms trace_id=${event.traceId ?? 'none'}`);
         const [status, error] = relay(res, event.to, first);
+        // the function answered - its own record stands whatever becomes of the reply
+        rpc?.recordFunction(event.sender, first, dispatched, started);
         edge?.recordEdge(status, error);
         return;
       }

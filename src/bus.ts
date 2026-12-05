@@ -37,6 +37,7 @@ import { EventEnvelope, isoUtc } from './envelope.js';
 import { AppException } from './exceptions.js';
 import { getLogger } from './log.js';
 import type { ServiceDef } from './registry.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
 import { appOrigin } from './actuator.js';
 import { DISTRIBUTED_TRACE_FORWARDER, MY_CID_TAG, MY_CORRELATION_ID, RPC_TAG, runWithTrace, TraceInfo } from './trace.js';
@@ -52,6 +53,54 @@ export class DeliveryTimeout extends Error {
     this.name = 'DeliveryTimeout';
     this.ttlMs = ttlMs;
   }
+}
+
+/** One execution of an interceptor: what its answer takes from it. */
+interface Execution {
+  info: TraceInfo;
+  replyTo: string | undefined;
+  started: bigint;
+}
+
+// The interceptor execution that the current code runs in. An interceptor answers for itself,
+// so no worker shapes its answer: the answer takes the execution's context when it is sent.
+const executions = new AsyncLocalStorage<Execution | undefined>();
+
+/** True for a stream's segment (event-stream.ts imports this module, so the marker is read here). */
+function isStreamSegment(event: EventEnvelope): boolean {
+  return Object.keys(event.headers).some((key) => key.toLowerCase() === 'x-event-stream');
+}
+
+/**
+ * Give the answer of an interceptor what a worker gives the reply of a function that returns
+ * it: the execution's span, its annotations and the time it took - the caller writes the
+ * record of a request-response call from them - and the sender and the trace, so a function
+ * that receives the answer through a reply route runs under the trace, as the child of this
+ * execution.
+ *
+ * The answer is an unmarked envelope sent from inside the execution to the request's reply
+ * address. An envelope to another route is not one, and a stream's segments are the stream
+ * writer's. An answer that another function wrote keeps that function's sender and time.
+ */
+export function stampAnswer(event: EventEnvelope,
+                            execution: Execution | undefined = executions.getStore()): void {
+  if (!execution?.replyTo || event.to !== execution.replyTo || isStreamSegment(event)) {
+    return;
+  }
+  const info = execution.info;
+  if (!event.sender && info.route) {
+    event.setFrom(info.route);
+  }
+  if (info.traceId && !event.traceId) {
+    event.setTrace(info.traceId, info.tracePath ?? execution.replyTo);
+  }
+  if (info.spanId) {
+    event.setSpanId(info.spanId);
+  }
+  if (Object.keys(info.annotations).length) {
+    event.annotations = { ...info.annotations, ...event.annotations };
+  }
+  event.execTime ??= Math.round(Number(process.hrtime.bigint() - execution.started) / 1000) / 1000;
 }
 
 /** The 202 drop-n-forget acknowledgement (EventApiService shape). */
@@ -309,7 +358,8 @@ export class EventBus {
         // workers are long-lived loops created lazily on first use, so they
         // would inherit the creating caller's trace store - detach so nothing
         // from an arbitrary first caller leaks into later executions' logs
-        void runWithTrace(undefined, () => this.runWorker(created));
+        // a worker is created by whoever calls first: it runs with a clean context
+        void executions.run(undefined, () => runWithTrace(undefined, () => this.runWorker(created)));
       }
     }
     return mailbox;
@@ -446,13 +496,15 @@ export class EventBus {
     const info = traceInfoOf(delivery, myCid);
     const startIso = isoUtc();
     const start = process.hrtime.bigint();
+    // the answer that the handler sends to its reply address takes this execution's context
+    const execution: Execution = { info, replyTo: event.replyTo, started: start };
     let error: unknown;
     try {
-      await runWithTrace(info, async () =>
-        await delivery.service.handler(headers, event));
+      await executions.run(execution, () => runWithTrace(info, async () =>
+        await delivery.service.handler(headers, event)));
     } catch (e) {
       error = e;
-      this.replyInterceptorError(delivery.service.route, event, e);
+      this.replyInterceptorError(delivery.service.route, event, e, execution);
     }
     let status = 200;
     if (error instanceof AppException) {
@@ -495,7 +547,8 @@ export class EventBus {
     this.router(new EventEnvelope(DISTRIBUTED_TRACE_FORWARDER, dataset));
   }
 
-  private replyInterceptorError(route: string, event: EventEnvelope, e: unknown): void {
+  private replyInterceptorError(route: string, event: EventEnvelope, e: unknown,
+                                execution: Execution): void {
     let error: EventEnvelope;
     if (e instanceof AppException) {
       error = new EventEnvelope().setStatus(e.status).setBody(e.message);
@@ -510,8 +563,11 @@ export class EventBus {
     if (event.cid) {
       error.setCorrelationId(event.cid);
     }
-    const delivered = Boolean(
-      event.replyTo && this.router?.(error.setTo(event.replyTo)));
+    if (event.replyTo) {
+      // the handler's context has ended, so the error takes the execution's here
+      stampAnswer(error.setTo(event.replyTo), execution);
+    }
+    const delivered = Boolean(event.replyTo && this.router?.(error));
     if (!delivered) {
       log.warn(`Interceptor ${route} ended with status ` +
         `${error.getStatus()} - ${error.body}`);

@@ -1707,6 +1707,9 @@ authored on the engine — use the
    a date or null. Never <code>yes</code>/<code>no</code>/<code>on</code>/<code>off</code>, <code>010</code>, <code>0o10</code>, <code>0b101</code>, <code>1:30</code>, <code>16_000</code>, an
    unquoted date or the merge key <code>&lt;&lt;</code> — the Java engine reads those another way
    (<a href="../configuration-reference/#how-a-yaml-file-is-read">the rule</a>).</li>
+<li>A log line and an error message hold no credential and no personal data. A URL in a line goes
+   through <code>maskUrl()</code>; a credential for a peer travels in a request header, never in an
+   endpoint URL (<a href="../config-logging-actuators/#log-content">what the log holds</a>).</li>
 </ol>
 <h2 id="the-contract">The contract<a class="headerlink" href="#the-contract" title="Permanent link">&para;</a></h2>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="k">import</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">AppException</span><span class="p">,</span><span class="w"> </span><span class="nx">PostOffice</span><span class="p">,</span><span class="w"> </span><span class="nx">annotateTrace</span><span class="p">,</span><span class="w"> </span><span class="nx">getLogger</span><span class="p">,</span><span class="w"> </span><span class="nx">getTrace</span><span class="p">,</span>

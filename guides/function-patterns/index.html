@@ -1753,6 +1753,11 @@ engines' relay contract (octet-stream envelope, <code>x-ttl</code>, trace header
 <a id="__codelineno-6-2" name="__codelineno-6-2" href="#__codelineno-6-2"></a><span class="kd">const</span><span class="w"> </span><span class="nx">reply</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">await</span><span class="w"> </span><span class="nx">po</span><span class="p">.</span><span class="nx">request</span><span class="p">(</span><span class="s1">'hello.python'</span><span class="p">,</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">text</span><span class="o">:</span><span class="w"> </span><span class="s1">'hi'</span><span class="w"> </span><span class="p">},</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="nx">timeoutMs</span><span class="o">:</span><span class="w"> </span><span class="mf">5000</span><span class="w"> </span><span class="p">});</span>
 </code></pre></div>
 <p>The reply envelope is authoritative in every mode: inspect <code>reply.getStatus()</code>.</p>
+<p>An endpoint holds no user id and no password. A peer that needs authentication takes an access
+token or an API key in a request header, which <code>new PostOffice(endpoint, securityHeaders)</code> sends
+with every call. An endpoint such as <code>http://user:password@peer:8085/api/event</code> is refused with a
+400 before anything is sent, by the engines' text, which names the fault and does not repeat the
+endpoint.</p>
 
 
 

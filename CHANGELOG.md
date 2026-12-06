@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+### Added
+
+1. **`extensions/log-masking`, an elective filter for the logger.** The pack masks what its own lines write
+   (Security 1 to 4); what the lines of an application's functions hold is the application's to know. The extension
+   applies the rules of a `log-masking.yaml` file to a line before the pack's writer writes it: to a line's message
+   after its arguments are joined to it, and to each text value of a structured message such as a trace record. A
+   rule has a `name`, a `pattern` and an optional `replacement` (`***`) and `ignore.case`; it replaces what its
+   pattern matches or, when the pattern has a capture group, its first group only, so `password=sample-word` is
+   written `password=***`. A text longer than `masking.max.length` (8192) is written cut at that length, with a
+   mark. An application copies `log-masking.mjs` next to its file and a rule file into its `resources` folder and
+   calls `install()`; a rule file that is not there, or that holds a rule which cannot be used, stops the start by
+   the rule's name. The Node.js twin of the Java engine's `extensions/log-masking` and of the Rust engine's
+   `mercury-log-masking` crate (RFC-0019 in mercury-composable), with the same rule file, the same sample and the
+   same vector file, `test/vectors/log-masking-vectors.json` (27 texts, 6 structured messages and 15 refused rule
+   files). It is elective and a best effort: nothing is filtered until an application adopts it, it masks what its
+   rules match and nothing else, and the sample file is a few rules to start from. It does not reach the `context`
+   block of the JSON formats, a line printed with `console.log`, an exported span or the transcript audit store.
+   Measured through the pack's writer with stdout turned off: about 1,950,000 lines per second without the filter
+   and about 380,000 with the four sample rules. The guide is *Log Masking*. **Upgrade note:** none - nothing
+   changes for an application that does not adopt it.
+2. **`setLogWriter()` and `getLogWriter()`, the hook of the pack's logger.** Every line that passes the level
+   reaches the writer as `{ level, source, message }`, the trace records included. `setLogWriter()` puts a writer
+   of the application in the pack's place, and one that wraps the writer in force keeps the pack's formats.
+   `LogLine`, `LogWriter` and `Level` are the types. **Upgrade note:** none.
+
 ### Fixed
 
 1. **The answer of a function that answers for itself carries its execution.** An interceptor answers through its

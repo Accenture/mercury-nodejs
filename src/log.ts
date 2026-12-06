@@ -21,6 +21,10 @@
  *
  * maskUrl is the rule for a URL in a line or a trace annotation: no user id,
  * no password, no query string, no fragment.
+ *
+ * The writer is the hook: every line that passes the level reaches it as a
+ * LogLine, and an application may put a writer of its own around the pack's
+ * (setLogWriter) - the log-masking extension does.
  */
 import { appConfig } from './config.js';
 import { logContextConfig } from './log-context.js';
@@ -141,12 +145,52 @@ function renderMessage(message: LogMessage, args: unknown[]): LogMessage {
     : head;
 }
 
+/** A line on its way to the writer: after its arguments are rendered, before it is formatted. */
+export interface LogLine {
+  level: Level;
+  /** The emitting logger: its name, or an unnamed logger's call site as name:line. */
+  source: string;
+  /** A text, or a structured message - an object that the JSON formats keep as one. */
+  message: LogMessage;
+}
+
+/** What takes a line and writes it. */
+export type LogWriter = (line: LogLine) => void;
+
+let writer: LogWriter = writeLine;
+
+/** The writer in force: the pack's own, or the one an application set. */
+export function getLogWriter(): LogWriter {
+  return writer;
+}
+
+/**
+ * Put a writer in the pack's place - the hook for an application that reads, changes or drops a
+ * line before it is written. A writer that wraps the one in force (getLogWriter) keeps the pack's
+ * formats: it hands the line on, as it is or changed. Every line of the application passes through
+ * the writer, the trace records included; it runs for every line, so it is the application's to
+ * keep light. It sees a line before it is formatted: the context block of the JSON formats is
+ * added after it. Without an argument the pack's own writer is back in force.
+ *
+ * @returns the writer that was in force
+ */
+export function setLogWriter(next?: LogWriter): LogWriter {
+  const before = writer;
+  writer = next ?? writeLine;
+  return before;
+}
+
 function write(level: Level, name: string | undefined, message: LogMessage, args: unknown[]): void {
   setup();
   // the trace record is written whatever the configured level says, through this writer
   if (LEVELS.indexOf(level) < minLevel && name !== TRACE_RECORD_LOGGER) return;
-  const rendered = renderMessage(message, args);
-  const source = name ?? callSite();
+  writer({ level, source: name ?? callSite(), message: renderMessage(message, args) });
+}
+
+/** The pack's writer: one line in the configured format, to stdout. */
+export function writeLine(line: LogLine): void {
+  setup();
+  const { level, source, message: rendered } = line;
   if (logFormat === 'json' || logFormat === 'compact') {
     const entry: Record<string, unknown> = {
       time: timestamp(),

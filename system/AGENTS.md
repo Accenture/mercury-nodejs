@@ -34,7 +34,7 @@ wrapper's docs cover only the Node.js function surface.
 |------|------|
 | `src/` | the `mercury-composable` package — `Platform`, `PostOffice`, `EventEnvelope`, actuator routes |
 | `examples/` | runnable reference functions |
-| `extensions/` | function hosts that add a capability to an installation — the LLM helper (`llm.chat`, `llm.stream`) |
+| `extensions/` | function hosts that add a capability to an installation — the LLM helper (`llm.chat`, `llm.stream`) - and `log-masking`, an elective filter for the logger that an application copies next to its file |
 | `docs/` | the MkDocs guide site source |
 | `test/` | unit and integration tests |
 

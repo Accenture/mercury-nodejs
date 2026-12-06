@@ -29,6 +29,7 @@ import {
   X_EVENT_STREAM
 } from './event-stream.js';
 import { AppException } from './exceptions.js';
+import { holdsUserInformation } from './log.js';
 import { defaultRegistry, FunctionRegistry } from './registry.js';
 import { getTrace, MY_CID_TAG, RPC_TAG } from './trace.js';
 
@@ -41,6 +42,23 @@ export interface CallOptions {
   endpoint?: string;
   fromRoute?: string;
   cid?: string;
+}
+
+/** The Java engine's text for such a target (EventEmitter). */
+const NO_CREDENTIAL_IN_TARGET = 'Event-over-HTTP target must not contain a user id or a password - ' +
+  'send an access token or an API key in a request header';
+
+/**
+ * An Event-over-HTTP target holds no user id and no password: a peer that needs
+ * authentication takes an access token or an API key in a request header. The
+ * call is refused before anything is sent, by a text that names the fault and
+ * never the target - this runtime's fetch refuses such a URL by a text that
+ * repeats it.
+ */
+function refuseCredential(url: string): void {
+  if (holdsUserInformation(url)) {
+    throw new AppException(400, NO_CREDENTIAL_IN_TARGET);
+  }
 }
 
 export class PostOffice {
@@ -183,6 +201,7 @@ export class PostOffice {
       // no endpoint = local: the engines' semantics for an in-app po call
       return this.callLocal(route, body, options, isAsync);
     }
+    refuseCredential(url);
     const timeoutMs = options.timeoutMs ?? 30000;
     const event = this.buildEvent(route, body, options);
     if (!isAsync) {
@@ -243,6 +262,7 @@ export class PostOffice {
       yield* this.streamLocal(route, event, timeoutMs);
       return;
     }
+    refuseCredential(url);
     yield* this.streamRemote(url, event, timeoutMs);
   }
 

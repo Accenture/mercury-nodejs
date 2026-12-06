@@ -35,7 +35,7 @@
 import { timerMs } from './config.js';
 import { EventEnvelope, isoUtc } from './envelope.js';
 import { AppException } from './exceptions.js';
-import { getLogger } from './log.js';
+import { getLogger, TRACE_RECORD_LOGGER } from './log.js';
 import type { ServiceDef } from './registry.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
@@ -147,7 +147,7 @@ function headersView(delivery: Delivery, myCid: string | undefined): Record<stri
 }
 
 // the engines' distributed-trace log stream (Java Telemetry parity)
-const telemetryLog = getLogger('distributed.tracing');
+const telemetryLog = getLogger(TRACE_RECORD_LOGGER);
 
 /**
  * The execution's trace context. Under a trace, every execution mints its own

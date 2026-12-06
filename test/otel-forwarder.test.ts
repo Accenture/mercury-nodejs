@@ -336,6 +336,46 @@ test('a misconfigured endpoint is refused at construction', () => {
   assert.throws(() => new Exporter(fixedSettings('ftp://collector/v1/traces')));
 });
 
+test('a refused endpoint is named without its query string', () => {
+  // a refusal quotes the endpoint as a line writes a URL (RFC-0019): without a query string
+  assert.throws(() => new Exporter(fixedSettings('ftp://collector.example.com/v1/traces?api-token=sample-word')),
+    (e: unknown) => {
+      const text = (e as Error).message;
+      assert.ok(text.includes("otel.exporter.otlp.endpoint='ftp://collector.example.com/v1/traces' must be"), text);
+      assert.ok(!text.includes('sample-word'), text);
+      return true;
+    });
+});
+
+test('an endpoint with a user id and a password is refused by name', () => {
+  // the credential of an OTLP backend travels in otel.exporter.otlp.headers; this runtime's fetch
+  // refuses such a URL at every export, by a text that repeats it
+  assert.throws(() => new Exporter(fixedSettings('https://sample-user:sample-word@collector.example.com/v1/traces')),
+    (e: unknown) => (e as Error).message === 'otel.exporter.otlp.endpoint must not contain a user id or a password - ' +
+      'send the credential in otel.exporter.otlp.headers');
+});
+
+test('the start-up line writes the endpoint without its query string', () => {
+  const chunks: string[] = [];
+  const original = process.stdout.write;
+  process.stdout.write = ((chunk: string | Uint8Array) => {
+    chunks.push(String(chunk));
+    return true;
+  }) as typeof process.stdout.write;
+  let exporter;
+  try {
+    exporter = activate(configWith({ 'otel.forwarding': 'true',
+      'otel.exporter.otlp.endpoint': 'http://127.0.0.1:4318/v1/traces?api-token=sample-word' }), new FunctionRegistry());
+  } finally {
+    process.stdout.write = original;
+  }
+  const text = chunks.join('');
+  // the export still goes to the endpoint as configured
+  assert.ok(exporter?.endpoint.endsWith('?api-token=sample-word'));
+  assert.ok(text.includes('OTLP endpoint=http://127.0.0.1:4318/v1/traces, '), text);
+  assert.ok(!text.includes('sample-word'), text);
+});
+
 // ---------------------------------------------------------------------------
 // the exporter against the collector
 // ---------------------------------------------------------------------------

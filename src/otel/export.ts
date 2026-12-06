@@ -16,8 +16,8 @@
  * never rendered, so no credential can reach the log.
  */
 import { timerMs } from '../config.js';
-import { getLogger } from '../log.js';
-import { ENDPOINT, ForwarderSettings } from './config.js';
+import { getLogger, holdsUserInformation, maskUrl } from '../log.js';
+import { ENDPOINT, ForwarderSettings, HEADERS } from './config.js';
 import { encodeExportRequest, partialSuccess } from './otlp.js';
 import { hex, Span } from './span.js';
 
@@ -58,8 +58,14 @@ export function validateEndpoint(url: string): string {
     parsed = undefined;
   }
   if (!parsed || !['http:', 'https:'].includes(parsed.protocol) || !parsed.host) {
-    throw new Error(`${ENDPOINT}='${url}' must be an http(s) URL including the signal path, ` +
+    // a refusal quotes the endpoint as a line writes a URL
+    throw new Error(`${ENDPOINT}='${maskUrl(trimmed)}' must be an http(s) URL including the signal path, ` +
       'e.g. http://localhost:4318/v1/traces');
+  }
+  if (holdsUserInformation(trimmed)) {
+    // the backend's credential has a setting of its own, and this runtime's fetch refuses such a
+    // URL at every export, by a text that repeats it
+    throw new Error(`${ENDPOINT} must not contain a user id or a password - send the credential in ${HEADERS}`);
   }
   return trimmed;
 }

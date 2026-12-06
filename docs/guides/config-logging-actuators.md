@@ -50,6 +50,64 @@ call site as `name:line`, under the label the Java engine's JSON layout uses) an
 `message`, plus `context` inside a traced request. The level comes from the `LOG_LEVEL`
 environment variable when set, else `log.level`.
 
+The level does not decide whether a trace record is written: a traced function's record on the
+`distributed.tracing` logger is written when the function ends, at `WARN` and `ERROR` too, as
+in the engines. The record still passes through the pack's writer. The level `DEBUG` is a
+development setting.
+
+## What the log holds, and what the pack masks {#log-content}
+
+A credential in a function's input or in the configuration is not the problem; a credential in
+the application log is. The pack writes its own lines by the rules of the Java and Rust engines
+([What the log holds, and what the engine masks](https://accenture.github.io/mercury-composable/guides/observability/#log-content)).
+The masks are a best effort: they cover the lines of the table, and the list after it says what
+is written as it is.
+
+| Value | Where it is written | What the pack does |
+|---|---|---|
+| The trace path | `path` in every trace record of a request that arrives at a `rest.yaml` entry; `tracePath` in a function's trace context and in the `context` block of the JSON formats; the `path` attribute of an exported span; the `trace_path` column of the transcript audit store | Writes the method and the path. The query string and a fragment are left out, and a function reads its parameters from the request as before |
+| A URL | The start-up line of the OpenTelemetry forwarder; the lines of `ask-person` that name a graph's entry and the reply page; a refusal that quotes a configured URL | Writes it through `maskUrl()`: a user id and a password become `***`, and the query string and the fragment are left out |
+| A target with a user id and a password | An Event-over-HTTP endpoint of `PostOffice`; `otel.exporter.otlp.endpoint` | Refuses it by a text that names the fault and does not repeat the target: the call with a 400 before anything is sent, the forwarder when the application starts |
+| A credential header | The start-up lines of the OpenTelemetry forwarder | Writes the names of the headers and not their values |
+| The trace record | The `distributed.tracing` logger | Writes it whatever the log level says. It holds a function's error text and its annotations |
+| An error | The line for a function that fails when no caller waits (`Async event ... ended with status`), and the line for an interceptor that fails | Writes the status and the error text as they are |
+
+**What is declared and not masked:**
+
+- **Where a credential travels.** The pack masks what it writes. It does not change a request, an
+  event, a function's input or the configuration.
+- **A path.** A path parameter is part of the path and is written, and so is a secret inside a
+  path segment.
+- **A payload.** A function's own lines are the function's. Keep a request body, a response body
+  and a model's text out of a line.
+- **An error text.** The text of an `AppException` and of an uncaught error is written in the
+  trace record and in the lines of the table. Keep a credential and personal data out of an error
+  message.
+- **The application's own values.** What a function passes to `annotateTrace()` and what it logs.
+- **The level.** `DEBUG` is for development.
+- **The trace record.** No level turns it off. A writer that an installation puts around the
+  pack's can.
+- **The libraries' own lines,** and the text of a library's error. The MCP binding writes the
+  error text of the MCP SDK when a server cannot be reached, and this runtime's `fetch` repeats a
+  URL that it refuses.
+- **The lines that name a person on purpose.** `ask-person` and `agent-question` write who decided
+  a question: the line is the trail of an approval.
+
+`maskUrl()` is public, for the application that writes a connection URL in a line of its own:
+
+```javascript
+import { getLogger, maskUrl } from 'mercury-composable';
+
+const log = getLogger('my-app');
+log.info(`Cache at ${maskUrl(cacheUrl)}`);  // redis://***@cache:6379/0
+```
+
+The rule reads a text and not a parsed URL, so it takes a `redis://`, a `mongodb://` and a
+`jdbc:` URL as it takes an `https://` one. Its limits are declared with the rule: a path is
+written as it is, and a password that holds an unencoded `/`, `?` or `#` ends the authority
+early, so percent-encode such a password or keep it out of the URL. The function and its vector
+file (`test/vectors/mask-url-vectors.json`) are the same in the four runtimes.
+
 ## Distributed tracing — the OpenTelemetry forwarder (opt-in)
 
 Every traced execution leaves one distributed-trace dataset on the `distributed.tracing`
@@ -108,6 +166,9 @@ any other rejection is logged once with the status, the backend's message and a 
 (`HTTP 401 ... | the backend rejected the credential itself - check otel.exporter.otlp.headers`).
 The start-up line confirms the configuration:
 `OpenTelemetry trace forwarder ready - service=..., OTLP endpoint=..., compression=none, credential headers=[...]`.
+It writes the endpoint without a query string. The backend's credential belongs in
+`otel.exporter.otlp.headers`: an endpoint that holds a user id and a password stops the start, by a
+text that names the key and does not repeat the endpoint.
 
 Differences from the engines: only `none` compression is honoured (a warning otherwise);
 `otel.exporter.otlp.connect.timeout` has no effect — `otel.exporter.otlp.timeout` bounds the

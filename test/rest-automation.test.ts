@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as http from 'node:http';
+import * as net from 'node:net';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { after, before, describe, test } from 'node:test';
@@ -813,7 +814,8 @@ describe('the edge over HTTP', () => {
     const { status } = await exchange(`${base}/api/traced?flag=on`, 'GET',
       { traceparent: `00-${upstreamTrace}-${upstreamSpan}-01`, 'X-Correlation-Id': 'biz-9' });
     assert.equal(status, 200);
-    assert.deepEqual(probe.trace, [upstreamTrace, 'GET /api/traced?flag=on', 'biz-9']);
+    // the trace path is the method and the path: the query string is left out (RFC-0019)
+    assert.deepEqual(probe.trace, [upstreamTrace, 'GET /api/traced', 'biz-9']);
     await waitFor(() => {
       const services = new Set(probe.datasets.map((d) => d.trace.service));
       return services.has('http.request') && services.has('trace.probe');
@@ -822,14 +824,31 @@ describe('the edge over HTTP', () => {
     const fn = probe.datasets.find((d) => d.trace.service === 'trace.probe')!.trace;
     assert.equal(edge.id, upstreamTrace);
     assert.equal(edge.parent_span_id, upstreamSpan);
-    assert.equal(edge.path, 'GET /api/traced?flag=on');
+    assert.equal(edge.path, 'GET /api/traced');
     assert.equal(edge.status, 200);
     assert.equal(edge.success, true);
     assert.ok(!('from' in edge));
     assert.equal(fn.parent_span_id, edge.span_id);
     assert.equal(fn.from, 'http.request');
-    assert.equal(fn.path, 'GET /api/traced?flag=on');
+    assert.equal(fn.path, 'GET /api/traced');
     assert.ok('round_trip' in fn);
+  });
+
+  test('the trace path leaves a fragment out', async () => {
+    // a browser sends no fragment; where a client does, the trace path ends before it
+    const { port } = new URL(base);
+    const answer = await new Promise<string>((resolve, reject) => {
+      const socket = net.connect(Number(port), '127.0.0.1', () => {
+        socket.write('GET /api/traced?flag=on#top HTTP/1.1\r\nHost: localhost\r\n' +
+          'traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\nConnection: close\r\n\r\n');
+      });
+      const chunks: Buffer[] = [];
+      socket.on('data', (chunk: Buffer) => chunks.push(chunk));
+      socket.on('end', () => resolve(Buffer.concat(chunks).toString('latin1')));
+      socket.on('error', reject);
+    });
+    assert.ok(answer.startsWith('HTTP/1.1 200 '), answer.slice(0, 40));
+    assert.equal(probe.trace?.[1], 'GET /api/traced');
   });
 
   test('content negotiation', async () => {

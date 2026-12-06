@@ -14,7 +14,7 @@
 import { switchValue } from '../config.js';
 import type { AppConfig } from '../config.js';
 import { AppException } from '../exceptions.js';
-import { getLogger } from '../log.js';
+import { getLogger, maskUrl } from '../log.js';
 import type { FunctionRegistry } from '../registry.js';
 import { DISTRIBUTED_TRACE_FORWARDER } from '../trace.js';
 import { FORWARDING_SWITCH, HEADERS, settingsFromConfig } from './config.js';
@@ -84,7 +84,7 @@ export function activate(config: AppConfig, registry: FunctionRegistry): Exporte
   const exporter = new Exporter(settingsFromConfig(config));
   const names = exporter.headerNames();
   log.info(`OpenTelemetry trace forwarder ready - service=${exporter.serviceName}, OTLP ` +
-    `endpoint=${exporter.endpoint}, compression=${exporter.compression}, credential ` +
+    `endpoint=${maskUrl(exporter.endpoint)}, compression=${exporter.compression}, credential ` +
     `headers=${JSON.stringify(names)}`);
   if (!names.length) {
     log.info(`No OTLP credential header yet (${HEADERS} unset) - it is re-read on every export, ` +

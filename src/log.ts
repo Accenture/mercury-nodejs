@@ -14,10 +14,71 @@
  * under the label the Java engine's JSON layout uses) and message; inside a
  * traced request, the JSON presentations add the application log "context"
  * block (the engines' app-log-context feature - see log-context.ts).
+ *
+ * A traced function's record is written whatever the level says: the writer
+ * exempts the distributed.tracing logger from the configured level. The record
+ * passes through the writer, as every line does.
+ *
+ * maskUrl is the rule for a URL in a line or a trace annotation: no user id,
+ * no password, no query string, no fragment.
  */
 import { appConfig } from './config.js';
 import { logContextConfig } from './log-context.js';
 import { getTrace } from './trace.js';
+
+/** The logger of the distributed-trace records - the name the engines use. */
+export const TRACE_RECORD_LOGGER = 'distributed.tracing';
+
+const SCHEME_END = '://';
+const MASKED = '***';
+
+/**
+ * Where the user information of a URL lies: the start of its authority and the
+ * last @ inside it, or undefined when the text has none. The authority is what
+ * follows the first ://, up to the first /, ? or #, or the end of the text.
+ */
+function userInformation(text: string): { authority: number; at: number } | undefined {
+  const scheme = text.indexOf(SCHEME_END);
+  if (scheme === -1) return undefined;
+  const authority = scheme + SCHEME_END.length;
+  let end = text.length;
+  for (const mark of ['/', '?', '#']) {
+    const found = text.indexOf(mark, authority);
+    if (found !== -1 && found < end) end = found;
+  }
+  const at = text.lastIndexOf('@', end - 1);
+  return at < authority ? undefined : { authority, at };
+}
+
+/** True when the authority of a URL holds a user id or a password. */
+export function holdsUserInformation(url: string): boolean {
+  return userInformation(url) !== undefined;
+}
+
+/**
+ * Prepare a URL for a log line or a trace annotation: a user id and a password
+ * are written as ***, and the query string and the fragment are left out.
+ *
+ * The rule works on the text and not through a URL parser, so a redis://,
+ * mongodb:// or jdbc: URL is read as an https:// one is. When the text holds
+ * ://, its authority is what follows the first ://, up to the first /, ? or #,
+ * or the end of the text; when the authority holds an @, the part of the
+ * authority before its last @ becomes ***. Then the text is cut at its first ?
+ * or #. No text is returned as it is.
+ *
+ * A best effort, with declared limits: a path is written as it is, and a
+ * password that holds an unencoded /, ? or # ends the authority early, for this
+ * rule as for the client that is given the URL. The request itself is never
+ * changed: the rule is for what is written. The same rule and the same vector
+ * file in the Java and Rust engines and the Python pack.
+ */
+export function maskUrl<T extends string | null | undefined>(url: T): T {
+  if (!url) return url;
+  const cuts = [url.indexOf('?'), url.indexOf('#')].filter((at) => at !== -1);
+  const text = cuts.length ? url.slice(0, Math.min(...cuts)) : url;
+  const found = userInformation(text);
+  return (found ? text.slice(0, found.authority) + MASKED + text.slice(found.at) : text) as T;
+}
 
 const LEVELS = ['DEBUG', 'INFO', 'WARN', 'ERROR'] as const;
 export type Level = (typeof LEVELS)[number];
@@ -82,7 +143,8 @@ function renderMessage(message: LogMessage, args: unknown[]): LogMessage {
 
 function write(level: Level, name: string | undefined, message: LogMessage, args: unknown[]): void {
   setup();
-  if (LEVELS.indexOf(level) < minLevel) return;
+  // the trace record is written whatever the configured level says, through this writer
+  if (LEVELS.indexOf(level) < minLevel && name !== TRACE_RECORD_LOGGER) return;
   const rendered = renderMessage(message, args);
   const source = name ?? callSite();
   if (logFormat === 'json' || logFormat === 'compact') {

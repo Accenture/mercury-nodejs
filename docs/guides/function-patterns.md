@@ -165,3 +165,9 @@ const reply = await po.request('hello.python', { text: 'hi' }, { timeoutMs: 5000
 ```
 
 The reply envelope is authoritative in every mode: inspect `reply.getStatus()`.
+
+An endpoint holds no user id and no password. A peer that needs authentication takes an access
+token or an API key in a request header, which `new PostOffice(endpoint, securityHeaders)` sends
+with every call. An endpoint such as `http://user:password@peer:8085/api/event` is refused with a
+400 before anything is sent, by the engines' text, which names the fault and does not repeat the
+endpoint.

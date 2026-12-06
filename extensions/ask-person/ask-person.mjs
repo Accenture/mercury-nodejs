@@ -35,7 +35,8 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-  AppException, appConfig, AsyncHttpRequest, defaultRegistry, EventEnvelope, getLogger, isoUtc, loadConfig, platform, PostOffice, preload
+  AppException, appConfig, AsyncHttpRequest, defaultRegistry, EventEnvelope, getLogger, isoUtc, loadConfig, maskUrl, platform, PostOffice,
+  preload
 } from 'mercury-composable';
 
 const log = getLogger('ask-person');
@@ -1476,7 +1477,7 @@ async function engine(request, timeoutMs) {
     return mapOutcome(response.status, await response.text(), null);
   } catch (error) {
     const name = error?.cause?.code ?? error?.name ?? 'Error';
-    log.warn(`The graph at ${request.url} did not answer - ${name}`);
+    log.warn(`The graph at ${maskUrl(request.url)} did not answer - ${name}`);
     return mapOutcome(null, null, name);
   }
 }
@@ -1643,7 +1644,7 @@ export async function boot() {
     sweeper = setInterval(() => { sweep().catch(() => {}); }, config.auditSweepMs);
     sweeper.unref();
   }
-  log.info(`person.ask ready - ${config.channels.length} channel(s) ${JSON.stringify(config.channels)}, ${Object.keys(config.graphs).length} graph(s), reply page ${config.replyUrl}/ask/{ticket}, auth ${config.auth}, record ${theStore.name}`);
+  log.info(`person.ask ready - ${config.channels.length} channel(s) ${JSON.stringify(config.channels)}, ${Object.keys(config.graphs).length} graph(s), reply page ${maskUrl(config.replyUrl)}/ask/{ticket}, auth ${config.auth}, record ${theStore.name}`);
 }
 
 export async function shutdown() {

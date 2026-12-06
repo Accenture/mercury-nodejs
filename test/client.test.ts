@@ -113,6 +113,47 @@ test('an edge-level REST error is the failure it carries', async () => {
   }
 });
 
+// what the Java engine's EventEmitter says for such a target
+const NO_CREDENTIAL_IN_TARGET = 'Event-over-HTTP target must not contain a user id or a password - ' +
+  'send an access token or an API key in a request header';
+
+test('an endpoint with a user id and a password is refused before the call', async () => {
+  // an Event-over-HTTP target holds no user id and no password: a peer that needs authentication
+  // takes an access token or an API key in a request header (RFC-0019). The call is refused by a
+  // text that names the fault and never the endpoint, and nothing is sent
+  let calls = 0;
+  const peer = http.createServer((_req, res) => {
+    calls += 1;
+    res.writeHead(200, { 'content-type': 'application/octet-stream' });
+    res.end(Buffer.from(new EventEnvelope().setBody('served').toBytes()));
+  });
+  await new Promise<void>((resolve) => peer.listen(0, '127.0.0.1', resolve));
+  const { port } = peer.address() as { port: number };
+  const target = `http://sample-user:sample-word@127.0.0.1:${port}/api/event`;
+  const refused = (e: unknown): boolean => {
+    assert.ok(e instanceof AppException, String(e));
+    assert.equal(e.status, 400);
+    assert.equal(e.message, NO_CREDENTIAL_IN_TARGET);
+    return true;
+  };
+  try {
+    const po = new PostOffice(target);
+    await assert.rejects(po.request('client.echo', {}, { timeoutMs: 2000 }), refused);
+    await assert.rejects(po.send('client.echo', {}, { timeoutMs: 2000 }), refused);
+    await assert.rejects((async () => {
+      for await (const _segment of po.stream('client.echo', {}, { timeoutMs: 2000 })) { /* none */ }
+    })(), refused);
+    // an endpoint that a call names is read by the same rule
+    await assert.rejects(new PostOffice().request('client.echo', {}, { timeoutMs: 2000, endpoint: target }), refused);
+    assert.equal(calls, 0);
+    const reply = await new PostOffice(`http://127.0.0.1:${port}/api/event`).request('client.echo', {}, { timeoutMs: 2000 });
+    assert.equal(reply.body, 'served');
+    assert.equal(calls, 1);
+  } finally {
+    await new Promise<void>((resolve) => peer.close(() => resolve()));
+  }
+});
+
 test('a reply that is neither an envelope nor a REST error is still thrown', async () => {
   // a peer that answers something else - a proxy's page, JSON that is no error body - is not read
   // as a failure the function sent: the call throws, as it did

@@ -771,7 +771,9 @@ export class RestAutomation {
     const cookies = parseCookies(headers.cookie);
     delete headers.cookie;
     const accept = headers.accept;
-    const tracePath = queryText ? `${method} ${path}?${queryText}` : `${method} ${path}`;
+    // the method and the path: what an operator searches by. The query string is left out,
+    // and so is a fragment - the function still reads its parameters from the request
+    const tracePath = `${method} ${path}`;
     const edge = traceId ? new RestEdge(this.bus, traceId, tracePath, parentSpan) : undefined;
     let read: { parsed: ParsedBody; files: UploadedFile[]; raw: Buffer };
     try {

@@ -875,6 +875,28 @@ test("the engine's outcome is passed through and a silent engine is a 502", asyn
   }
 });
 
+test("the line for a silent engine writes its entry by the URL rule", async () => {
+  // a URL in a line is written without a user id, a password or a query string (RFC-0019)
+  const entry = 'http://127.0.0.1:9/api/graph/order-assistant?key=sample-key';
+  const clear = configure({ ...BASE, [ask.GRAPHS]: `order-assistant=${entry}`, [ask.ENGINE_TIMEOUT]: '2s' });
+  const chunks = [];
+  const original = process.stdout.write;
+  process.stdout.write = (chunk) => {
+    chunks.push(String(chunk));
+    return true;
+  };
+  try {
+    const response = await fetch(`${host}/ask/reply`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ticket: ticketFor(), decisions: [{ id: 'toolu_01A', approved: true }] }) });
+    assert.equal(response.status, 502);
+  } finally {
+    process.stdout.write = original;
+    clear();
+  }
+  const text = chunks.join('');
+  assert.ok(text.includes('The graph at http://127.0.0.1:9/api/graph/order-assistant did not answer - '), text);
+  assert.ok(!text.includes('sample-key'), text);
+});
+
 test('a reply records the answer with who decided and the outcome', async () => {
   const store = recorder();
   const clear = configure({ ...BASE, [ask.GRAPHS]: graphs(), [ask.APP_TOKEN]: APP_TOKEN });

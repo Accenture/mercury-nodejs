@@ -49,7 +49,7 @@ import { BlockList, isIP } from 'node:net';
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
-import { AppException, appConfig, defaultRegistry, getLogger, isoUtc, loadConfig, platform, preload, VERSION } from 'mercury-composable';
+import { AppException, appConfig, defaultRegistry, getLogger, isoUtc, loadConfig, maskUrl, platform, preload, VERSION } from 'mercury-composable';
 
 const defaultLog = getLogger('agent-tools');
 
@@ -2951,7 +2951,7 @@ export async function loadGraphSandbox({ log = defaultLog, driver = undefined } 
   }
   const scheme = String(uri).split(':', 1)[0].toLowerCase();
   if (!scheme.startsWith('bolt') && !scheme.startsWith('neo4j')) {
-    throw new ToolsError(`${GRAPH_URI} must be a Bolt URI (bolt://, bolt+s://, neo4j://, neo4j+s://), not ${uri}`);
+    throw new ToolsError(`${GRAPH_URI} must be a Bolt URI (bolt://, bolt+s://, neo4j://, neo4j+s://), not ${maskUrl(String(uri))}`);
   }
   const username = setting(GRAPH_USERNAME);
   const password = setting(GRAPH_PASSWORD);

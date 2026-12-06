@@ -2594,6 +2594,11 @@ test('a bad sandbox stops the boot by name', async () => {
   const { instance: uri, log: uriLog } = app({ [tools.GRAPH_URI]: 'http://graph.example:7474' });
   await assert.rejects(uri.boot(), tools.ToolsError);
   includes(uriLog.text(), 'tools.graph.uri must be a Bolt URI');
+  // the refusal quotes the URI as a line writes a URL: no user id, no password, no query string
+  const { instance: masked, log: maskedLog } = app({ [tools.GRAPH_URI]: 'http://sample-user:sample-word@graph.example:7474/db?key=sample-key' });
+  await assert.rejects(masked.boot(), tools.ToolsError);
+  includes(maskedLog.text(), 'not http://***@graph.example:7474/db');
+  assert.ok(!maskedLog.text().includes('sample-word') && !maskedLog.text().includes('sample-key'), maskedLog.text());
   const { instance: noDriver, log: noDriverLog } = app({ [tools.GRAPH_URI]: 'bolt://graph.example:7687' }, { driver: false });
   await assert.rejects(noDriver.boot(), tools.ToolsError);
   includes(noDriverLog.text(), 'the Bolt driver is not installed - npm install --save-dev neo4j-driver');

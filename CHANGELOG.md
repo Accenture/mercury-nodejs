@@ -39,6 +39,44 @@
    package was published. `.gitignore` now lists `*.tgz`. **Upgrade note:** none - the repository only; `files` in
    `package.json` decides what the package holds, and nothing in it changes.
 
+### Security
+
+The pack's half of RFC-0019 in mercury-composable, credentials and personal data in the application log: the pack
+writes its own lines by the rules of the Java and Rust engines. The masks are a best effort, and
+*What the log holds, and what the pack masks* in the configuration, logging and actuators guide lists what is
+written as it is.
+
+1. **The trace path is the method and the path.** At a `rest.yaml` entry the edge built the trace path from the
+   method, the path and the query string, so a token or a person's identifier in a query parameter went into the
+   `path` of every trace record of the request, into `tracePath` in the `context` block of the JSON log formats,
+   into the `path` attribute of an exported span and into the `trace_path` column of the transcript audit store.
+   The trace path is now `GET /api/profile/100`: the query string and a fragment are left out, as at the engines'
+   edge, and a function reads its parameters from the request as before. **Upgrade note:** read - a log query or a
+   dashboard that reads a query string from a trace path finds none; the request's parameters are in the function's
+   input.
+2. **A URL in a line is written by one rule, `maskUrl()`.** A user id and a password become `***`, and the query
+   string and the fragment are left out. The function is public and reads a text, so it takes a `redis://`, a
+   `mongodb://` and a `jdbc:` URL as it takes an `https://` one; `test/vectors/mask-url-vectors.json` is the file
+   the two engines and the Python pack hold too. The pack's lines that wrote a URL as configured now go through
+   it: the start-up line of the OpenTelemetry forwarder, the line of `ask-person` for a graph that does not answer
+   and its start-up line, and the refusals that quote `otel.exporter.otlp.endpoint` and `tools.graph.uri`.
+   **Upgrade note:** none - a line names the same host and path.
+3. **An endpoint that holds a user id and a password is refused by a text that does not repeat it.** This
+   runtime's `fetch` refuses such a URL, by a text that holds the whole URL: for an Event-over-HTTP endpoint of
+   `PostOffice` that text was thrown to the calling function, whose uncaught error is written in its trace record,
+   and for `otel.exporter.otlp.endpoint` it was written in a warning at every export. A call to an endpoint such as
+   `http://user:password@peer:8085/api/event` is now refused with a 400 before anything is sent, by the engines'
+   text: `Event-over-HTTP target must not contain a user id or a password - send an access token or an API key in a
+   request header`. `otel.exporter.otlp.endpoint` with a user id and a password stops the start, by a text that
+   names the key and `otel.exporter.otlp.headers`. **Upgrade note:** read - such an endpoint never worked in this
+   pack; the credential goes into the `securityHeaders` of `PostOffice`, or into `otel.exporter.otlp.headers`.
+4. **A trace record is written whatever the log level says.** The record was an INFO line under the configured
+   level, so `LOG_LEVEL=WARN` silenced every trace record of the application together with its INFO lines. The
+   pack's writer now exempts the `distributed.tracing` logger from the level, as the engines write the record at
+   any level. The record still passes through the writer. **Upgrade note:** read - an application that runs at
+   `WARN` or `ERROR` writes its trace records from this version on; whether a request is traced stays the
+   `tracing` flag of its `rest.yaml` entry and the caller's trace.
+
 ## 4.12.31 (2026-11-30)
 
 The pack's half of the agent work the engines release as 4.12.31, in lockstep with the Python pack, and the pack as an

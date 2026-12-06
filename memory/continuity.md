@@ -203,7 +203,7 @@
   winning, and the Python pack the other way round. A returned envelope transports its body, its headers and its
   status. An execution without a trace answers with its annotations too, as the Java worker attaches them; a test
   pins it. #159, merge `5e67a06`, MERGED 2026-12-05; the Python twin is mercury-python #99.
-  <!-- id: trace-records-engine-parity | created: 2026-11-14 | last_used: 2026-12-05 | uses: 5 | tier: active | origin: 2026-11-14-115318 -->
+  <!-- id: trace-records-engine-parity | created: 2026-11-14 | last_used: 2026-12-06 | uses: 6 | tier: active | origin: 2026-11-14-115318 -->
 
 - **The transcript audit store: every model turn recorded by a composable function behind a local event, off the
   turn's path, into PostgreSQL beside the working store - the Node twin of the Python pack's build (RFC-0012 in
@@ -403,7 +403,7 @@
   never a mounted route; a behaviour of the edge is first a vector case, then code, in both packs; the grammar's
   messages are the engines' and a pack never grows a dialect; what the engines defer stays deferred until a field
   request; the vector file changes in both packs or in neither.
-  <!-- id: rest-automation-nodejs | created: 2026-11-25 | last_used: 2026-11-30 | uses: 6 | tier: active | origin: 2026-11-25-022427 -->
+  <!-- id: rest-automation-nodejs | created: 2026-11-25 | last_used: 2026-12-06 | uses: 7 | tier: active | origin: 2026-11-25-022427 -->
 
 - **`graph.ingest` reaches a node through the label `_Ingested` and its uniqueness constraint; a match on `key`
   without a label is never written (2026-11-27, PR #150, merge `851896e`, MERGED; the twin of mercury-python #89,
@@ -430,7 +430,7 @@
 - Engine-mirrored configuration/logging/trace conventions (see the invariant above and
   `instructions.md`); GitHub flow with tests + a CHANGELOG entry per change
   (CONTRIBUTING.md).
-  <!-- id: conv-github-flow-changelog | created: 2026-08-22 | last_used: 2026-12-01 | uses: 13 | tier: active | origin: 2026-08-22-171916 -->
+  <!-- id: conv-github-flow-changelog | created: 2026-08-22 | last_used: 2026-12-06 | uses: 14 | tier: active | origin: 2026-08-22-171916 -->
 - **Each example app lives in a folder of its own, with a README and its own `resources/` (Eric, 2026-10-01; PR #106).**
   `examples/demo-app/` (the minimal polyglot app: `hello.node`, `hello.declarative`, `hello.chain`, `hello.tokens`, the private
   `demo.suffix.helper` and `demo.health`) and `examples/llm-helper/`; run one as
@@ -439,7 +439,7 @@
   share the default port 8087, so give one of them another with `-Drest.server.port` to run both. The demo stays provider-free and
   credential-free: no LLM code goes into it. **2026-11-03 (Eric):** the LLM helper graduates from an example to an extension,
   `extensions/llm-helper/` (the same folder shape), so `examples/` holds the demo app - lockstep with mercury-python #46.
-  <!-- id: examples-one-folder-per-app | created: 2026-10-01 | last_used: 2026-11-25 | uses: 4 | tier: active | origin: 2026-10-02-001255 -->
+  <!-- id: examples-one-folder-per-app | created: 2026-10-01 | last_used: 2026-11-25 | uses: 4 | tier: archive-candidate | origin: 2026-10-02-001255 -->
 
 - **The `resources` folder is resolved next to the application file - the file `mercury-serve` is given, or the script Node ran
   - and the working directory is never searched (Eric's rule, 2026-10-14; PR #113 merge `f4132d4`).** The engines' classpath convention: the
@@ -451,7 +451,7 @@
   unconfigured during the Bedrock drive ([[llm-helper-app]]); pinned by subprocess tests that run from a decoy working directory.
   Lock-step with the Python pack (`__main__.__file__`, mercury-python #45 merge `a3c5a26`). Upgrade: a layout that kept `resources/` in the
   working directory with the app elsewhere passes `--config` or moves the folder.
-  <!-- id: conv-resources-next-to-the-application-file | created: 2026-10-14 | last_used: 2026-11-25 | uses: 4 | tier: archive-candidate | origin: 2026-10-14-015422 -->
+  <!-- id: conv-resources-next-to-the-application-file | created: 2026-10-14 | last_used: 2026-12-06 | uses: 5 | tier: active | origin: 2026-10-14-015422 -->
 
 - **The previous Node.js port's releases v4.2.40 to v4.3.28 live here as tags and GitHub releases; their branches are gone
   (Eric, 2026-11-13).** Before the August 2026 repurposing this repository held the previous Node.js port, whose releases
@@ -497,7 +497,7 @@
   #152; the nine of `src/actuator.ts`, `src/bus.ts`, the MCP binding and the demo app, and one more in
   `src/otel/export.ts`, since #153. No marker in the sources is without a reason. The Python pack holds the twin
   of this rule.
-  <!-- id: conv-kept-finding-says-why-and-rescan | created: 2026-11-30 | last_used: 2026-11-30 | uses: 3 | tier: active | origin: 2026-11-30-025548 -->
+  <!-- id: conv-kept-finding-says-why-and-rescan | created: 2026-11-30 | last_used: 2026-12-06 | uses: 4 | tier: active | origin: 2026-11-30-025548 -->
 
 - **A value is read by one rule in both packs and a wrong one is refused by name; a text someone else controls never
   decides how long a tool runs (the loose-ends round, 2026-11-30; PR #153, merge `6c4c5a6`; the Python twin is
@@ -534,7 +534,7 @@
   version, compiles the expression. The case is now 40,000 lookaheads, more registers than the runtime has.
   Before trusting a case that is a size, run it with the worker's `resourceLimits.stackSizeMb` at 1 and at 64:
   an outcome that changes is the platform's, not the pack's. A clean local run is one platform.
-  <!-- id: conv-one-rule-and-a-bound | created: 2026-11-30 | last_used: 2026-11-30 | uses: 1 | tier: working | origin: 2026-11-30-083717 -->
+  <!-- id: conv-one-rule-and-a-bound | created: 2026-11-30 | last_used: 2026-12-06 | uses: 2 | tier: active | origin: 2026-11-30-083717 -->
 
 - **Every YAML file is read by YAML 1.2.2 - the core schema - and written to it (the maintainer's rulings of
   2026-11-29; PR #153, merge `6c4c5a6`; the engine's fact is mercury-composable's `conv-yaml-1-2-2`).** The
@@ -559,7 +559,31 @@
   [[conv-one-rule-and-a-bound]]; *Write YAML 1.2.2, and none of the additional syntax of YAML 1.1* in the
   configuration reference is the page to point to. "The Java engine does it" binds this pack where a guide or a
   shipped file states the behaviour, never where it is the leniency of the engine's library.
-  <!-- id: conv-yaml-1-2-2-nodejs | created: 2026-11-30 | last_used: 2026-11-30 | uses: 1 | tier: working | origin: 2026-11-30-083717 -->
+  <!-- id: conv-yaml-1-2-2-nodejs | created: 2026-11-30 | last_used: 2026-12-06 | uses: 2 | tier: active | origin: 2026-11-30-083717 -->
+
+- **The pack writes its own log lines by the engines' rules for credentials and personal data, and the masks are
+  a best effort (RFC-0019 in mercury-composable, work package 8; the maintainer: "please proceed with WP8 for the
+  language packs"; built 2026-12-06 and merged the same day, #160 and #161 - [[log-credential-hardening-nodejs]]).**
+  The stance is the maintainer's: a credential in a function's input or in the configuration is not the issue,
+  one in the application log is. The rules: the trace path at a `rest.yaml` entry is the method and the path,
+  never the query string; a URL in a line, an annotation or a refusal goes through `maskUrl()` (`log.ts`,
+  public, `test/vectors/mask-url-vectors.json` byte for byte the engines'); an endpoint that holds a user id
+  and a password is refused by a text that does not repeat it - `PostOffice` with a 400 before anything is
+  sent, the OpenTelemetry forwarder when it starts - because this runtime's `fetch` refuses such a URL by a
+  text that holds it; the trace record is written whatever the level says, through the writer
+  (`TRACE_RECORD_LOGGER`). What the pack does not mask is declared in *What the log holds, and what the pack
+  masks* of the configuration, logging and actuators guide. For the lines of an application there is the
+  elective `extensions/log-masking` (`install()`, a rule file in `resources`), on the pack's hook
+  `setLogWriter()`; its rules are held by `test/vectors/log-masking-vectors.json`, the engines' file.
+  **How to apply:** a new line that writes a URL passes it through `maskUrl()`, and a new refusal names the
+  key and not the value; a credential for a peer travels in a request header; no refusal is added for a URL
+  of a protocol that carries no user id and password in it - the maintainer's ruling of 2026-12-06 for OTLP
+  and MCP, so the `url` of an MCP server has none; the text of an error that
+  `fetch` throws for a configured URL is never written as it is; a new line is checked against the page's
+  table and list, and a value that is written as it is gets declared there; no page and no entry says
+  "guaranteed"; a test credential is a placeholder word; a change to the URL rule or to the masking rules is
+  first a case in the shared vector file, in the four repositories.
+  <!-- id: log-lines-by-the-engines-rules | created: 2026-12-06 | last_used: 2026-12-06 | uses: 1 | tier: working | origin: 2026-12-06-161509 -->
 
 ## Open Threads
 

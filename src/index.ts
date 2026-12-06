@@ -28,7 +28,8 @@ export {
   X_EVENT_STREAM
 } from './event-stream.js';
 export { AppException, CompactFormatError } from './exceptions.js';
-export { getLogger, Logger, maskUrl } from './log.js';
+export { getLogger, getLogWriter, Logger, maskUrl, setLogWriter } from './log.js';
+export type { Level, LogLine, LogWriter } from './log.js';
 export { defaultRegistry, FunctionRegistry, preload, splitRoutes, validateRoute } from './registry.js';
 export type { Handler, ServiceDef } from './registry.js';
 export { RestAutomation } from './rest-automation.js';

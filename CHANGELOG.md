@@ -70,6 +70,13 @@
    for a surrogate pair, and `uninstall()` reads the installed filter through an optional chain. A test holds what the
    cut does with a surrogate that has no pair: it counts as one character, as it did. **Upgrade note:** none.
 
+3. **The README describes the extensions as they are.** Its list of extensions and its Scope section had not
+   followed four changes: the MCP binding was "still to come" in one sentence and "one composable route per
+   allowlisted MCP tool" in another, where a tool is a composable function bound in code; the sentence about the
+   LLM helper was split by two others; the ask-a-person main flow was "keeping no store", where it holds no
+   state of a wait and keeps the question record; and the agent-question app was "a store-and-forward inbox",
+   where it is the backend of the React UI and reads that record. Documentation only. **Upgrade note:** none.
+
 ### Security
 
 The pack's half of RFC-0019 in mercury-composable, credentials and personal data in the application log: the pack

@@ -24,7 +24,7 @@ This package is a deliberately **lightweight wrapper of the Event-over-HTTP prot
 - the **LLM helper** extension (`extensions/llm-helper`): `llm.chat`, `llm.stream` and `llm.health` on the
   official Anthropic SDK — the graph decides, the model advises; `llm.stream` relays the model's
   token batches as they are produced.
-- the **MCP binding** extension (`extensions/mcp-binding`): one composable route per allowlisted MCP tool,
+- the **MCP binding** extension (`extensions/mcp-binding`): one composable function per MCP tool, bound in code,
   over stdio or streamable HTTP on the official MCP SDK — a graph's agent loop names the route, this
   app issues the `tools/call`, and a server cannot change a tool under the graph (its schema digest
   is pinned).
@@ -35,8 +35,9 @@ This package is a deliberately **lightweight wrapper of the Event-over-HTTP prot
 - the **ask-a-person main flow** extension (`extensions/ask-person`): `person.ask`, the function a graph's hold path
   calls before it suspends for a person - a signed, stateless ticket, the resume link and one message event to the
   installation's channels; the reply page and endpoint that bring the decision back (RFC-0014, step 1);
-- the **agent-question app** (`extensions/agent-question`): the first channel of that design, a store-and-forward
-  inbox for a person whose device is not always connected - the intake, the replay, the stream and the automated click
+- the **agent-question app** (`extensions/agent-question`): the first channel of that design and the backend of its
+  React UI (`extensions/agent-question-ui`) - it reads the question record that the main flow keeps, feeds its
+  changes to a person's device, browses the transcripts and sends the automated click that answers a wait
   (RFC-0014, step 3).
 
 Orchestration deliberately stays in the engines. Functions written here are addressed by
@@ -336,20 +337,24 @@ A function always runs in this process, never in a subprocess or an embedded int
 The one subprocess the pack may start is an **MCP server reached over stdio**: the pack runs it
 as a child process and talks to it over its standard input and output. That is why the MCP
 clients of the engines' agent loop (RFC-0011) live in the language packs: no engine starts a
-child process. The stdio MCP binding itself is still to come.
+child process. The MCP binding in `extensions/mcp-binding/` is that client: one composable function per
+tool of an MCP server, bound in code, over stdio or streamable HTTP, on the official MCP SDK.
 
 The LLM helper in `extensions/llm-helper/` is an application on this package, not part of it
-The MCP binding in `extensions/mcp-binding/` is the other: the MCP client of the engines' agent loop, with
-the one subprocess the Scope allows, an MCP server over stdio, started and owned by that app. The built-in
-agent tools in `extensions/agent-tools/` are the third: the file, web, knowledge-graph and clock tools such
-a loop names in its catalog, each a composable function inside a sandbox the deployment configures.
 (the npm package does not ship it). Its `llm.chat` is configurable: a stateless chat, or one
 turn of a multi-turn tool-use loop whose transcript lives in the store the helper is configured
-with.
-The ask-a-person main flow in `extensions/ask-person/` carries such a loop's wait for a person to the installation's
-channels and brings the decision back through a resume link, knowing no channel and keeping no store; the
-agent-question app in `extensions/agent-question/` is one of those channels, a store-and-forward inbox for an
-occasionally connected device, a separate application on the same package.
+with. The MCP binding is another such application, and it starts and owns the one subprocess the Scope
+allows. The built-in agent tools in `extensions/agent-tools/` are the essential tools such a loop names in
+its catalog - files inside one workspace, the web inside an allowlist of sites, the agent's knowledge graph
+inside one database, a clock - each a composable function whose sandbox is deployment configuration, never
+an argument of a call.
+The ask-a-person main flow in `extensions/ask-person/`, another application on the package, carries such a
+loop's wait for a person to the installation's channels and brings the decision back through a resume link.
+It knows no channel and holds no state of the wait; what it keeps is the question record - what was asked,
+advised and decided, and by whom - as part of the transcript audit log. The agent-question app in
+`extensions/agent-question/` is one of those channels and the backend of the React UI in
+`extensions/agent-question-ui/`: it reads that record and writes nothing, a separate application on the same
+package.
 The elective log filter in `extensions/log-masking/` applies the rules of a `log-masking.yaml` file to a
 line before it is written; an application copies it next to its file and calls its `install()`.
 

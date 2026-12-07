@@ -77,10 +77,9 @@ function cutIndex(text, maxLength) {
   let points = 0;
   while (units < text.length) {
     if (points === maxLength) return units;
-    const code = text.charCodeAt(units);
-    const pair = code >= 0xd800 && code <= 0xdbff && units + 1 < text.length &&
-      (text.charCodeAt(units + 1) & 0xfc00) === 0xdc00;
-    units += pair ? 2 : 1;
+    // a character above the basic plane is a surrogate pair, two units; a surrogate without its
+    // pair is read as itself, one unit
+    units += text.codePointAt(units) > 0xffff ? 2 : 1;
     points += 1;
   }
   return -1;
@@ -400,7 +399,8 @@ export function install(location = DEFAULT_LOCATION) {
 
 /** Take the filter off: the writer that it wrapped is in force again. */
 export function uninstall() {
-  if (installed && getLogWriter() === installed.writer) {
+  // the writer in force is always a function, so without an installed filter nothing compares equal
+  if (getLogWriter() === installed?.writer) {
     setLogWriter(installed.inner);
   }
   installed = undefined;

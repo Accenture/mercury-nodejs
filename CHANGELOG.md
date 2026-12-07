@@ -64,6 +64,12 @@
    package was published. `.gitignore` now lists `*.tgz`. **Upgrade note:** none - the repository only; `files` in
    `package.json` decides what the package holds, and nothing in it changes.
 
+2. **Code quality: the findings of a local SonarQube round (2026-12-06) on this release's code, with no behaviour
+   change** - beside the Python pack's round of the same day. In `extensions/log-masking` the cut of a text at
+   `masking.max.length` reads a character with `codePointAt()`, in place of two `charCodeAt()` calls and its own test
+   for a surrogate pair, and `uninstall()` reads the installed filter through an optional chain. A test holds what the
+   cut does with a surrogate that has no pair: it counts as one character, as it did. **Upgrade note:** none.
+
 ### Security
 
 The pack's half of RFC-0019 in mercury-composable, credentials and personal data in the application log: the pack

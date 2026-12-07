@@ -26,6 +26,18 @@
    reaches the writer as `{ level, source, message }`, the trace records included. `setLogWriter()` puts a writer
    of the application in the pack's place, and one that wraps the writer in force keeps the pack's formats.
    `LogLine`, `LogWriter` and `Level` are the types. **Upgrade note:** none.
+3. **An entry of `ask.graphs` takes `headers`.** An engine entry that needs authentication had no place for a
+   credential but its URL, which this runtime never sent and which is now refused (Security 5). An entry of the
+   list form takes `headers`, a map of header names to values, and the reply endpoint sends them with the
+   re-advice and the resume, beside `x-correlation-id`, `content-type` and `accept`, which are the reply's own and
+   which an entry may not set. A name is an HTTP header name, read without regard to case; a value is a text of
+   printable ASCII characters. A value and the `entry` take a `${NAME:default}` reference, which a list entry did
+   not resolve before, so a token stays in an environment variable. A header whose variable is not set, a name set
+   twice and a `headers` that is no map stop the start by a text that names the graph and the header and never a
+   value, and no line and no health answer writes a header's value. The `id=url` text of a `-D` override names
+   entries alone. The shared vector file, `test/vectors/ask-person-vectors.json`, is version 6, the same file in
+   the Python pack: 7 cases of a re-advice and 2 of a reply with an entry's headers. **Upgrade note:** none - an
+   entry without `headers` is read as before.
 
 ### Fixed
 
@@ -56,6 +68,15 @@
    trace, for a returned answer and for the answer an interceptor sends. **Upgrade note:** read - a function that
    returned an envelope carrying annotations, such as the reply of a call it passed on, answers without them; an
    annotation is written with `annotateTrace()`.
+3. **The line for a failure that no caller waits for writes a structured error body as a JSON string.** When a
+   function fails and nothing waits for its answer, the worker writes
+   `Async event <route> ended with status <n> - <body>`, and the bus writes
+   `Interceptor <route> ended with status <n> - <body>` for an interceptor. A body that is a map was written as
+   `[object Object]` and a list as its items joined by commas, where the Python pack wrote both as Python prints
+   them. Both packs now write a map or a list as one JSON string, compact and with its characters as they are,
+   `{"reason":"sample"}`, a whole number past a double with every digit, and a text as before - the Java engine's
+   worker writes the error's text in that place. **Upgrade note:** read - the line holds the body of a structured
+   error from this version on.
 
 ### Changed
 
@@ -114,6 +135,20 @@ written as it is.
    any level. The record still passes through the writer. **Upgrade note:** read - an application that runs at
    `WARN` or `ERROR` writes its trace records from this version on; whether a request is traced stays the
    `tracing` flag of its `rest.yaml` entry and the caller's trace.
+
+5. **A user id and a password in `ask.reply.url` or in a graph's entry stop the start.** The resume link is
+   `<ask.reply.url>/ask/<ticket>`. It goes to every channel, into the `link` column of the question record and
+   into the result that `person.ask` returns to the graph, and `ask.health` answers with its base, so a credential
+   in that setting went to each of them; the mask of (2) covered the log alone. The `entry` of a graph in
+   `ask.graphs` is the engine's address: this runtime's `fetch` refuses a URL with a user id and a password, so
+   such an entry passed the start and failed as a 502 when the reply page read the wait and when a person replied.
+   Both now stop the start, by the rule of an Event-over-HTTP target (3) and by a text that names the key - for an
+   entry, the graph - and never the URL:
+   `ask.reply.url must not contain a user id or a password - a person signs in through ask.reply.auth` and
+   `ask.graphs: the entry of <id> must not contain a user id or a password - send an access token in the entry's
+   headers`. **Upgrade note:** action - an installation that put a user id and a password into an entry of
+   `ask.graphs` sends an access token in the entry's `headers` (Added 3); one that put them into `ask.reply.url`
+   takes them out, and a person signs in through `ask.reply.auth`.
 
 ## 4.12.31 (2026-11-30)
 

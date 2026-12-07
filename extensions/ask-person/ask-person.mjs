@@ -15,7 +15,9 @@
  *   from the engine by the reference graph's re-advice (GET /ask/{ticket}/wait) and only a submit resumes.
  *   POST /ask/reply with {ticket, decisions} - a person's browser, or a channel app on the person's behalf under its
  *   own bearer with decided_by - verifies the ticket, maps the graph id to the engine's entry through the ask.graphs
- *   allowlist, prefixes who decided and when to each note, sends the resume and returns the engine's outcome.
+ *   allowlist, prefixes who decided and when to each note, sends the resume and returns the engine's outcome. An
+ *   entry that needs an access token names it in its headers; a user id or a password inside ask.reply.url or an
+ *   entry stops the boot.
  * - The question record (round 4 of the paper, section 21): the main flow records and the channels deliver. Every wait
  *   and advice person.ask sends, whatever channel delivers it, and every answer the reply endpoint brings back - who
  *   decided, when, the engine's outcome - is written to the question record, part of the transcript audit log, by
@@ -330,6 +332,86 @@ function pairs(value, keyName, valueName, setting) {
   return pairsOfText(String(value), keyName, valueName, setting);
 }
 
+// the name of a request header (RFC 9110, a token), and the headers a request to an entry sets itself
+const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const OWN_HEADERS = [CORRELATION_HEADER, 'content-type', 'accept'];
+const REFERENCES = /\$\{[^}]*\}/g;
+const PRINTABLE_ASCII = /^[\u0020-\u007e]*$/;
+
+/**
+ * True when the authority of a URL holds a user id or a password. maskUrl writes *** for that part and for nothing
+ * else, so the masked authority begins with ***@ exactly then - the pack's one rule for a URL, read through its
+ * public function.
+ */
+function holdsUserInformation(url) {
+  const masked = maskUrl(url);
+  const at = masked.indexOf('://');
+  return at >= 0 && masked.startsWith('***@', at + 3);
+}
+
+/**
+ * A text of a list entry with its ${NAME:default} references resolved, as a key's own value is; a text whose
+ * references resolve to nothing is an empty one.
+ */
+function resolved(config, value) {
+  const result = config.resolveProperty(value);
+  return result === undefined || result === null ? '' : trimmed(result);
+}
+
+/** One header of an entry: its name in lower case and its value, or an AskError that names both and never the value. */
+function entryHeader(config, graphId, headers, name, item) {
+  const written = trimmed(name);
+  if (!HEADER_NAME.test(written)) throw new AskError(`${GRAPHS}: the headers of ${graphId} hold a name that is no header name`);
+  const header = written.toLowerCase();
+  if (OWN_HEADERS.includes(header)) throw new AskError(`${GRAPHS}: the headers of ${graphId} may not set ${header} - the reply sets it`);
+  if (Object.hasOwn(headers, header)) throw new AskError(`${GRAPHS}: the headers of ${graphId} name ${header} twice`);
+  if (!isText(item)) throw new AskError(`${GRAPHS}: the header ${header} of ${graphId} must be a text`);
+  const value = resolved(config, item);
+  const literal = item.replace(REFERENCES, '');
+  // a value whose references all resolve to nothing is no value: 'Bearer ${NAME}' without the variable would reach
+  // the engine as a token of no characters, after a person has decided
+  if (!value || (literal !== item && value === trimmed(literal))) {
+    throw new AskError(`${GRAPHS}: the header ${header} of ${graphId} has no value - set the variable it names`);
+  }
+  if (!PRINTABLE_ASCII.test(value)) throw new AskError(`${GRAPHS}: the header ${header} of ${graphId} must be printable ASCII`);
+  return [header, value];
+}
+
+/**
+ * The request headers of a graph's entry, where an access token for the engine travels: a map of header names to
+ * text values, the names in lower case and the values printable ASCII - the characters both packs' HTTP libraries
+ * send as the same bytes. A value takes ${NAME} references, so a token stays out of the file.
+ */
+function entryHeaders(config, graphId, value) {
+  if (value === undefined || value === null) return {};
+  if (!isMap(value)) throw new AskError(`${GRAPHS}: the headers of ${graphId} must be a map of names to values`);
+  const headers = {};
+  for (const [name, item] of Object.entries(value)) {
+    const [header, content] = entryHeader(config, graphId, headers, name, item);
+    setOwn(headers, header, content);
+  }
+  return headers;
+}
+
+/**
+ * The allowlist: each graph's entry and, where the entry has any, its request headers. A YAML list of
+ * {id, entry, headers} maps, whose texts resolve references, or the id=entry text of a -D override, which has no
+ * place for a header.
+ */
+function graphsOf(config, value) {
+  if (!Array.isArray(value)) return { entries: pairs(value, 'id', 'entry', GRAPHS), headers: {} };
+  const entries = {};
+  const headers = {};
+  for (const item of value) {
+    if (!isMap(item) || !item.id || !item.entry) throw new AskError(`${GRAPHS} entries need id and entry`);
+    const graphId = trimmed(String(item.id));
+    setOwn(entries, graphId, resolved(config, String(item.entry)));
+    const ownHeaders = entryHeaders(config, graphId, item.headers);
+    if (Object.keys(ownHeaders).length > 0) setOwn(headers, graphId, ownHeaders);
+  }
+  return { entries, headers };
+}
+
 /** A setting that sets a timer: a duration of more than nothing and of no more than a timer holds. */
 function timeout(config, key, defaultValue) {
   const value = config.get(key);
@@ -382,6 +464,7 @@ export function loadSettings(config) {
   const replyUrl = text(config, REPLY_URL).replace(TRAILING_SLASHES, '');
   const auth = text(config, REPLY_AUTH, 'none').toLowerCase();
   const audit = text(config, AUDIT, 'memory').toLowerCase();
+  const allowlist = graphsOf(config, config.get(GRAPHS));
   const postgresTimeoutMs = whole(config, `${AUDIT_POSTGRES_PREFIX}timeout.ms`, 5000, 1, MAX_TIMER_MS);
   const settings = {
     enabled,
@@ -397,7 +480,8 @@ export function loadSettings(config) {
     oauth2ClientId: text(config, OAUTH2_CLIENT_ID),
     oauth2Scopes: text(config, OAUTH2_SCOPES, 'openid profile email'),
     appToken: text(config, APP_TOKEN),
-    graphs: pairs(config.get(GRAPHS), 'id', 'entry', GRAPHS),
+    graphs: allowlist.entries,
+    graphHeaders: allowlist.headers,
     engineTimeoutMs: timeout(config, ENGINE_TIMEOUT, '60s'),
     audit,
     auditPostgres: auditPostgres(config, postgresTimeoutMs),
@@ -409,6 +493,10 @@ export function loadSettings(config) {
   if (!enabled) return settings;
   if (!currentKey) throw new AskError(`${TICKET_KEY} is not set - the ticket's HMAC key, a \${ASK_TICKET_KEY} reference`);
   if (!/^https?:\/\//.test(replyUrl)) throw new AskError(`${REPLY_URL} must be the public base of the resume link (http or https)`);
+  if (holdsUserInformation(replyUrl)) {
+    // the link goes to every channel, into the question record and into the graph's result
+    throw new AskError(`${REPLY_URL} must not contain a user id or a password - a person signs in through ${REPLY_AUTH}`);
+  }
   if (!AUTH_MODES.includes(auth)) throw new AskError(`${REPLY_AUTH} must be one of ${AUTH_MODES.join(', ')}`);
   if (auth === 'oauth2') {
     if (!settings.oauth2Issuer && !settings.oauth2JwksUrl) {
@@ -422,6 +510,10 @@ export function loadSettings(config) {
   if (!AUDITS.includes(audit)) throw new AskError(`${AUDIT} must be one of ${AUDITS.join(', ')}`);
   for (const [graphId, entry] of Object.entries(settings.graphs)) {
     if (!/^https?:\/\//.test(entry)) throw new AskError(`${GRAPHS}: the entry of ${graphId} must be an http or https URL`);
+    if (holdsUserInformation(entry)) {
+      // as an Event-over-HTTP target: a text that names the fault and never the entry
+      throw new AskError(`${GRAPHS}: the entry of ${graphId} must not contain a user id or a password - send an access token in the entry's headers`);
+    }
   }
   return settings;
 }
@@ -662,9 +754,23 @@ function entryOf(payload, graphs) {
   return entry;
 }
 
-/** The reference graph's re-advice: the same entry and correlation id, the turn and no decisions. */
-export function readviceRequest(payload, graphs) {
-  return { url: entryOf(payload, graphs), headers: { [CORRELATION_HEADER]: String(payload.c) }, body: { turn: payload.t } };
+/**
+ * The headers of a request to a graph's entry: the entry's own, and the correlation id, which is the reply's whatever
+ * the entry's headers say. Each is set as the table's own key, a header named __proto__ included.
+ */
+function requestHeaders(payload, headers) {
+  const result = {};
+  const ownHeaders = isMap(headers) ? own(headers, String(payload.g)) : undefined;
+  if (isMap(ownHeaders)) {
+    for (const [name, value] of Object.entries(ownHeaders)) setOwn(result, name, value);
+  }
+  setOwn(result, CORRELATION_HEADER, String(payload.c));
+  return result;
+}
+
+/** The reference graph's re-advice: the same entry with its headers and correlation id, the turn and no decisions. */
+export function readviceRequest(payload, graphs, headers) {
+  return { url: entryOf(payload, graphs), headers: requestHeaders(payload, headers), body: { turn: payload.t } };
 }
 
 /** One decision - {id, approved, note?} or {id, answer} - checked in a fixed order and copied, or a ReplyError(400). */
@@ -702,12 +808,15 @@ export function stampDecisions(decisions, who, at) {
   });
 }
 
-/** The resume the reply endpoint sends: the entry from the allowlist, the correlation id, the turn and the stamped decisions. */
-export function buildResume(payload, decisions, who, at, graphs) {
+/**
+ * The resume the reply endpoint sends: the entry from the allowlist with its headers, the correlation id, the turn and
+ * the stamped decisions.
+ */
+export function buildResume(payload, decisions, who, at, graphs, headers) {
   const checked = validateDecisions(decisions);
   return {
     url: entryOf(payload, graphs),
-    headers: { [CORRELATION_HEADER]: String(payload.c) },
+    headers: requestHeaders(payload, headers),
     body: { turn: payload.t, decisions: stampDecisions(checked, who, at) }
   };
 }
@@ -1524,7 +1633,7 @@ export async function askWait(_headers, body) {
   }
   let readvice;
   try {
-    readvice = readviceRequest(payload, config.graphs);
+    readvice = readviceRequest(payload, config.graphs, config.graphHeaders);
   } catch (error) {
     if (!(error instanceof ReplyError)) throw error;
     throw new AppException(error.status, error.message);
@@ -1567,7 +1676,7 @@ export async function askReply(_headers, requestBody) {
   const identity = identityOf(request);
   let resume;
   try {
-    resume = buildResume(payload, body.decisions, identity.who, at, config.graphs);
+    resume = buildResume(payload, body.decisions, identity.who, at, config.graphs, config.graphHeaders);
   } catch (error) {
     if (!(error instanceof ReplyError)) throw error;
     throw new AppException(error.status, error.message);

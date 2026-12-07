@@ -32,7 +32,7 @@ const VECTORS_FILE = new URL('./vectors/ask-person-vectors.json', import.meta.ur
 // the reply page and endpoint are rest.yaml entries: the host reads the extension's file (RFC-0018)
 const REST_YAML = fileURLToPath(new URL('../extensions/ask-person/resources/rest.yaml', import.meta.url));
 // the Python twin runs the same file: change it in both packs or in neither
-const VECTORS_SHA256 = '5b62f4f1b0461b43774eab877902b4af1a37e4e1a92fecd42cdfdd1f18ba9dad';
+const VECTORS_SHA256 = '78ac0589713e1d1f114a5623b2fec41e201c0513efdda4c7ac8b14e1e29c34a7';
 const VECTORS = JSON.parse(readFileSync(VECTORS_FILE, 'utf8'));
 
 const KEY = 'test-key-current';
@@ -105,7 +105,7 @@ function placed(value, numbers) {
 test('the vector file is the one the Python twin runs', () => {
   assert.equal(createHash('sha256').update(readFileSync(VECTORS_FILE)).digest('hex'), VECTORS_SHA256);
   assert.equal(VECTORS.contract, 'ask-person');
-  assert.equal(VECTORS.version, 5);
+  assert.equal(VECTORS.version, 6);
   for (const section of ['ticket_cases', 'verify_cases', 'message_cases', 'readvice_cases', 'reply_cases', 'outcome_cases',
     'record_cases', 'answer_cases', 'transition_cases', 'number_cases', 'switch_cases', 'time_cases', 'text_cases', 'exact_cases']) {
     assert.ok(VECTORS[section].length > 0, section);
@@ -140,9 +140,9 @@ for (const c of VECTORS.message_cases) {
 for (const c of VECTORS.readvice_cases) {
   test(`re-advice: ${c.name}`, () => {
     if (c.request) {
-      assert.deepEqual(ask.readviceRequest(c.payload, c.graphs), c.request);
+      assert.deepEqual(ask.readviceRequest(c.payload, c.graphs, c.headers), c.request);
     } else {
-      assert.throws(() => ask.readviceRequest(c.payload, c.graphs), (e) => e instanceof ask.ReplyError && e.status === c.status && e.message === c.error);
+      assert.throws(() => ask.readviceRequest(c.payload, c.graphs, c.headers), (e) => e instanceof ask.ReplyError && e.status === c.status && e.message === c.error);
     }
   });
 }
@@ -150,9 +150,9 @@ for (const c of VECTORS.readvice_cases) {
 for (const c of VECTORS.reply_cases) {
   test(`reply: ${c.name}`, () => {
     if (c.request) {
-      assert.deepEqual(ask.buildResume(c.payload, c.decisions, c.who, c.at, c.graphs), c.request);
+      assert.deepEqual(ask.buildResume(c.payload, c.decisions, c.who, c.at, c.graphs, c.headers), c.request);
     } else {
-      assert.throws(() => ask.buildResume(c.payload, c.decisions, c.who, c.at, c.graphs), (e) => e instanceof ask.ReplyError && e.status === c.status && e.message === c.error);
+      assert.throws(() => ask.buildResume(c.payload, c.decisions, c.who, c.at, c.graphs, c.headers), (e) => e instanceof ask.ReplyError && e.status === c.status && e.message === c.error);
     }
   });
 }
@@ -421,6 +421,30 @@ for (const [values, names, given] of [
   [{ [ask.AUDIT_SWEEP]: 'never' }, 'ask.audit.sweep must be a duration'],
   [{ [ask.GRAPHS]: [{ id: 'g', entry: 'ftp://x' }] }, 'the entry of g must be an http or https URL'],
   [{ [ask.GRAPHS]: [{ id: 'g' }] }, 'ask.graphs entries need id and entry'],
+  // a user id or a password in a URL stops the boot: an access token travels in a request header
+  [{ [ask.REPLY_URL]: 'https://sample-user:sample-word@ask.example.test' }, 'ask.reply.url must not contain a user id or a password - a person signs in through ask.reply.auth', 'a user id and a password'],
+  [{ [ask.REPLY_URL]: 'https://sample-user@ask.example.test' }, 'ask.reply.url must not contain a user id or a password', 'a user id alone'],
+  [{ [ask.GRAPHS]: [{ id: 'g', entry: 'https://sample-user:sample-word@engine.example.test/api/graph/g' }] },
+    "ask.graphs: the entry of g must not contain a user id or a password - send an access token in the entry's headers", 'the list form'],
+  [{ [ask.GRAPHS]: 'g=https://sample-user:sample-word@engine.example.test/api/graph/g' },
+    'ask.graphs: the entry of g must not contain a user id or a password', 'the text form'],
+  // the headers of an entry: a map of header names to text values, each with a value
+  [{ [ask.GRAPHS]: [{ id: 'g', entry: 'http://e/g', headers: 'authorization=x' }] }, 'ask.graphs: the headers of g must be a map of names to values'],
+  [{ [ask.GRAPHS]: [{ id: 'g', entry: 'http://e/g', headers: ['authorization'] }] }, 'ask.graphs: the headers of g must be a map of names to values', 'a list'],
+  [{ [ask.GRAPHS]: [{ id: 'g', entry: 'http://e/g', headers: { 'x bad': 'v' } }] }, 'ask.graphs: the headers of g hold a name that is no header name'],
+  [{ [ask.GRAPHS]: [{ id: 'g', entry: 'http://e/g', headers: { 'X-Correlation-Id': 'v' } }] }, 'ask.graphs: the headers of g may not set x-correlation-id - the reply sets it'],
+  [{ [ask.GRAPHS]: [{ id: 'g', entry: 'http://e/g', headers: { 'Content-Type': 'text/plain' } }] }, 'ask.graphs: the headers of g may not set content-type - the reply sets it'],
+  [{ [ask.GRAPHS]: [{ id: 'g', entry: 'http://e/g', headers: { authorization: '  ' } }] }, 'ask.graphs: the header authorization of g has no value - set the variable it names', 'spaces'],
+  [{ [ask.GRAPHS]: [{ id: 'g', entry: 'http://e/g', headers: { authorization: 'Bearer ${ASK_TEST_VARIABLE_NOT_SET:}' } }] },
+    'ask.graphs: the header authorization of g has no value - set the variable it names', 'a variable that is not set'],
+  [{ [ask.GRAPHS]: [{ id: 'g', entry: 'http://e/g', headers: { authorization: 5 } }] }, 'ask.graphs: the header authorization of g must be a text'],
+  [{ [ask.GRAPHS]: [{ id: 'g', entry: 'http://e/g', headers: { authorization: 'Bearer a\nb' } }] }, 'ask.graphs: the header authorization of g must be printable ASCII', 'a line break'],
+  [{ [ask.GRAPHS]: [{ id: 'g', entry: 'http://e/g', headers: { authorization: 'Bearer a\tb' } }] }, 'ask.graphs: the header authorization of g must be printable ASCII', 'a tab'],
+  // the two HTTP libraries send a character past ASCII as different bytes, and one of them refuses some
+  [{ [ask.GRAPHS]: [{ id: 'g', entry: 'http://e/g', headers: { authorization: 'Bearer Zo\u00eb' } }] }, 'ask.graphs: the header authorization of g must be printable ASCII', 'a letter past ASCII'],
+  // a name is checked as it is written: the Kelvin sign is no letter of a header name, though its lower case is k
+  [{ [ask.GRAPHS]: [{ id: 'g', entry: 'http://e/g', headers: { '\u212a': 'v' } }] }, 'ask.graphs: the headers of g hold a name that is no header name', 'the Kelvin sign'],
+  [{ [ask.GRAPHS]: [{ id: 'g', entry: 'http://e/g', headers: { Authorization: 'a', authorization: 'b' } }] }, 'ask.graphs: the headers of g name authorization twice'],
   [{ [ask.CHANNEL_ENDPOINTS]: 'nonsense' }, 'ask.channel.endpoints takes route=url pairs'],
   [{ [ask.CHANNEL_TIMEOUT]: '0' }, 'ask.channel.timeout must be a duration'],
   // a switch is true or false: any other value stops the boot instead of leaving the switch off
@@ -468,6 +492,69 @@ for (const [values, names, given] of [
     }
   });
 }
+
+for (const [given, values] of [
+  ['the reply URL', { [ask.REPLY_URL]: 'https://sample-user:sample-word@ask.example.test' }],
+  ['an entry', { [ask.GRAPHS]: [{ id: 'g', entry: 'https://sample-user:sample-word@engine.example.test/api/graph/g' }] }],
+  ['a header value', { [ask.GRAPHS]: [{ id: 'g', entry: 'http://e/g', headers: { authorization: 'Bearer sample-token\nsecond' } }] }],
+  ['a header name', { [ask.GRAPHS]: [{ id: 'g', entry: 'http://e/g', headers: { 'sample key': 'sample-token' } }] }]
+]) {
+  test(`a refusal at the boot repeats no URL and no header: ${given}`, () => {
+    // the text names the key and the fault, never the value (RFC-0019)
+    for (const [key, value] of Object.entries({ ...BASE, ...values })) appConfig().set(key, value);
+    try {
+      assert.throws(() => ask.configure(), (e) => e instanceof ask.AskError
+        && ['sample-user', 'sample-word', 'sample-token', 'sample key', 'example.test'].every((word) => !e.message.includes(word)));
+    } finally {
+      for (const key of Object.keys({ ...BASE, ...values })) appConfig().set(key, undefined);
+    }
+  });
+}
+
+test("a graph's entry takes headers and its texts resolve references", () => {
+  // an access token for the engine travels in a request header, from an environment variable
+  process.env.ASK_TEST_ENGINE_TOKEN = 'sample-token';
+  process.env.ASK_TEST_ENGINE_HOST = 'engine.example.test';
+  const clear = configure({ ...BASE, [ask.GRAPHS]: [
+    { id: 'order-assistant', entry: 'https://${ASK_TEST_ENGINE_HOST}/api/graph/order-assistant',
+      headers: { Authorization: 'Bearer ${ASK_TEST_ENGINE_TOKEN}', 'x-tenant': ' t1 ' } },
+    { id: 'plan-assistant', entry: 'http://127.0.0.1:8085/api/graph/plan-assistant', headers: null },
+    { id: 'third', entry: 'http://127.0.0.1:8085/api/graph/third' }
+  ] });
+  try {
+    assert.deepEqual(clear.settings.graphs, {
+      'order-assistant': 'https://engine.example.test/api/graph/order-assistant',
+      'plan-assistant': 'http://127.0.0.1:8085/api/graph/plan-assistant',
+      third: 'http://127.0.0.1:8085/api/graph/third'
+    });
+    assert.deepEqual(clear.settings.graphHeaders, { 'order-assistant': { authorization: 'Bearer sample-token', 'x-tenant': 't1' } });
+    // the text form names entries alone: it has no place for a header
+    const text = configure({ [ask.GRAPHS]: 'g1=http://e/1' });
+    assert.deepEqual(text.settings.graphHeaders, {});
+    text();
+  } finally {
+    clear();
+    delete process.env.ASK_TEST_ENGINE_TOKEN;
+    delete process.env.ASK_TEST_ENGINE_HOST;
+  }
+});
+
+test("a request to an entry carries its headers and the reply's correlation id", () => {
+  const graphs = { g: 'http://e/g', other: 'http://e/o' };
+  const headers = { g: { authorization: 'Bearer sample-token' } };
+  const payload = { g: 'g', c: 'case-1', t: 2, k: 'approval', e: 1795252324 };
+  const expected = { authorization: 'Bearer sample-token', 'x-correlation-id': 'case-1' };
+  assert.deepEqual(ask.readviceRequest(payload, graphs, headers).headers, expected);
+  const resume = ask.buildResume(payload, [{ id: 'a', approved: true }], 'w', '2026-11-19T10:00:00.000Z', graphs, headers);
+  assert.deepEqual(resume.headers, expected);
+  // an entry without headers, and a caller that passes none
+  assert.deepEqual(ask.readviceRequest({ ...payload, g: 'other' }, graphs, headers).headers, { 'x-correlation-id': 'case-1' });
+  assert.deepEqual(ask.readviceRequest(payload, graphs).headers, { 'x-correlation-id': 'case-1' });
+  // a graph named as a member every object has finds no headers there
+  assert.deepEqual(ask.readviceRequest({ ...payload, g: 'constructor' }, { constructor: 'http://e/c' }, headers).headers, { 'x-correlation-id': 'case-1' });
+  // the entry's map is not changed by a request
+  assert.deepEqual(headers, { g: { authorization: 'Bearer sample-token' } });
+});
 
 test('a disabled extension loads without a key', () => {
   const clear = configure({ ...BASE, [ask.ENABLED]: false, [ask.TICKET_KEY]: '', [ask.PREVIOUS_KEY]: '' });
@@ -548,7 +635,8 @@ test("a setting's text is trimmed by the white space of the number rule", () => 
 test('a graph and a route may carry the name of a member every object has', () => {
   // the allowlist and the endpoints are tables of the names the configuration gives, whatever they are: kept as the
   // table's own keys, where a plain assignment loses __proto__ and a plain lookup finds constructor
-  const clear = configure({ ...BASE, [ask.GRAPHS]: [{ id: '__proto__', entry: 'http://e/p' }, { id: 'constructor', entry: 'http://e/c' }],
+  const clear = configure({ ...BASE, [ask.GRAPHS]: [{ id: '__proto__', entry: 'http://e/p', headers: { ['__proto__']: 'v1', constructor: 'v2' } },
+    { id: 'constructor', entry: 'http://e/c' }],
     [ask.CHANNEL_ENDPOINTS]: '__proto__=http://peer/api/event, toString=http://other/api/event' });
   try {
     const s = clear.settings;
@@ -556,6 +644,11 @@ test('a graph and a route may carry the name of a member every object has', () =
     assert.deepEqual(Object.entries(s.channelEndpoints), [['__proto__', 'http://peer/api/event'], ['toString', 'http://other/api/event']]);
     const payload = { g: '__proto__', c: 'order-1002-case', t: 2, k: 'approval', e: 1795252324 };
     assert.equal(ask.readviceRequest(payload, s.graphs).url, 'http://e/p');
+    // and so do the headers of an entry and the names in them
+    assert.deepEqual(Object.keys(s.graphHeaders), ['__proto__']);
+    assert.deepEqual(Object.entries(Object.getOwnPropertyDescriptor(s.graphHeaders, '__proto__').value), [['__proto__', 'v1'], ['constructor', 'v2']]);
+    assert.deepEqual(Object.entries(ask.readviceRequest(payload, s.graphs, s.graphHeaders).headers),
+      [['__proto__', 'v1'], ['constructor', 'v2'], ['x-correlation-id', 'order-1002-case']]);
     assert.throws(() => ask.readviceRequest({ ...payload, g: 'toString' }, s.graphs),
       (e) => e instanceof ask.ReplyError && e.status === 404 && e.message === 'graph toString is not configured for replies');
   } finally {
@@ -678,6 +771,7 @@ test('health reports the setup', async () => {
 class FakeEngine {
   constructor() {
     this.requests = [];
+    this.authorizations = []; // the authorization header of each graph request, undefined where it had none
     this.texts = []; // each graph request as it arrived: a number past a double shows every digit only here
     this.jwks = { keys: [] };
     this.server = http.createServer(async (req, res) => {
@@ -692,6 +786,7 @@ class FakeEngine {
         const body = text ? JSON.parse(text) : {};
         const cid = req.headers['x-correlation-id'];
         this.requests.push({ graph: graph[1], cid, body });
+        this.authorizations.push(req.headers.authorization);
         this.texts.push(text);
         const send = (status, payload) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(payload)); };
         if (cid === 'slow-case') await new Promise((resolveWait) => setTimeout(resolveWait, 100)); // an engine that takes its time
@@ -895,6 +990,36 @@ test("the line for a silent engine writes its entry by the URL rule", async () =
   const text = chunks.join('');
   assert.ok(text.includes('The graph at http://127.0.0.1:9/api/graph/order-assistant did not answer - '), text);
   assert.ok(!text.includes('sample-key'), text);
+});
+
+test("a reply and a wait send the entry's headers to the engine", async () => {
+  // the engine's entry is reached with the access token of its headers, and no line and no health answer writes it
+  process.env.ASK_TEST_ENGINE_TOKEN = 'sample-token';
+  const clear = configure({ ...BASE, [ask.GRAPHS]: [{ id: 'order-assistant', entry: `${engineUrl}/api/graph/order-assistant`,
+    headers: { authorization: 'Bearer ${ASK_TEST_ENGINE_TOKEN}' } }] });
+  const chunks = [];
+  const original = process.stdout.write;
+  process.stdout.write = (chunk) => {
+    chunks.push(String(chunk));
+    return true;
+  };
+  let health;
+  try {
+    engine.authorizations.length = 0;
+    const ticket = ticketFor();
+    let response = await fetch(`${host}/ask/${ticket}/wait`);
+    assert.equal(response.status, 200);
+    response = await fetch(`${host}/ask/reply`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ticket, decisions: [{ id: 'toolu_01A', approved: true }] }) });
+    assert.equal(response.status, 200);
+    health = JSON.stringify(await ask.askHealth({ type: 'info' }));
+  } finally {
+    process.stdout.write = original;
+    clear();
+    delete process.env.ASK_TEST_ENGINE_TOKEN;
+  }
+  assert.deepEqual(engine.authorizations, ['Bearer sample-token', 'Bearer sample-token']);
+  assert.ok(!chunks.join('').includes('sample-token'));
+  assert.ok(!health.includes('sample-token'), health);
 });
 
 test('a reply records the answer with who decided and the outcome', async () => {

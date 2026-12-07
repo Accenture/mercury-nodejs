@@ -39,9 +39,10 @@
   Earlier reviews, each through the named log and summarized in the session log that follows it:
   2026-11-25-001646, 2026-11-19-075437 (1 faded fact archived), 2026-11-13-030139, 2026-11-03-005949 (the first
   invariant gate raised), 2026-09-23-004556, 2026-09-05-210103.
-- **last_invariant_check:** 2026-12-07 | 2026-12-07-185652.md (RAISED, not walked yet - the second re-verify, due after 49
-  sessions; the gate [[reverify-invariants-20261207]] lists the four invariants and the Vision for the
-  maintainer to confirm or supersede)
+- **last_invariant_check:** 2026-12-07 | 2026-12-07-190918.md (COMPLETE - the second re-verify, raised by the review
+  2026-12-07-185652 after 49 sessions; the maintainer confirmed all four invariants and the Vision as written,
+  walked against `main` at `665e9bc`; no wording changed, core stays 4; the Vision's current-state line
+  refreshed to 4.12.31; the next is due 40 sessions after this one)
   Prior: 2026-11-03 | 2026-11-03-012600.md (COMPLETE - the first re-verify; Eric confirmed all four invariants
   and the Vision as walked in 2026-11-03-012056, two wordings refreshed, core stays 4)
 - **repo:** ~/sandbox/mercury-nodejs (origin: github.com/Accenture/mercury-nodejs)
@@ -531,7 +532,7 @@
   [[conv-one-rule-and-a-bound]]; *Write YAML 1.2.2, and none of the additional syntax of YAML 1.1* in the
   configuration reference is the page to point to. "The Java engine does it" binds this pack where a guide or a
   shipped file states the behaviour, never where it is the leniency of the engine's library.
-  <!-- id: conv-yaml-1-2-2-nodejs | created: 2026-11-30 | last_used: 2026-12-06 | uses: 2 | tier: active | origin: 2026-11-30-083717 -->
+  <!-- id: conv-yaml-1-2-2-nodejs | created: 2026-11-30 | last_used: 2026-12-07 | uses: 3 | tier: active | origin: 2026-11-30-083717 -->
 
 - **The pack writes its own log lines by the engines' rules for credentials and personal data, and the masks are
   a best effort (RFC-0019 in mercury-composable, work package 8; the maintainer: "please proceed with WP8 for the

@@ -1,11 +1,8 @@
-- [ ] **Re-verify invariants (due 2026-12-07 - 49 sessions since the first re-verify of 2026-11-03):** confirm
+- [x] **Re-verify invariants - the second, COMPLETE 2026-12-07 (the maintainer: "Confirmed").**
   `scope-wrapper-no-orchestration`, `wire-standard-golden-vectors-bigint`, `engine-consistent-conventions`,
-  `stateless-functions-contract` and the Vision (`vision-mercury-nodejs`, amended by Eric on 2026-11-24 with REST
-  automation) still hold, or supersede any that don't (DECAY.md §9). Walk them with what the pack gained since
-  2026-11-03 in mind: the REST automation edge (ingress, never orchestration - a flow binding is refused by
-  name); the extensions that keep a store, the transcript audit store and the question record (applications on
-  the package, which stays free of persistence); the readers of YAML 1.2.2 and of a value by one rule; and the
-  log lines by the engines' rules. Seen by the review and left for the walk: the Vision's current-state line
-  names 4.12.30 as the published version, and 4.12.31 was published on 2026-12-01. The review never
-  auto-invalidates an invariant; the human confirms (checks this thread off) or supersedes.
-  <!-- id: reverify-invariants-20261207 | created: 2026-12-07 | last_used: 2026-12-07 | uses: 1 | tier: working | origin: 2026-12-07-185652 -->
+  `stateless-functions-contract` and `vision-mercury-nodejs` all hold as written, walked against `main` at
+  `665e9bc` with the suite green: `src/` imports nothing beyond the two runtime dependencies, the golden vectors
+  are the engines' byte for byte, and every store is an extension's. No wording changed; core stays 4; the
+  Vision's current-state line was refreshed to 4.12.31. Lesson: a walk reads the README too - its Scope passage
+  had drifted where the invariants had not. origin: 2026-12-07-185652 (raised); closed 2026-12-07-190918.
+  <!-- id: reverify-invariants-20261207 | created: 2026-12-07 | last_used: 2026-12-07 | uses: 2 | tier: active | origin: 2026-12-07-185652 -->

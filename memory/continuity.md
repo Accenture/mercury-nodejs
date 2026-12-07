@@ -206,7 +206,7 @@
   full run and a resume of a Python-started conversation, the same rows from the same record; #129 added a server-side
   `statement_timeout` beside the client's `query_timeout`, because a paused database stalls a pooled statement where a
   stopped one fails it.
-  <!-- id: transcript-audit-store-nodejs | created: 2026-11-17 | last_used: 2026-12-01 | uses: 8 | tier: active | origin: 2026-11-17-082942 -->
+  <!-- id: transcript-audit-store-nodejs | created: 2026-11-17 | last_used: 2026-12-01 | uses: 8 | tier: archive-candidate | origin: 2026-11-17-082942 -->
 
 - **Ask a person, the main flow, is the Node twin of the Python pack's (RFC-0014 step 4; built here 2026-11-19 in lockstep
   with mercury-python #68).** `extensions/ask-person/ask-person.mjs` serves `person.ask`: the graph's hold path calls it before
@@ -237,7 +237,10 @@
   exact bytes as text with a content type; who is asking is the entries' authentication functions' finding
   (`ask.identity`, `ask.reply.identity`), read from the session map (`who`, `via`); `Platform.addRoutes` is no longer
   used here.
-  <!-- id: ask-person-main-flow-node | created: 2026-11-19 | last_used: 2026-11-25 | uses: 7 | tier: archive-candidate | origin: 2026-11-19-074617 -->
+  **2026-12-07 (the maintainer's ruling):** an entry of `ask.graphs` takes `headers` for an access token, and a
+  user id and a password in `ask.reply.url` or in an entry stop the start ([[log-lines-by-the-engines-rules]]);
+  the vector file is version 6.
+  <!-- id: ask-person-main-flow-node | created: 2026-11-19 | last_used: 2026-12-07 | uses: 8 | tier: active | origin: 2026-11-19-074617 -->
 - **The agent-question app is the Node twin of the Python pack's first channel of RFC-0014 (step 4; built here 2026-11-19 in
   lockstep with mercury-python #70).** `extensions/agent-question/agent-question.mjs`, a standalone application on the package:
   `agent.question.inbox` upserts a wait on `(graph_id, correlation_id, turn)` and appends an advice, in memory or PostgreSQL
@@ -403,7 +406,7 @@
 - Engine-mirrored configuration/logging/trace conventions (see the invariant above and
   `instructions.md`); GitHub flow with tests + a CHANGELOG entry per change
   (CONTRIBUTING.md).
-  <!-- id: conv-github-flow-changelog | created: 2026-08-22 | last_used: 2026-12-06 | uses: 14 | tier: active | origin: 2026-08-22-171916 -->
+  <!-- id: conv-github-flow-changelog | created: 2026-08-22 | last_used: 2026-12-07 | uses: 15 | tier: active | origin: 2026-08-22-171916 -->
 - **Each example app lives in a folder of its own, with a README and its own `resources/` (Eric, 2026-10-01; PR #106).**
   `examples/demo-app/` (the minimal polyglot app: `hello.node`, `hello.declarative`, `hello.chain`, `hello.tokens`, the private
   `demo.suffix.helper` and `demo.health`) and `examples/llm-helper/`; run one as
@@ -445,7 +448,7 @@
   loop's pack half driven live through both packs). **How to apply:** a release thread names the live drive and the report
   it left before the publication, and a release with no drive is not cut; the cadence and the supply-chain posture stay
   Eric's (design P5/D6).
-  <!-- id: conv-release-interop-gate | created: 2026-11-25 | last_used: 2026-12-01 | uses: 2 | tier: active | origin: 2026-11-25-002457 -->
+  <!-- id: conv-release-interop-gate | created: 2026-11-25 | last_used: 2026-12-01 | uses: 2 | tier: archive-candidate | origin: 2026-11-25-002457 -->
 
 - **A finding kept on purpose says why on its line, and a code-quality round is re-scanned with the IDE's own analyzer
   (the maintainer's ruling in the round of 2026-11-29: "keep the NOSONAR comments with reasons").** The round of
@@ -507,7 +510,7 @@
   version, compiles the expression. The case is now 40,000 lookaheads, more registers than the runtime has.
   Before trusting a case that is a size, run it with the worker's `resourceLimits.stackSizeMb` at 1 and at 64:
   an outcome that changes is the platform's, not the pack's. A clean local run is one platform.
-  <!-- id: conv-one-rule-and-a-bound | created: 2026-11-30 | last_used: 2026-12-06 | uses: 2 | tier: active | origin: 2026-11-30-083717 -->
+  <!-- id: conv-one-rule-and-a-bound | created: 2026-11-30 | last_used: 2026-12-07 | uses: 3 | tier: active | origin: 2026-11-30-083717 -->
 
 - **Every YAML file is read by YAML 1.2.2 - the core schema - and written to it (the maintainer's rulings of
   2026-11-29; PR #153, merge `6c4c5a6`; the engine's fact is mercury-composable's `conv-yaml-1-2-2`).** The
@@ -557,7 +560,17 @@
   "guaranteed"; a test credential is a placeholder word; a change to the URL rule or to the masking rules is
   first a case in the shared vector file, in the four repositories.
   **Accepted as ADR-0040 on 2026-12-06** (mercury-composable #723), after a live drive of the four runtimes.
-  <!-- id: log-lines-by-the-engines-rules | created: 2026-12-06 | last_used: 2026-12-07 | uses: 2 | tier: active | origin: 2026-12-06-161509 -->
+  **Extended 2026-12-07 (the maintainer's rulings, quoted in [[log-credential-hardening-nodejs]]; merged as
+  pull request #164, merge `2dc6c77`):** a URL
+  setting that this framework reads is refused when it holds a user id and a password, as an Event-over-HTTP
+  target is - `ask.reply.url` and the `entry` of a graph in `ask.graphs` stop the start - and the credential
+  for an engine's entry is an access token in the entry's `headers`. The line for a failure that no caller
+  waits for writes a map or a list as a JSON string, never `[object Object]`. **How to apply (added):** a URL
+  setting of the pack or of an extension gets the refusal, by a text that names the key and never the URL,
+  and where the peer may need a credential it gets a `headers` map that no line and no health answer writes;
+  a rule for such a setting is the same text in both packs, and a request it shapes is a case of the shared
+  vector file; a value that goes into a line through a template is a text, or is made one on purpose.
+  <!-- id: log-lines-by-the-engines-rules | created: 2026-12-06 | last_used: 2026-12-07 | uses: 3 | tier: active | origin: 2026-12-06-161509 -->
 
 ## Open Threads
 

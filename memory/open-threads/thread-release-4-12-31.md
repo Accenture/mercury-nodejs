@@ -8,4 +8,4 @@
   asked for before the tag, and the registry is read before a record says "not published yet".
   - origin: 2026-12-01-023853
   → serves: vision-mercury-nodejs
-  <!-- id: release-4-12-31 | created: 2026-12-01 | last_used: 2026-12-01 | uses: 1 | tier: active | origin: 2026-12-01-023853 -->
+  <!-- id: release-4-12-31 | created: 2026-12-01 | last_used: 2026-12-01 | uses: 1 | tier: archive-candidate | origin: 2026-12-01-023853 -->

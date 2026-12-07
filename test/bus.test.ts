@@ -5,6 +5,7 @@ import { EventBus, raceMs } from '../src/bus.js';
 import { PostOffice } from '../src/client.js';
 import { MAX_TIMER_MS, timerMs } from '../src/config.js';
 import { EventEnvelope } from '../src/envelope.js';
+import { setLogWriter } from '../src/log.js';
 import { FunctionRegistry } from '../src/registry.js';
 import { getTrace, runWithTrace } from '../src/trace.js';
 
@@ -26,6 +27,38 @@ test('local rpc to public route (headers verbatim)', async () => {
   assert.equal(reply.sender, 'bus.echo');
   assert.ok(typeof reply.execTime === 'number');
 });
+
+// a text is written as it is, a map or a list as a JSON string - the line of the Python pack
+for (const [given, body, written] of [
+  ['a text', 'no such order', 'no such order'],
+  ['a map', { reason: 'sample', items: [1, 2], name: 'Zo\u00eb' }, '{"reason":"sample","items":[1,2],"name":"Zo\u00eb"}'],
+  ['a list', ['a', { b: 1 }], '["a",{"b":1}]'],
+  ['an empty map', {}, '{}'],
+  ['a whole number past a double', { n: 2n ** 64n }, '{"n":18446744073709551616}']
+] as const) {
+  test(`the line for a failure with no caller writes a structured body as JSON: ${given}`, async () => {
+    const registry = new FunctionRegistry();
+    let done: () => void = () => undefined;
+    const ran = new Promise<void>((resolve) => { done = resolve; });
+    registry.register('bus.fails', async () => {
+      done();
+      return new EventEnvelope().setStatus(400).setBody(body);
+    });
+    const lines: string[] = [];
+    const before = setLogWriter((line) => {
+      lines.push(typeof line.message === 'string' ? line.message : JSON.stringify(line.message));
+    });
+    try {
+      await new PostOffice(undefined, {}, registry).send('bus.fails', {});
+      await ran;
+      // the line follows the handler's return
+      for (let i = 0; i < 200 && !lines.some((line) => line.includes('ended with status')); i++) await sleep(10);
+    } finally {
+      setLogWriter(before);
+    }
+    assert.ok(lines.includes(`Async event bus.fails ended with status 400 - ${written}`), lines.join('\n'));
+  });
+}
 
 test('a delay longer than a timer holds waits, it does not fire at once', async () => {
   // setTimeout keeps its delay in 32 bits: 3,000,000,000 ms would fire after one - the delay is

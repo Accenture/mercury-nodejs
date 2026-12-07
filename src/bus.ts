@@ -44,6 +44,29 @@ import { DISTRIBUTED_TRACE_FORWARDER, MY_CID_TAG, MY_CORRELATION_ID, RPC_TAG, ru
 
 const log = getLogger('mercury.bus');
 
+/** JSON.rawJSON, which the runtime has from Node.js 22 and the compiler's library does not declare. */
+const rawJson = (text: string): unknown => (JSON as unknown as { rawJSON(text: string): unknown }).rawJSON(text);
+
+/** A map as the configuration and the wire give it: a plain object, not a list and not an instance of a class. */
+function isPlainMap(value: object): boolean {
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * An error body for a line: a text as it is, a map or a list as a JSON string - compact, with its characters as
+ * they are and a whole number past a double with every digit, as the Python pack writes a map or a list - and any
+ * other value as it prints. A line never fails the worker: a body that JSON cannot write is written by its kind.
+ */
+function errorText(body: unknown): string {
+  if (typeof body !== 'object' || body === null || !(Array.isArray(body) || isPlainMap(body))) return String(body);
+  try {
+    return JSON.stringify(body, (_key, item: unknown) => (typeof item === 'bigint' ? rawJson(String(item)) : item));
+  } catch {
+    return Object.prototype.toString.call(body); // [object Object] or [object Array]: it reads no member of the body
+  }
+}
+
 /** An RPC delivery missed its deadline; adapters shape the 408 for their protocol. */
 export class DeliveryTimeout extends Error {
   readonly ttlMs: number;
@@ -435,7 +458,7 @@ export class EventBus {
         }
       } else if (reply.hasError()) {
         log.warn(`Async event ${delivery.service.route} ended with status ` +
-          `${reply.getStatus()} - ${reply.body}`);
+          `${reply.getStatus()} - ${errorText(reply.body)}`);
       }
     }
   }
@@ -570,7 +593,7 @@ export class EventBus {
     const delivered = Boolean(event.replyTo && this.router?.(error));
     if (!delivered) {
       log.warn(`Interceptor ${route} ended with status ` +
-        `${error.getStatus()} - ${error.body}`);
+        `${error.getStatus()} - ${errorText(error.body)}`);
     }
   }
 }

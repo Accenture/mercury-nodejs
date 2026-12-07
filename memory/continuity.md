@@ -423,7 +423,7 @@
   its index is the installation's. **How to apply:** a statement that finds an ingested node names the label; a new
   graph tool that writes nodes with a `key` adds it; a schema change never shares a transaction with a write; a
   refusal names its repair; a change to the statements, the messages or the rows is made in both packs the same day.
-  <!-- id: graph-ingest-label-and-constraint | created: 2026-11-27 | last_used: 2026-11-27 | uses: 1 | tier: active | origin: 2026-11-27-205900 -->
+  <!-- id: graph-ingest-label-and-constraint | created: 2026-11-27 | last_used: 2026-11-27 | uses: 1 | tier: archive-candidate | origin: 2026-11-27-205900 -->
 
 ## Conventions
 

@@ -63,7 +63,7 @@
   transcript store), and so are `neo4j-driver` >=6, `mammoth` and `pdfjs-dist` (the agent tools' knowledge-graph tools and
   `file.extract`, 2026-11-17), and `jose` >=6 (the ask-person reply page's and the agent-question app's `oauth2` mode,
   2026-11-19); the published package stays free of any database client and document library.
-  <!-- id: stack-deps-msgpack-yaml | created: 2026-08-22 | last_used: 2026-11-30 | uses: 7 | tier: active | origin: 2026-08-22-171916 -->
+  <!-- id: stack-deps-msgpack-yaml | created: 2026-08-22 | last_used: 2026-11-30 | uses: 7 | tier: archive-candidate | origin: 2026-08-22-171916 -->
 ## Architectural Invariants
 
 > Hard constraints that must never change. These never decay (treated as `core`).
@@ -305,7 +305,7 @@
   entry per npm package compiled into the chunk (six: React, `react-dom`, `scheduler`, `jwt-decode`, `oidc-client-ts`,
   `@mdi/js`), and the release deploys it into both packs. It is generated, never edited; a test in each pack fails
   when it is missing or lacks a dependency's entry. A new dependency of the UI changes the file with the bundle.
-  <!-- id: agent-question-ui | created: 2026-11-20 | last_used: 2026-11-30 | uses: 4 | tier: active | origin: 2026-11-20-094734 -->
+  <!-- id: agent-question-ui | created: 2026-11-20 | last_used: 2026-11-30 | uses: 4 | tier: archive-candidate | origin: 2026-11-20-094734 -->
 
 - **`Platform.onShutdown` runs the moment the application starts to stop - before the cleanup callbacks and before
   `server.close()` - and an extension that holds a stream or a socket ends it there (2026-11-20, PR #141 MERGED 2026-11-20; the

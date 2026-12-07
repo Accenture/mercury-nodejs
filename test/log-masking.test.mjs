@@ -109,6 +109,23 @@ test('a message nested too deep is not written unread', () => {
   assert.ok(text.includes('[log-masking: nested deeper than 64 levels]'));
 });
 
+test('a surrogate without its pair counts as one character at the cut', () => {
+  const rules = MaskingRules.of(sets.cut.file);
+  const mark = ' [log-masking: cut at 16 characters]';
+  const letters = 'a'.repeat(15);
+  // a high surrogate that a letter follows, and a low one that follows nothing: one character each
+  assert.equal(rules.mask(`\ud83d${letters}bcd`), `\ud83d${letters}${mark}`);
+  assert.equal(rules.mask(`\ude00${letters}bcd`), `\ude00${letters}${mark}`);
+  // two pairs, twelve letters and a high surrogate at the end: 17 units and 15 characters, so no cut
+  const ends = `\u{1f600}\u{1f600}${'a'.repeat(12)}\ud83d`;
+  assert.equal(ends.length, 17);
+  assert.equal(rules.mask(ends), ends);
+  // a pair is one character: sixteen pairs are within the bound, and a letter more is cut after them
+  const pairs = '\u{1f600}'.repeat(16);
+  assert.equal(rules.mask(pairs), pairs);
+  assert.equal(rules.mask(`${pairs}b`), `${pairs}${mark}`);
+});
+
 // ---- the sample rules against texts made to provoke them ----
 
 test('a sample rule reads a provoking text in time', () => {

@@ -23,6 +23,9 @@
   read through `describe`, identical from both packs) and `test/mcp-recipes.test.mjs` (five tests on every run, six
   gated live on `MCP_RECIPES_LIVE=1`; 11 passed live; PR #132, merge `78a18fd`, MERGED 2026-11-18); the page is the engine's `docs/guides/tools-from-mcp-servers.md`.
   GitHub's digests pinned the same day with Eric's token (39 tools, 22 under the read-only header; two live tests gated
-  on `GITHUB_MCP_TOKEN`; PR #133, merge `442149b8a`, MERGED 2026-11-18). Next: nothing until Eric rules on RFC-0013's promotion.
+  on `GITHUB_MCP_TOKEN`; PR #133, merge `442149b8a`, MERGED 2026-11-18). **RFC-0013 was accepted as ADR-0036 on 2026-11-18
+  (mercury-composable #650)** and the tools shipped in 4.12.31; since then `graph.ingest` reaches a node through
+  `_Ingested` (#150) and no text that a model or a site writes decides how long a tool runs (#153). Every step of
+  this plan has shipped (the review of 2026-12-07): whether the gap closes is the maintainer's word.
   → serves: vision-mercury-nodejs
-  <!-- id: bp-agent-tools-nodejs | created: 2026-11-17 | last_used: 2026-11-18 | uses: 3 | tier: working | origin: 2026-11-17-111036 -->
+  <!-- id: bp-agent-tools-nodejs | created: 2026-11-17 | last_used: 2026-12-07 | uses: 4 | tier: working | origin: 2026-11-17-111036 -->

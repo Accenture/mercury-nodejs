@@ -18,43 +18,32 @@
   and sha512 equal the packed tarball's; all 52 published files identical to the tag - `package.json`, README, LICENSE -
   and to a build of the tag from `git archive` - the 49 compiled files; `engines.node >=22`). The 4.12.31 line carries the
   pack's half of the agent work the engines released as 4.12.31 - the transcript audit store (ADR-0035), the built-in
-  agent tools (ADR-0036), ask-a-person with the agent-question app and its React UI (RFC-0014), a single call's
+  agent tools (ADR-0036), ask-a-person with the agent-question app and its React UI (RFC-0014, ADR-0039 since 2026-12-06), a single call's
   attachments and audit, and `rest.yaml` as the router of a pack application - in lockstep with the Python pack, driven
   live from both engines the same day, after the publication (mercury's
   `docs/test-reports/release-4-12-31-live-drive.md`; the readings are [[live-drive-readings-20261201]]) — the
   Node.js member of the Mercury Composable polyglot initiative: a lightweight
   Event-over-HTTP function host + thin client, repurposed August 2026.
 - **last_enabled:** 2026-08-22
-- **last_review:** 2026-11-25 | through 2026-11-25-041747.md (on Eric's word, the lint's cadence counter at 10 - 6 logs since
-  2026-11-25-001646; `refresh-metadata` refreshed 4 footers, tier changes 2; archived 2 superseded facts - `mcp-binding-route-per-tool` (→
-  `mcp-binding-function-per-tool`, left in continuity by the previous reviews) and `stack-typescript-esm` (→
-  [[stack-typescript-esm-node22]]: step 6 found the floor raised to Node 22 by `3c9bc20` on 2026-11-17 without the fact being
-  edited, so its Node clause was false); the other faded candidate, [[examples-one-folder-per-app]], is a declaration gap
-  re-affirmed (the REST twin of 2026-11-25-022427 placed the demo's `rest.yaml` in the example's own `resources`); swept 4
-  completed threads (bp-transcript-audit-nodejs 22, mcp-binding 26, pack-catch-up-4-12-25 26, pack-catch-up-release 26) →
-  2026-Q4; invariants not due (37 of 40); stalled none; contradictions none; live facts 31 → 26. Smoke test not run.)
-  Prior: 2026-11-25 | through 2026-11-25-001646.md (cadence — 10 sessions since 2026-11-19-075437; `refresh-metadata`
-  refreshed 16 footers, tier changes 12; archived no fact - the two the count called faded are declaration gaps of
-  2026-11-24-235244, re-affirmed ([[trace-records-engine-parity]]: the REST automation proposal decided the edge's records
-  from its rule; [[historical-releases-tags-and-pages-nodejs]]: the previous port read as prior art at its tag); swept 2
-  completed threads (contradiction-transcript-store-stateless 31, reverify-invariants-20261103 30) → 2026-Q4; invariants
-  not due (30 of 40); stalled none; contradictions none; live facts 31 → 29. Smoke test not run.)
-  Prior: 2026-11-19 | through 2026-11-19-075437.md (cadence — 16 sessions since 2026-11-13-030139; `refresh-metadata`
-  refreshed 17 footers, tier changes 13; archived 1 faded fact `otel-forwarder-nodejs` (33; step 6: the window's two commits on
-  its paths were quality sweeps with no behaviour change, and no window log reasons from its rule) - the other candidate,
-  [[conv-resources-next-to-the-application-file]], is a declaration gap re-affirmed (the twins of 2026-11-19-074617 placed and
-  loaded `resources` next to each module); swept 4 completed threads (bp-publish-interop-gate 33, llm-helper-bedrock-iam 26,
-  otel-forwarder-lockstep 34, vision-versioning-vs-java-number 21) → 2026-Q4; invariants not due (19 of 40); stalled none;
-  contradictions none; live facts 29 → 24. Smoke test not run.)
-  Prior: 2026-11-13 | through 2026-11-13-030139.md (on command — 5 sessions since 2026-11-03-005949, not yet due; 3 footers
-  refreshed, 2 tier changes; archived 0, swept 0; one stale statement corrected; invariants not due (3 of 40); live facts 20)
-  Prior: 2026-11-03 | through 2026-11-03-005949.md (cadence — archived 3 faded facts, swept 3 threads; invariants DUE →
-  [[reverify-invariants-20261103]]; one drift raised)
-  Prior: 2026-09-23 | through 2026-09-23-004556.md (cadence — 11 sessions since; archived 1 faded fact
-  `stack-mercury-serve-node` + swept 5 completed threads past `archive_window` → 2026-Q3; tier changes via `refresh-metadata`;
-  invariants not due (29 sessions, cadence 40, none yet); stalled none — no unchecked thread) · 2026-09-05 | through 2026-09-05-210103
-- **last_invariant_check:** 2026-11-03 | 2026-11-03-012600.md (COMPLETE - the first re-verify; Eric confirmed all four invariants and
-  the Vision as walked in 2026-11-03-012056, two wordings refreshed, core stays 4; the next is due 40 sessions after this one)
+- **last_review:** 2026-12-07 | through 2026-12-07-181612.md (on the maintainer's word, with the cadence counter at
+  11 of 10 and continuity at 604 lines of 600. Archived 1 faded fact, `mcp-binding-function-per-tool` (29; the
+  window's one commit on its paths read the server file by YAML 1.2.2 and relied on nothing the fact states; the
+  Python pack archived its twin on 2026-11-25). Swept 1 completed thread (agent-question-react-ui 22) → 2026-Q4.
+  One stale statement corrected: [[stack-typescript-esm-node22]] named 4.12.30 as the published version. Two open
+  threads brought up to date, and [[bp-agent-tools-nodejs]] has every step shipped and waits for the maintainer's
+  word to close. Invariants DUE (49 of 40) → [[reverify-invariants-20261207]]; stalled none (the longest open
+  thread without a reference was bp-agent-tools-nodejs at 30 of 40); contradictions none. Live facts
+  36 → 35; continuity 604 → 577 lines. Smoke test not run.)
+  Prior: 2026-11-25 | through 2026-11-25-041747.md (on Eric's word: 2 superseded facts archived, 1 declaration
+  gap re-affirmed, 4 threads swept).
+  Earlier reviews, each through the named log and summarized in the session log that follows it:
+  2026-11-25-001646, 2026-11-19-075437 (1 faded fact archived), 2026-11-13-030139, 2026-11-03-005949 (the first
+  invariant gate raised), 2026-09-23-004556, 2026-09-05-210103.
+- **last_invariant_check:** 2026-12-07 | 2026-12-07-185652.md (RAISED, not walked yet - the second re-verify, due after 49
+  sessions; the gate [[reverify-invariants-20261207]] lists the four invariants and the Vision for the
+  maintainer to confirm or supersede)
+  Prior: 2026-11-03 | 2026-11-03-012600.md (COMPLETE - the first re-verify; Eric confirmed all four invariants
+  and the Vision as walked in 2026-11-03-012056, two wordings refreshed, core stays 4)
 - **repo:** ~/sandbox/mercury-nodejs (origin: github.com/Accenture/mercury-nodejs)
 
 ## Stack & Tools
@@ -64,9 +53,9 @@
 
 - TypeScript ^5.6 (devDeps `typescript` + `@types/node` ^22), Node.js ≥ 22 (`engines` - the floor rose from 20 on
   2026-11-17, Node 20 being end of life, commit `3c9bc20`; CI runs on the current LTS, Node 26), compiled to `dist/` (ESM);
-  npm package `mercury-composable` v4.12.30 (2026-11-16; the first publication v4.12.1 was 2026-09-01; the Java release
+  npm package `mercury-composable` v4.12.31 (2026-12-01; the first publication v4.12.1 was 2026-09-01; the Java release
   number it caught up to; the build copies default-log-context.yaml into dist/src); scripts: `build`, `test`, `prepack`
-  <!-- id: stack-typescript-esm-node22 | created: 2026-11-25 | last_used: 2026-12-01 | uses: 4 | tier: active | origin: 2026-11-25-042047 | supersedes: stack-typescript-esm -->
+  <!-- id: stack-typescript-esm-node22 | created: 2026-11-25 | last_used: 2026-12-07 | uses: 5 | tier: active | origin: 2026-11-25-042047 | supersedes: stack-typescript-esm -->
 - Runtime deps: `@msgpack/msgpack` (envelope codec), `yaml` (config) — deliberately minimal; dev dependency
   `@anthropic-ai/sdk` (the LLM helper app's SDK and the tests' error classes; the published package stays free of any
   LLM SDK — 2026-10-01, PR #106) `pg` >=8 is a dev dependency since 2026-11-17 (the transcript audit store, like `redis` for the
@@ -154,23 +143,6 @@
   `RedisStore` on the `redis` package with the Python twin's Lua script (a record one pack writes the other reads), the
   shared 66 cases green on memory, a Redis fake and a live Redis.
   <!-- id: llm-helper-app | created: 2026-10-01 | last_used: 2026-11-25 | uses: 9 | tier: archive-candidate | origin: 2026-10-02-001255 -->
-
-- **A tool of an MCP server is a composable function of the binding, declared in code (Eric's review 2026-11-16; the
-  engines' `draft-design-specs/agent-tool-use.md`; supersedes the allowlist-row shape of 2026-11-14; the twin of the
-  Python pack's reshaping).** `extensions/mcp-binding/mcp-binding.mjs` is a library and a function host:
-  `bind(server, tool, { schemaSha256 })` declares a binding and returns the tool as an async function, and an ordinary
-  `preload` function calls it - the extension's own `mermaid.render` binds the one tool of the public Mermaid Chart MCP
-  endpoint named in the default server file, so the binding serves a tool out of the box. The server file keeps what is
-  environment-specific (transport, command or URL, credential references, timeout) and refuses a `tools` allowlist by
-  name; boot connects every server a function binds a tool of, lists its tools and stops the application by name when a
-  bound server is not configured, a tool is not offered or its digest changed; a configured server nobody binds is not
-  connected. `mcp.tool` is no longer a route; `mcp.health` stays. A route names the capability, never the transport: a
-  tool may start as an MCP tool and later be implemented another way, and the graph must not know. The shared vectors
-  are version 2 (`verify_cases` over declared bindings), byte-identical with the Python twin. **How to apply:** a new
-  tool is a `bind` line, a few-line `preload` function, a catalog row on the graph and an Event-over-HTTP entry; a schema
-  change is a digest re-reviewed next to the function; a new server is a server-file entry; never a route in a YAML file
-  and never engine code.
-  <!-- id: mcp-binding-function-per-tool | created: 2026-11-16 | last_used: 2026-11-19 | uses: 3 | tier: archive-candidate | origin: 2026-11-16-044314 | supersedes: mcp-binding-route-per-tool -->
 
 - **A traced call into the pack leaves the records a Java or Rust callee leaves, so a span lineage is continuous from an
   engine into the pack (2026-11-14, the twin of mercury-python #53; Eric's criterion: for OpenTelemetry to be certified,
@@ -583,7 +555,8 @@
   table and list, and a value that is written as it is gets declared there; no page and no entry says
   "guaranteed"; a test credential is a placeholder word; a change to the URL rule or to the masking rules is
   first a case in the shared vector file, in the four repositories.
-  <!-- id: log-lines-by-the-engines-rules | created: 2026-12-06 | last_used: 2026-12-06 | uses: 1 | tier: working | origin: 2026-12-06-161509 -->
+  **Accepted as ADR-0040 on 2026-12-06** (mercury-composable #723), after a live drive of the four runtimes.
+  <!-- id: log-lines-by-the-engines-rules | created: 2026-12-06 | last_used: 2026-12-07 | uses: 2 | tier: active | origin: 2026-12-06-161509 -->
 
 ## Open Threads
 

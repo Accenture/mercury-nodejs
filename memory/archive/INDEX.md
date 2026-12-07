@@ -29,3 +29,5 @@
 - mcp-binding — The MCP binding (RFC-0011 / ADR-0033 build plan step 4) — CLOSED 2026-11-16: released in 4… — faded — 2026-Q4.md
 - pack-catch-up-4-12-25 — Next pack release: catch up to the Java number with the agent loop's pack half — CLOSED 20… — faded — 2026-Q4.md
 - pack-catch-up-release — Next pack release: catch up to the Java number and carry the LLM helper — CLOSED 2026-10-0… — faded — 2026-Q4.md
+- mcp-binding-function-per-tool — A tool of an MCP server is a composable function of the binding, declared in code (Eric's… — faded — 2026-Q4.md
+- agent-question-react-ui — (blueprint) The React UI - the one front-end of the agent-question app, maintained here fo… — completed thread past archive_window — 2026-Q4.md

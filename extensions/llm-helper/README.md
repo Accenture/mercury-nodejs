@@ -510,6 +510,7 @@ stops the application at start, by name: it is never read as off.
 | `llm.transcript.ttl` | `7d` | A loop turn's `ttl` when the request carries none. |
 | `llm.transcript.retention` | `0` | A loop turn's `retention` when the request carries none. |
 | `llm.transcript.redis.host`, `.port`, `.username`, `.password`, `.ssl`, `.database`, `.timeout.ms` | `127.0.0.1`, `6379`, none, none, `false`, `0`, `5000` | The Redis connection: the engines' `redis.*` set under this store's own prefix. The password comes from the environment (`${REDIS_PASSWORD}`). `port` is at most 65535 and `timeout.ms` at most 2147483647. A command waits at most `timeout.ms`, and none is queued while the client is offline. |
+| `llm.transcript.health.timeout.ms` | `1000` | The deadline of a store's health check (see The stores' health checks), for both stores. At most 2147483647; a value that is not a whole number of a millisecond or more stops the application at start, by name. |
 | `llm.transcript.audit` | unset | `postgres`: record every model turn in the audit store (see The audit store). Unset, no audit. |
 | `llm.transcript.audit.retention` | `365d` | Written as a conversation's `expires_at`; the purge is the installation's. At most `1000000d`: with it the date keeps a four-digit year, which both packs and the database write the same way. A value that is not a duration, or a longer one, stops the application at start, by name. |
 | `llm.transcript.audit.grace` | `1d` | How long a closed working record waits for its integrity check before it expires unreleased. A value that is not a duration of a second or more stops the application at start, by name. |
@@ -522,6 +523,61 @@ auth token, or a profile) comes from the environment for the Claude API; the AWS
 or a Bedrock API key in `AWS_BEARER_TOKEN_BEDROCK`, for Bedrock. `llm.health` reports whether a call
 could be sent (a credential is present) without reaching the model, so a health probe never spends a
 token. `/health` includes it through `mandatory.health.dependencies`.
+
+### The stores' health checks
+
+`llm.health` does not connect to the helper's two stores. A store that refuses the helper's sign-in
+leaves it at `UP`, while every loop turn answers `503 transcript store unreachable` and every audit
+write fails in the log alone. Each store has a health check of its own:
+
+| Function | Store | The check |
+|---|---|---|
+| `llm.transcript.health` | the transcript store (`llm.transcript.store`) | `PING` for `redis`; `memory` is in this process and answers without a round trip |
+| `llm.audit.health` | the audit store (`llm.transcript.audit`) | `SELECT 1` for `postgres` |
+
+**The lightest test, with the store's own sign-in.** A check is one round trip through the store's
+own client - the Redis client, which connects and signs in when it is not connected, and the
+PostgreSQL pool - as the store is configured, with the credentials from the environment that the
+store itself uses. The check holds no credential and opens no connection of its own, so a probe
+exercises the sign-in a turn would use, costs one round trip, and its result is not cached. A store
+that is not configured answers `transcript store not in use` (`transcript audit store not in use`)
+and counts as up.
+
+**The reply names a failure by its type.** A store that does not answer is a 503 with the name of
+the error's class, and the database's SQLSTATE or the system's error code where there is one:
+`transcript store redis not answering - ClientOfflineError` for a Redis that is gone,
+`transcript audit store postgres not answering - Error code=ECONNREFUSED` for a PostgreSQL that is
+gone, `DatabaseError sqlstate=28P01` for a sign-in the database refuses. `/health` is read without a
+sign-in, and a driver's message names the host, the port and the user, so the message is not in the
+reply. The log has its first line: one line for each kind of failure since the store last answered,
+and one when it answers again, never a line for every probe. The Redis client reports every attempt
+to connect as an event of its own; the helper writes that line (`transcript store - Error: connect
+ECONNREFUSED ...`) once for each kind of error too, and again after the client has connected.
+
+**The deadline.** A check answers within `llm.transcript.health.timeout.ms` (one second), whatever
+the store's own timeout is: `TimeoutError` means no answer came in time. One probe is in flight per
+store; a check that arrives meanwhile waits for it. A probe that outlasts the deadline is not
+cancelled: it ends by itself, within the store's own timeouts, and what it says then goes to the
+log. The Redis client gives up on a refused sign-in after four attempts, well inside the deadline,
+so the reply says `ReconnectStrategyError` and the log has the server's words. `/health` runs its
+checks one after the other, so it answers within the sum of their deadlines: give a container
+manager's probe a timeout above that. Kubernetes gives a probe one second by default;
+`timeoutSeconds: 3` covers both stores not answering.
+
+**Mandatory or optional is the installation's choice.** The shipped `application.yml` lists both
+checks under `optional.health.dependencies`: a store that does not answer is reported in `/health`
+and the status stays `UP`. Listed under `mandatory.health.dependencies`, a check decides `/health`.
+Before choosing that, note that `/livenessprobe` follows the last `/health`. Wired as the guide wires
+them, readiness on `/health` and liveness on `/livenessprobe`, a mandatory store that does not answer
+has every copy taken out of service and then restarted for as long as the store is down - plain
+`llm.chat` calls, which need no store, included - and a restart does not repair a shared store.
+Mandatory suits an installation that runs agent loops only and wants a misconfigured deployment
+stopped before it replaces a working one. For the audit store it is the weaker case: a failed audit
+write never refuses a turn, and the working record keeps the turn's facts for
+`llm.transcript.audit.grace` while the sweep repairs the gap.
+
+The Python pack's helper has the same two checks, with the names of its own drivers' errors in a
+reply; `test/vectors/llm-health-vectors.json` holds what both packs answer.
 
 ### The default model and the token budget
 
@@ -626,9 +682,18 @@ checked page by page and never byte for byte, since two PDF libraries do not wri
 pin an image's limit by backend, the helper without the PDF library, the deadline over the read, the worker thread,
 the log and the start with a folder that is not one.
 
+`test/llm-health.test.mjs` pins the stores' health checks with a shared file of their own,
+`test/vectors/llm-health-vectors.json` (17 cases of one or more checks against a store that answers, fails, hangs
+or answers late: the info map, the reply, the log's lines and the round trips; and 11 values of the deadline's key
+at start). The tests beside it pin what a vector cannot: the two private functions and the shipped configuration
+that lists them as optional, a failure's type with its SQLSTATE or system code, the reply that names no host, one
+`PING` through the store's own client and one `SELECT 1` through its own pool, the deadline against a store that
+hangs, and the Redis client's line told once for each kind of error. The checks were also driven against a Redis
+and a PostgreSQL in containers - stalled, stopped, refusing the sign-in, and listed as mandatory.
+
 ```bash
 npm run build
-node --test test/llm-helper.test.mjs test/transcript-audit.test.mjs test/llm-attachments.test.mjs
+node --test test/llm-helper.test.mjs test/transcript-audit.test.mjs test/llm-attachments.test.mjs test/llm-health.test.mjs
 LLM_TRANSCRIPT_REDIS_URL=redis://127.0.0.1:6379/15 node --test --test-name-pattern='live redis' test/llm-helper.test.mjs
 LLM_TRANSCRIPT_AUDIT_TEST_URL='postgres://mercury:...@127.0.0.1:5432/mercury?sslmode=disable' \
   node --test --test-name-pattern='live postgres' test/transcript-audit.test.mjs

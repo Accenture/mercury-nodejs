@@ -39,6 +39,36 @@
    the Python pack: 7 cases of a re-advice and 2 of a reply with an entry's headers. **Upgrade note:** none - an
    entry without `headers` is read as before.
 
+4. **The LLM helper has a health check for each of its two stores.** `llm.health` tells whether a call to the
+   model could be sent and connects to no store, so a transcript store or an audit store that refused the
+   helper's sign-in left `/health` at `UP` while every loop turn answered `503 transcript store unreachable` and
+   the audit's failures showed in the log alone. Two functions follow the maintainer's rule for a data store's
+   health check - the lightest means to test that the database is available, signed in with the credentials the
+   store is given: `llm.transcript.health` sends `PING` through the transcript store's own client, and
+   `llm.audit.health` runs `SELECT 1` through the audit store's own pool. A check holds no credential and opens
+   no connection of its own, and its result is not cached. A store that is not configured answers that it is not
+   in use. A store that does not answer is a 503 that names the failure by the name of the error's class, with
+   the database's SQLSTATE or the system's error code where there is one (`DatabaseError sqlstate=28P01`,
+   `Error code=ECONNREFUSED`), and never by the driver's message, which names the host, the port and the user;
+   the log has its first line, one line for each kind of failure since the store last answered and one when it
+   answers again. A check answers within `llm.transcript.health.timeout.ms` (one second), whatever the store's
+   own timeout is, and one probe is in flight per store; a probe that outlasts the deadline is left to end, and
+   what it says then goes to the log. The Redis client reports every attempt to connect as an event, four for
+   one command, and the helper wrote a line for each; it now writes a kind of error once, and again after the
+   client has connected, so a probe every few seconds does not fill the log during an outage. The shipped
+   `application.yml` lists both checks under `optional.health.dependencies`, so a store that does not answer is
+   reported and `/health` stays `UP`; an installation lists one under `mandatory.health.dependencies` to let it
+   decide `/health`, and the README says what that means while `/livenessprobe` follows `/health`. The twin of
+   the Python pack's checks (mercury-python #107 and #111); `test/vectors/llm-health-vectors.json`, the same
+   file in both packs (mercury-python #112), holds what both answer: 17 cases of checks against a store that
+   answers, fails, hangs or answers late, and 11 values of the deadline's key at start. Not in this change: the
+   audit's lag.
+   **Upgrade note:** read - an installation with its own `application.yml` adds the two routes to
+   `optional.health.dependencies` or `mandatory.health.dependencies` to see them in `/health`; a probe of a
+   container manager needs a timeout above the sum of the checks' deadlines; the line
+   `transcript store - <error>` is written once for each kind of error while the Redis client is not connected,
+   where it was written for every attempt.
+
 ### Fixed
 
 1. **The answer of a function that answers for itself carries its execution.** An interceptor answers through its

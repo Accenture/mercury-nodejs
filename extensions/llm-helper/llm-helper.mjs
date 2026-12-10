@@ -175,6 +175,22 @@ export const AUDIT_SINGLE = 'llm.transcript.audit.single';
 const MISSING_SINGLE_STORE = 'llm.transcript.audit.single needs the working store - set llm.transcript.store '
   + '(redis, or memory for a single process)';
 
+// --- the health checks of the two stores ---------------------------------------------------------
+// one function per store, so an installation lists each under mandatory.health.dependencies or
+// optional.health.dependencies; both are registered whatever the settings say, because /health
+// answers a listed route that it does not find with a 404 and DOWN
+export const STORE_HEALTH_ROUTE = 'llm.transcript.health';
+export const AUDIT_HEALTH_ROUTE = 'llm.audit.health';
+// a check's own deadline: a store's timeout is seconds long, and a container manager's probe
+// gives up sooner than that
+export const HEALTH_TIMEOUT_KEY = 'llm.transcript.health.timeout.ms';
+export const DEFAULT_HEALTH_TIMEOUT_MS = 1000;
+// the href of a health function's info map. The function runs in this process; the address of the
+// model's endpoint or of a store is not for a reply that is read without a sign-in
+const HEALTH_HREF = 'http://127.0.0.1';
+// how many kinds of error of the Redis client the log remembers it has told
+const TOLD_KINDS = 32;
+
 const isMap = (value) => typeof value === 'object' && value !== null && !Array.isArray(value);
 // a value Python reads as true: a non-empty list or map, a non-empty string, a non-zero number
 function present(value) {
@@ -477,6 +493,10 @@ export class MemoryStore {
     return entry;
   }
 
+  async ping() {
+    return undefined; // the records are in this process
+  }
+
   async load(conversation) {
     const entry = this.live(conversation);
     return entry === undefined ? undefined : recordFrom(entry[2]);
@@ -609,6 +629,13 @@ export class RedisStore {
     }
   }
 
+  /** One round trip that shows the store answers, through the client a turn uses and so with its
+   * sign-in; a store that does not answer throws. The health check's work. */
+  async ping() {
+    await this.ready();
+    await this.client.ping();
+  }
+
   async load(conversation) {
     await this.ready();
     const text = await this.client.hGet(TRANSCRIPT_PREFIX + conversation, 'record');
@@ -703,8 +730,18 @@ export async function redisStore(prop, { importer = (name) => import(name), log 
     commandOptions: { timeout: timeoutMs },
     disableOfflineQueue: true
   });
-  // the client reports a lost connection as an event; without a listener Node would stop
-  client.on('error', (error) => log.warn(`transcript store - ${error.name}: ${error.message}`));
+  // the client reports a lost connection as an event; without a listener Node would stop. An
+  // offline client reports every attempt to connect, four for one command, and a health check
+  // asks every few seconds: the log has a kind of error once, and again after the client was ready
+  const told = new Set();
+  client.on('error', (error) => {
+    const line = `transcript store - ${error.name}: ${error.message}`;
+    if (told.has(line)) return;
+    if (told.size >= TOLD_KINDS) told.delete(told.values().next().value);
+    told.add(line);
+    log.warn(line);
+  });
+  client.on('ready', () => told.clear());
   return new RedisStore(client, { timeoutMs });
 }
 
@@ -772,6 +809,10 @@ export class MemoryAuditStore {
 
   async close() {
     return undefined;
+  }
+
+  async ping() {
+    return undefined; // the rows are in this process
   }
 
   async turns(conversation) {
@@ -860,6 +901,12 @@ export class PostgresAuditStore {
 
   async close() {
     await this.pool.end();
+  }
+
+  /** One round trip that shows the store answers, on a connection of the pool the audit function
+   * uses and so with its sign-in; a store that does not answer throws. The health check's work. */
+  async ping() {
+    await this.pool.query('SELECT 1');
   }
 
   async turns(conversation) {
@@ -1028,6 +1075,34 @@ export function auditFailure(error) {
   const text = String(error?.message ?? '').trim();
   return quotesNoRow && text ? `${detail}: ${text.split('\n')[0]}` : detail;
 }
+
+// a system error's code, as Node writes one: ECONNREFUSED, ETIMEDOUT, ERR_SOCKET_CLOSED
+const SYSTEM_CODE = /^[A-Z][A-Z0-9_]*$/;
+
+/** A failure by its type, and nothing of its message: what a health reply may carry, since /health
+ * is read without a sign-in and a driver's message names the host, the port and the user. A
+ * database error adds its SQLSTATE (pg puts it in `code`, with a `severity`); another error adds
+ * its system code, which is how this runtime tells a refused connection from a reset one. */
+export function failureType(error) {
+  const constructor = error?.constructor?.name;
+  const name = constructor && constructor !== 'Object' ? constructor : (error?.name ?? 'Error');
+  const code = error?.code;
+  if (error?.severity !== undefined || name === 'DatabaseError') {
+    return code ? `${name} sqlstate=${code}` : name;
+  }
+  return typeof code === 'string' && SYSTEM_CODE.test(code) ? `${name} code=${code}` : name;
+}
+
+/** A probe's failure as the log carries it: the type and the first line of the driver's message.
+ * A probe sends PING or SELECT 1 and no data, so the message quotes none; it names the host, the
+ * port and the user, which the health reply leaves out. */
+function probeFailure(error) {
+  const text = String(error?.message ?? '').trim();
+  return text ? `${failureType(error)}: ${text.split('\n')[0]}` : failureType(error);
+}
+
+/** A check's deadline passed with no answer from the store. */
+class TimeoutError extends Error {}
 
 /** A tool's output or error as tool_result text; JSON is written compactly, keys in order. */
 const resultText = (value) => (typeof value === 'string' ? value : JSON.stringify(value));
@@ -2199,7 +2274,7 @@ export function createLlmHelper({
     if (headers.type === 'info') {
       const info = {
         service: 'llm.helper',
-        href: 'http://127.0.0.1',
+        href: HEALTH_HREF,
         backend: provider.name,
         model: prop('llm.model', DEFAULT_MODEL)
       };
@@ -2224,6 +2299,111 @@ export function createLlmHelper({
       throw new AppException(503, problem);
     }
     return 'llm.helper is running fine';
+  }
+
+  // -- the health checks of the two stores ----------------------------------------------------
+  //
+  // A health check for a data store uses the lightest means to test that the database is
+  // available, and signs in with the credentials the store is given (the maintainer's rule, issue
+  // #107 of mercury-python): one round trip through the store's own client - PING, SELECT 1 - on
+  // a connection that is open and signed in already, so a probe signs in nowhere and needs no cache.
+
+  const healthTimeoutMs = () => wholeNumber(HEALTH_TIMEOUT_KEY,
+    prop(HEALTH_TIMEOUT_KEY, String(DEFAULT_HEALTH_TIMEOUT_MS)), 1, MAX_TIMER_MS);
+
+  const probes = new Map(); // the probe in flight, per store
+  const failing = new Map(); // per store, the kinds of failure the log has told since it last answered
+
+  /** The log's line for a store that does not answer: one for each kind of failure since the store
+   * last answered, never one for each probe of a container manager. */
+  function noteFailure(what, name, error) {
+    const told = failing.get(what) ?? new Set();
+    failing.set(what, told);
+    const kind = failureType(error);
+    if (!told.has(kind)) {
+      told.add(kind);
+      log.warn(`${what} ${name} not answering - ${probeFailure(error)}`);
+    }
+  }
+
+  function noteAnswer(what, name) {
+    if (failing.delete(what)) {
+      log.info(`${what} ${name} answering again`);
+    }
+  }
+
+  /** One round trip to a store within the check's own deadline. One probe is in flight per store
+   * and a check that arrives meanwhile waits for it, so a store that is slow is not asked again by
+   * every probe of a container manager. At the deadline the check answers: it does not wait for the
+   * round trip to end. A probe that outlasts the deadline is left to end, within the store's own
+   * timeouts, and what it says then is the cause - the log is told; an answer that comes late is
+   * not the store answering in time and is not told. */
+  async function probe(what, name, ping, timeoutMs) {
+    let running = probes.get(what);
+    if (running === undefined) {
+      running = Promise.resolve().then(ping);
+      probes.set(what, running);
+      running.catch((error) => noteFailure(what, name, error))
+        .finally(() => { probes.delete(what); });
+    }
+    let timer;
+    const deadline = new Promise((_resolve, reject) => {
+      timer = setTimeout(() => reject(new TimeoutError(`no answer within ${timeoutMs} ms`)), timeoutMs);
+    });
+    try {
+      await Promise.race([running, deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** A store's health: it answered one round trip in time, or a 503 that names the failure by its
+   * type - never by the driver's message, which goes to the log. */
+  async function storeAnswers(what, name, ping) {
+    try {
+      await probe(what, name, ping, healthTimeoutMs());
+    } catch (error) { // whatever the driver throws is the store not answering
+      noteFailure(what, name, error);
+      throw new AppException(503, `${what} ${name} not answering - ${failureType(error)}`);
+    }
+    noteAnswer(what, name);
+    return `${what} ${name} is running fine`;
+  }
+
+  /**
+   * The transcript store's health check (type=info / type=health): one PING through the store's
+   * own client. Listed under mandatory.health.dependencies it decides /health, under
+   * optional.health.dependencies it is reported and never changes the status. A store that is not
+   * configured answers that it is not in use.
+   */
+  async function transcriptHealth(headers) {
+    const name = String(prop('llm.transcript.store', '') ?? '').toLowerCase();
+    if (headers.type === 'info') {
+      return { service: 'llm.transcript.store', href: HEALTH_HREF, store: name || 'none' };
+    }
+    if (!name) {
+      return 'transcript store not in use';
+    }
+    const transcripts = await store();
+    return storeAnswers('transcript store', transcripts.name, () => transcripts.ping());
+  }
+
+  /**
+   * The transcript audit store's health check (type=info / type=health): one SELECT 1 on a
+   * connection of the store's own pool. Listed as the transcript store's check is; a failed audit
+   * write never refuses a turn, so this check is where an audit store that does not answer shows.
+   * An audit that is not configured answers that it is not in use.
+   */
+  async function auditHealth(headers) {
+    const name = String(prop('llm.transcript.audit', '') ?? '').toLowerCase();
+    if (headers.type === 'info') {
+      return { service: 'llm.transcript.audit', href: HEALTH_HREF, audit: name || 'none' };
+    }
+    if (!name) {
+      return 'transcript audit store not in use';
+    }
+    const auditStore = await audit();
+    return storeAnswers('transcript audit store', auditStore.name, () => auditStore.ping());
   }
 
   // -- the audit function, its sweep and its boot (RFC-0012) --------------------------------
@@ -2388,6 +2568,7 @@ export function createLlmHelper({
     switchOf(prop, 'llm.log.batches', false);
     durationOf('llm.transcript.ttl', prop('llm.transcript.ttl', DEFAULT_TRANSCRIPT_TTL), 1);
     durationOf('llm.transcript.retention', prop('llm.transcript.retention', DEFAULT_TRANSCRIPT_RETENTION), 0);
+    healthTimeoutMs();
   }
 
   /** The helper's settings are read when it starts - the ones a request falls back on, and the
@@ -2406,7 +2587,8 @@ export function createLlmHelper({
   }
 
   return {
-    prepare, plan, chat, stream, health, upload, transcriptAudit, auditSweep, auditBoot, auditShutdown,
+    prepare, plan, chat, stream, health, transcriptHealth, auditHealth, upload, transcriptAudit, auditSweep, auditBoot,
+    auditShutdown,
     auditSingleIdle, singleSaves: () => singleSaves.size, attachmentsBoot, settingsBoot,
     sweeping: () => sweepTimer !== undefined
   };
@@ -2416,6 +2598,8 @@ const helper = createLlmHelper();
 preload('llm.chat', { instances: 50 }, helper.chat);
 preload('llm.stream', { instances: 50, interceptor: true }, helper.stream);
 preload('llm.health', { instances: 5, isPrivate: true }, helper.health);
+preload(STORE_HEALTH_ROUTE, { instances: 5, isPrivate: true }, helper.transcriptHealth);
+preload(AUDIT_HEALTH_ROUTE, { instances: 5, isPrivate: true }, helper.auditHealth);
 preload('llm.upload', { instances: 10 }, helper.upload);
 // the settings first: a wrong one stops the start before the audit opens its store
 platform.onStartup(helper.settingsBoot);

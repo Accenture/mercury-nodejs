@@ -5,8 +5,8 @@
   - **The maintainer's rule (2026-12-10):** "a health check for a data store should use the lightest mean to test
     if the database is available. If authentication is required, it should use the given access token or
     credentials from the environment variables."
-  - **BUILT 2026-12-10 as PR #166 (commit `34e6a38`, open; the vector file's Python half is mercury-python
-    #112, open):**
+  - **BUILT 2026-12-10 as PR #166, MERGED the same day (merge `f3973da`); the vector file's Python half is
+    mercury-python #112 (merge `fe826f2`), merged the same minute:**
     `llm.transcript.health` (`PING`) and `llm.audit.health` (`SELECT 1`), each one round trip through the store's
     own client and pool, so with the store's sign-in and no credential or connection of its own; both always
     registered, a store that is not configured answering "not in use"; a 503 that names a failure by the name of
@@ -33,7 +33,7 @@
     `DatabaseError sqlstate=28P01` and a stopped one `Error code=ECONNREFUSED`; `/health` with both stores down
     answers in about a second; an offline Redis client reported four errors for every probe, sixteen lines in
     the log for four probes.
-  - **Next:** the merge of #166 and of mercury-python #112; the maintainer's rulings on the points set without
-    one; the audit's lag, as the Python thread has it.
+  - **Next:** the maintainer's rulings on the points set without one; the audit's lag, as the Python thread has
+    it, with a case in the shared file.
   → serves: vision-mercury-nodejs
   <!-- id: bp-llm-store-health-nodejs | created: 2026-12-10 | last_used: 2026-12-10 | uses: 1 | tier: working | origin: 2026-12-10-191105 -->

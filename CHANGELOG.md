@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Changed
+
+1. **Tests and one README example write out no database URL with a password; no behaviour change.** A
+   repository credential scanner reports a database URL that is written out with a user id and a password,
+   whatever the password is; the field's gate reported such examples in a design spec of the engine
+   repository. Here, `test/mask-url.test.ts` and the graph address test put their URL together at run time,
+   and the example URL of the live PostgreSQL tests - in three skip reasons and in
+   `extensions/llm-helper/README.md` - takes its password from `POSTGRES_PASSWORD`, as
+   `extensions/llm-helper/dev/postgres-up.sh` does. The tests assert what they asserted, and the shared
+   vector file `test/vectors/mask-url-vectors.json` is unchanged.
+
 ## 4.12.33 (2026-12-10)
 
 The pack's half of the engines' 4.12.33, in lockstep with the Python pack. The pack had nothing to catch up at the

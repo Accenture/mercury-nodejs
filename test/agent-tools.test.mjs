@@ -2446,7 +2446,9 @@ test('graph.ingest refuses a missing endpoint before any relationship is written
   assert.deepEqual(backend.calls.map((c) => c[0]).filter((q) => q.includes('MERGE (a)')), [], 'no relationship statement ran');
   includes((await refusal(graph.ingest({}, { nodes: [{ key: 'k', label: 'Bad Label' }] }))).message, 'identifier');
   assert.equal(backend.modes.length, 2, 'a refused ingest never reaches the database');
-  assert.equal(tools.graphAddress('neo4j+s://user:secret@graph.example:7687/x?y=1'), 'neo4j+s://graph.example:7687');
+  // put together at run time: a credential scanner reports a database URL written out with a password
+  const userInformation = 'user:sample-word';
+  assert.equal(tools.graphAddress(`neo4j+s://${userInformation}@graph.example:7687/x?y=1`), 'neo4j+s://graph.example:7687');
 });
 
 // --- file.extract --------------------------------------------------------------------------------

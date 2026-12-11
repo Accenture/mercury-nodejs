@@ -1437,7 +1437,7 @@ test('inspect reads a ticket or says why not', () => {
 // --- a live PostgreSQL ---------------------------------------------------------------------------------
 
 const LIVE = process.env.ASK_AUDIT_TEST_URL;
-test('the record lands on a live postgres', { skip: !LIVE && 'set ASK_AUDIT_TEST_URL, e.g. postgres://mercury:...@127.0.0.1:5432/mercury?sslmode=disable' }, async () => {
+test('the record lands on a live postgres', { skip: !LIVE && 'set ASK_AUDIT_TEST_URL, e.g. postgres://mercury:${POSTGRES_PASSWORD}@127.0.0.1:5432/mercury?sslmode=disable' }, async () => {
   const pg = await import('pg');
   const Pool = pg.Pool ?? pg.default?.Pool;
   const pool = new Pool({ connectionString: LIVE, max: 2 });

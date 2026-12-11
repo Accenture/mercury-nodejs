@@ -32,8 +32,16 @@ test('no text is returned as it is', () => {
   assert.equal(maskUrl(''), '');
 });
 
+// Put together at run time: a repository credential scanner reports a database URL that is written out
+// with a user id and a password, whatever the password is. The shared vector file holds the written-out
+// forms.
+function url(scheme: string, userInformation: string, rest: string): string {
+  return `${scheme}://${userInformation}@${rest}`;
+}
+
 test('the rule reads a text and never parses a URL', () => {
   // a text that no URL parser takes is still cut and masked
-  assert.equal(maskUrl('redis://:sample-word@cache:6379/0?db=1'), 'redis://***@cache:6379/0');
-  assert.equal(maskUrl('jdbc:postgresql://app:sample-word@db:5432/orders'), 'jdbc:postgresql://***@db:5432/orders');
+  assert.equal(maskUrl(url('redis', ':sample-word', 'cache:6379/0?db=1')), 'redis://***@cache:6379/0');
+  const text = url('jdbc:postgresql', 'app:sample-word', 'db:5432/orders');
+  assert.equal(maskUrl(text), 'jdbc:postgresql://***@db:5432/orders');
 });

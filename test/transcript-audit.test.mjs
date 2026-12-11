@@ -793,7 +793,7 @@ test('the schema files are the published ones', () => {
 // --- the live store ----------------------------------------------------------------------------
 
 test('live postgres: the rows land on a real PostgreSQL', { skip: !LIVE_POSTGRES && 'set LLM_TRANSCRIPT_AUDIT_TEST_URL, e.g. '
-  + 'postgres://mercury:...@127.0.0.1:5432/mercury?sslmode=disable' }, async () => {
+  + 'postgres://mercury:${POSTGRES_PASSWORD}@127.0.0.1:5432/mercury?sslmode=disable' }, async () => {
   // the schema applied, a two-turn conversation written through the function (a write, a closing
   // write, the check), the section-6 questions answered, a repeated check idempotent
   const { Pool } = await import('pg');

@@ -695,7 +695,7 @@ and a PostgreSQL in containers - stalled, stopped, refusing the sign-in, and lis
 npm run build
 node --test test/llm-helper.test.mjs test/transcript-audit.test.mjs test/llm-attachments.test.mjs test/llm-health.test.mjs
 LLM_TRANSCRIPT_REDIS_URL=redis://127.0.0.1:6379/15 node --test --test-name-pattern='live redis' test/llm-helper.test.mjs
-LLM_TRANSCRIPT_AUDIT_TEST_URL='postgres://mercury:...@127.0.0.1:5432/mercury?sslmode=disable' \
+LLM_TRANSCRIPT_AUDIT_TEST_URL="postgres://mercury:${POSTGRES_PASSWORD}@127.0.0.1:5432/mercury?sslmode=disable" \
   node --test --test-name-pattern='live postgres' test/transcript-audit.test.mjs
 ```
 

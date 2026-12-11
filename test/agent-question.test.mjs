@@ -1265,7 +1265,7 @@ test('the UI bundle carries the license notices of the packages compiled into it
 // --- a live PostgreSQL -----------------------------------------------------------------------------------
 
 const LIVE = process.env.AGENT_QUESTION_TEST_URL;
-test('the reader finds the rows on a live postgres', { skip: !LIVE && 'set AGENT_QUESTION_TEST_URL, e.g. postgres://mercury:...@127.0.0.1:5432/mercury?sslmode=disable' }, async () => {
+test('the reader finds the rows on a live postgres', { skip: !LIVE && 'set AGENT_QUESTION_TEST_URL, e.g. postgres://mercury:${POSTGRES_PASSWORD}@127.0.0.1:5432/mercury?sslmode=disable' }, async () => {
   const pg = await import('pg');
   const Pool = pg.Pool ?? pg.default?.Pool;
   const pool = new Pool({ connectionString: LIVE, max: 2 });

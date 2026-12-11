@@ -13,15 +13,16 @@
 ## Project State
 
 - **project:** mercury-nodejs (npm: `mercury-composable`)
-- **status:** **4.12.31 PUBLISHED to npm 2026-12-01 and VERIFIED** (PR #155 merge `9e6dfdc`, the tag `v4.12.31` on the merge
-  commit, the GitHub release 03:13:44Z, CI green on the tag commit; published 03:53:14Z as `latest`, the registry's sha1
-  and sha512 equal the packed tarball's; all 52 published files identical to the tag - `package.json`, README, LICENSE -
-  and to a build of the tag from `git archive` - the 49 compiled files; `engines.node >=22`). The 4.12.31 line carries the
-  pack's half of the agent work the engines released as 4.12.31 - the transcript audit store (ADR-0035), the built-in
-  agent tools (ADR-0036), ask-a-person with the agent-question app and its React UI (RFC-0014, ADR-0039 since 2026-12-06), a single call's
-  attachments and audit, and `rest.yaml` as the router of a pack application - in lockstep with the Python pack, driven
-  live from both engines the same day, after the publication (mercury's
-  `docs/test-reports/release-4-12-31-live-drive.md`; the readings are [[live-drive-readings-20261201]]) — the
+- **status:** **4.12.33 PUBLISHED to npm 2026-12-11 and VERIFIED** (PR #167 merge `64f924c`, the tag `v4.12.33` on the merge
+  commit, the GitHub release 04:52:34Z, every check green on the pull request; published 05:11:50Z as `latest`, the
+  registry's sha1 and sha512 equal the packed tarball's; all 52 published files identical to the tag - `package.json`,
+  README, LICENSE - and to a build of the tag from `git archive` - the 49 compiled files; `engines.node >=22`). The
+  4.12.33 line carries the pack's half of the engines' 4.12.33, the pack having stayed at 4.12.31 while the engines
+  released 4.12.32: the log rules of ADR-0040 with the elective `extensions/log-masking`, the trace of a function that
+  answers for itself, `headers` for an entry of `ask.graphs`, and a health check for each of the LLM helper's two
+  stores - in lockstep with the Python pack. The log rules and the filter were driven live from both engines on
+  2026-12-06 (mercury-composable's `docs/test-reports/log-content-live-drive.md`); what was merged after that drive
+  was not driven from an engine ([[release-4-12-33]]) — the
   Node.js member of the Mercury Composable polyglot initiative: a lightweight
   Event-over-HTTP function host + thin client, repurposed August 2026.
 - **last_enabled:** 2026-08-22
@@ -56,7 +57,7 @@
   2026-11-17, Node 20 being end of life, commit `3c9bc20`; CI runs on the current LTS, Node 26), compiled to `dist/` (ESM);
   npm package `mercury-composable` v4.12.31 (2026-12-01; the first publication v4.12.1 was 2026-09-01; the Java release
   number it caught up to; the build copies default-log-context.yaml into dist/src); scripts: `build`, `test`, `prepack`
-  <!-- id: stack-typescript-esm-node22 | created: 2026-11-25 | last_used: 2026-12-07 | uses: 5 | tier: active | origin: 2026-11-25-042047 | supersedes: stack-typescript-esm -->
+  <!-- id: stack-typescript-esm-node22 | created: 2026-11-25 | last_used: 2026-12-11 | uses: 6 | tier: active | origin: 2026-11-25-042047 | supersedes: stack-typescript-esm -->
 - Runtime deps: `@msgpack/msgpack` (envelope codec), `yaml` (config) — deliberately minimal; dev dependency
   `@anthropic-ai/sdk` (the LLM helper app's SDK and the tests' error classes; the published package stays free of any
   LLM SDK — 2026-10-01, PR #106) `pg` >=8 is a dev dependency since 2026-11-17 (the transcript audit store, like `redis` for the
@@ -143,7 +144,7 @@
   2026-11-03 on branch `feat/llm-chat-loop-contract` (`268dc7b`, PR #115): the same contract and messages, a `MemoryStore` and a
   `RedisStore` on the `redis` package with the Python twin's Lua script (a record one pack writes the other reads), the
   shared 66 cases green on memory, a Redis fake and a live Redis.
-  <!-- id: llm-helper-app | created: 2026-10-01 | last_used: 2026-11-25 | uses: 9 | tier: archive-candidate | origin: 2026-10-02-001255 -->
+  <!-- id: llm-helper-app | created: 2026-10-01 | last_used: 2026-12-10 | uses: 10 | tier: active | origin: 2026-10-02-001255 -->
 
 - **A traced call into the pack leaves the records a Java or Rust callee leaves, so a span lineage is continuous from an
   engine into the pack (2026-11-14, the twin of mercury-python #53; Eric's criterion: for OpenTelemetry to be certified,
@@ -176,7 +177,7 @@
   winning, and the Python pack the other way round. A returned envelope transports its body, its headers and its
   status. An execution without a trace answers with its annotations too, as the Java worker attaches them; a test
   pins it. #159, merge `5e67a06`, MERGED 2026-12-05; the Python twin is mercury-python #99.
-  <!-- id: trace-records-engine-parity | created: 2026-11-14 | last_used: 2026-12-06 | uses: 6 | tier: active | origin: 2026-11-14-115318 -->
+  <!-- id: trace-records-engine-parity | created: 2026-11-14 | last_used: 2026-12-06 | uses: 6 | tier: archive-candidate | origin: 2026-11-14-115318 -->
 
 - **The transcript audit store: every model turn recorded by a composable function behind a local event, off the
   turn's path, into PostgreSQL beside the working store - the Node twin of the Python pack's build (RFC-0012 in
@@ -206,7 +207,7 @@
   full run and a resume of a Python-started conversation, the same rows from the same record; #129 added a server-side
   `statement_timeout` beside the client's `query_timeout`, because a paused database stalls a pooled statement where a
   stopped one fails it.
-  <!-- id: transcript-audit-store-nodejs | created: 2026-11-17 | last_used: 2026-12-01 | uses: 8 | tier: archive-candidate | origin: 2026-11-17-082942 -->
+  <!-- id: transcript-audit-store-nodejs | created: 2026-11-17 | last_used: 2026-12-10 | uses: 9 | tier: active | origin: 2026-11-17-082942 -->
 
 - **Ask a person, the main flow, is the Node twin of the Python pack's (RFC-0014 step 4; built here 2026-11-19 in lockstep
   with mercury-python #68).** `extensions/ask-person/ask-person.mjs` serves `person.ask`: the graph's hold path calls it before
@@ -379,7 +380,7 @@
   never a mounted route; a behaviour of the edge is first a vector case, then code, in both packs; the grammar's
   messages are the engines' and a pack never grows a dialect; what the engines defer stays deferred until a field
   request; the vector file changes in both packs or in neither.
-  <!-- id: rest-automation-nodejs | created: 2026-11-25 | last_used: 2026-12-06 | uses: 7 | tier: active | origin: 2026-11-25-022427 -->
+  <!-- id: rest-automation-nodejs | created: 2026-11-25 | last_used: 2026-12-06 | uses: 7 | tier: archive-candidate | origin: 2026-11-25-022427 -->
 
 - **`graph.ingest` reaches a node through the label `_Ingested` and its uniqueness constraint; a match on `key`
   without a label is never written (2026-11-27, PR #150, merge `851896e`, MERGED; the twin of mercury-python #89,
@@ -406,7 +407,7 @@
 - Engine-mirrored configuration/logging/trace conventions (see the invariant above and
   `instructions.md`); GitHub flow with tests + a CHANGELOG entry per change
   (CONTRIBUTING.md).
-  <!-- id: conv-github-flow-changelog | created: 2026-08-22 | last_used: 2026-12-07 | uses: 15 | tier: active | origin: 2026-08-22-171916 -->
+  <!-- id: conv-github-flow-changelog | created: 2026-08-22 | last_used: 2026-12-11 | uses: 17 | tier: active | origin: 2026-08-22-171916 -->
 - **Each example app lives in a folder of its own, with a README and its own `resources/` (Eric, 2026-10-01; PR #106).**
   `examples/demo-app/` (the minimal polyglot app: `hello.node`, `hello.declarative`, `hello.chain`, `hello.tokens`, the private
   `demo.suffix.helper` and `demo.health`) and `examples/llm-helper/`; run one as
@@ -427,7 +428,7 @@
   unconfigured during the Bedrock drive ([[llm-helper-app]]); pinned by subprocess tests that run from a decoy working directory.
   Lock-step with the Python pack (`__main__.__file__`, mercury-python #45 merge `a3c5a26`). Upgrade: a layout that kept `resources/` in the
   working directory with the app elsewhere passes `--config` or moves the folder.
-  <!-- id: conv-resources-next-to-the-application-file | created: 2026-10-14 | last_used: 2026-12-06 | uses: 5 | tier: active | origin: 2026-10-14-015422 -->
+  <!-- id: conv-resources-next-to-the-application-file | created: 2026-10-14 | last_used: 2026-12-06 | uses: 5 | tier: archive-candidate | origin: 2026-10-14-015422 -->
 
 - **The previous Node.js port's releases v4.2.40 to v4.3.28 live here as tags and GitHub releases; their branches are gone
   (Eric, 2026-11-13).** Before the August 2026 repurposing this repository held the previous Node.js port, whose releases
@@ -448,7 +449,7 @@
   loop's pack half driven live through both packs). **How to apply:** a release thread names the live drive and the report
   it left before the publication, and a release with no drive is not cut; the cadence and the supply-chain posture stay
   Eric's (design P5/D6).
-  <!-- id: conv-release-interop-gate | created: 2026-11-25 | last_used: 2026-12-01 | uses: 2 | tier: archive-candidate | origin: 2026-11-25-002457 -->
+  <!-- id: conv-release-interop-gate | created: 2026-11-25 | last_used: 2026-12-11 | uses: 3 | tier: active | origin: 2026-11-25-002457 -->
 
 - **A finding kept on purpose says why on its line, and a code-quality round is re-scanned with the IDE's own analyzer
   (the maintainer's ruling in the round of 2026-11-29: "keep the NOSONAR comments with reasons").** The round of
@@ -473,7 +474,7 @@
   #152; the nine of `src/actuator.ts`, `src/bus.ts`, the MCP binding and the demo app, and one more in
   `src/otel/export.ts`, since #153. No marker in the sources is without a reason. The Python pack holds the twin
   of this rule.
-  <!-- id: conv-kept-finding-says-why-and-rescan | created: 2026-11-30 | last_used: 2026-12-06 | uses: 4 | tier: active | origin: 2026-11-30-025548 -->
+  <!-- id: conv-kept-finding-says-why-and-rescan | created: 2026-11-30 | last_used: 2026-12-06 | uses: 4 | tier: archive-candidate | origin: 2026-11-30-025548 -->
 
 - **A value is read by one rule in both packs and a wrong one is refused by name; a text someone else controls never
   decides how long a tool runs (the loose-ends round, 2026-11-30; PR #153, merge `6c4c5a6`; the Python twin is
@@ -510,7 +511,7 @@
   version, compiles the expression. The case is now 40,000 lookaheads, more registers than the runtime has.
   Before trusting a case that is a size, run it with the worker's `resourceLimits.stackSizeMb` at 1 and at 64:
   an outcome that changes is the platform's, not the pack's. A clean local run is one platform.
-  <!-- id: conv-one-rule-and-a-bound | created: 2026-11-30 | last_used: 2026-12-07 | uses: 3 | tier: active | origin: 2026-11-30-083717 -->
+  <!-- id: conv-one-rule-and-a-bound | created: 2026-11-30 | last_used: 2026-12-10 | uses: 4 | tier: active | origin: 2026-11-30-083717 -->
 
 - **Every YAML file is read by YAML 1.2.2 - the core schema - and written to it (the maintainer's rulings of
   2026-11-29; PR #153, merge `6c4c5a6`; the engine's fact is mercury-composable's `conv-yaml-1-2-2`).** The
@@ -570,7 +571,7 @@
   and where the peer may need a credential it gets a `headers` map that no line and no health answer writes;
   a rule for such a setting is the same text in both packs, and a request it shapes is a case of the shared
   vector file; a value that goes into a line through a template is a text, or is made one on purpose.
-  <!-- id: log-lines-by-the-engines-rules | created: 2026-12-06 | last_used: 2026-12-07 | uses: 3 | tier: active | origin: 2026-12-06-161509 -->
+  <!-- id: log-lines-by-the-engines-rules | created: 2026-12-06 | last_used: 2026-12-10 | uses: 4 | tier: active | origin: 2026-12-06-161509 -->
 
 ## Open Threads
 

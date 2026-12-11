@@ -36,4 +36,4 @@
   - **Next:** the maintainer's rulings on the points set without one; the audit's lag, as the Python thread has
     it, with a case in the shared file.
   → serves: vision-mercury-nodejs
-  <!-- id: bp-llm-store-health-nodejs | created: 2026-12-10 | last_used: 2026-12-10 | uses: 1 | tier: working | origin: 2026-12-10-191105 -->
+  <!-- id: bp-llm-store-health-nodejs | created: 2026-12-10 | last_used: 2026-12-11 | uses: 2 | tier: working | origin: 2026-12-10-191105 -->

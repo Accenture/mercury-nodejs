@@ -1,6 +1,6 @@
 {
   "name": "mercury-composable",
-  "version": "4.12.31",
+  "version": "4.12.33",
   "description": "Lightweight Event-over-HTTP function host and client for Mercury Composable",
   "type": "module",
   "license": "Apache-2.0",

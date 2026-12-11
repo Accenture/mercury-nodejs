@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+## 4.12.33 (2026-12-10)
+
+The pack's half of the engines' 4.12.33, in lockstep with the Python pack. The pack had nothing to catch up at the
+engines' 4.12.32 and moves from 4.12.31 to 4.12.33. **Credentials and personal data in the log (ADR-0040 in
+mercury-composable, raised as RFC-0019):** the pack masks what its own lines write, as a best effort, by the rules of
+the two engines. The trace path is the method and the path (Security 1); a URL in a line is written by `maskUrl()`
+(Security 2); an endpoint that holds a user id and a password is refused by a text that does not repeat it
+(Security 3), and so are `ask.reply.url` and a graph's entry, which takes `headers` for a credential (Security 5,
+Added 3); a trace record is written whatever the log level says (Security 4); and `extensions/log-masking` is an
+elective filter for an application's own lines, on the logger's new hook (Added 1 and 2). **Traces:** the answer of
+a function that answers for itself carries its execution, and the annotations of that execution and no others
+(Fixed 1 and 2). **The LLM helper's stores:** a health check for the transcript store and one for the audit store
+(Added 4). Also: the line for a failure that no caller waits for writes a structured error body as JSON (Fixed 3),
+the README's list of extensions (Changed 3), a local code-quality round with no behaviour change (Changed 2), and
+Git ignores the tarball that `npm pack` writes (Changed 1). The lock file holds `cross-spawn` 7.1.2, a development
+dependency that the published package does not carry (#156). Driven live from both engines through this pack on
+2026-12-06, with the released 4.12.31 as the control: the log rules and the filter (`log-content-live-drive.md` in
+the engine repository). Merged after that drive and not driven from an engine: Added 3 and 4, Fixed 3 and Security
+5; the stores' health checks were driven against Redis and PostgreSQL in containers.
+
+**Upgrade notes - ACTION:** an installation that put a user id and a password into an entry of `ask.graphs` sends an
+access token in the entry's `headers`, and one that put them into `ask.reply.url` takes them out (Security 5,
+Added 3). **READ:** a trace path holds no query string (Security 1); an application that runs at `WARN` or `ERROR`
+writes its trace records (Security 4); the record of a request-response call to an interceptor gains `exec_time`,
+`span_id` and its annotations, and a function that returned an envelope carrying annotations answers without them
+(Fixed 1 and 2); the line for a failure that no caller waits for holds the body of a structured error (Fixed 3); an
+installation with its own `application.yml` adds the two health routes to its health dependencies to see them in
+`/health`, and the line `transcript store - <error>` is written once for each kind of error while the Redis client
+is not connected (Added 4); the credential of an endpoint goes into the `securityHeaders` of `PostOffice` or into
+`otel.exporter.otlp.headers` (Security 3). Each entry carries its own note.
+
 ### Added
 
 1. **`extensions/log-masking`, an elective filter for the logger.** The pack masks what its own lines write

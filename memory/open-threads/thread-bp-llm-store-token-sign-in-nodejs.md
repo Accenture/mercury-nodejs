@@ -3,9 +3,9 @@
   proceed to the node twin", and after the merge, "PR 97 merged").** `llm.transcript.redis.auth` and
   `llm.transcript.audit.postgres.auth` take `password` (the default, unchanged) or a token source; the first
   source is `aws`, an IAM authentication token for Amazon ElastiCache and Amazon RDS.
-  - **BUILT 2026-12-16 on the branch `feat/llm-helper-store-token-sign-in` and raised as a pull request the same
-    day, at the maintainer's word; the Python half of the vector file is a pull request of mercury-python, raised
-    with it.** The same settings and refusals as the Python pack, in the same order. `StoreToken` keeps
+  - **BUILT 2026-12-16 and MERGED the same day: pull request #171 (merge `4df89cc`); the Python half of the
+    vector file is mercury-python #117 (merge `b4d7667`), merged the same minute.** The same settings and refusals
+    as the Python pack, in the same order. `StoreToken` keeps
     one token for a store and renews it a minute before it expires; the Redis client is given a credentials
     provider and the `pg` pool a password that is a function, so each new connection takes the current token.
     The source `aws` presigns with the AWS SDK's SigV4 signer and the SDK's credential chain, asked for each
@@ -16,7 +16,7 @@
     67 tests: the retry over the installed Redis client and the installed PostgreSQL driver, each against a
     scripted server on the loopback interface, with a password sign-in as the control. Seven mutations of the
     helper each fail the tests that name them.
-  - **Set without a ruling, each can change before the merge:** (1) the audit store tries a refused sign-in again
+  - **Set without a ruling, and merged as they were - each can still change:** (1) the audit store tries a refused sign-in again
     itself, once, because the `pg` pool does not try a failed connection again, where the Python pack's pool
     does; (2) the Redis retry is in the client's reconnect strategy, so a turn that arrives while the client signs
     in again after a dropped connection gets the store's 503 at once, as during any reconnect; (3) two AWS
@@ -26,8 +26,9 @@
     a token's digest and never a token; (7) `package.json` is unchanged - the two AWS packages arrive with the
     Bedrock SDK, a dev dependency, and naming the credential package in `package.json` stops a commit at the
     secret guard, which is why the lock file is exempt.
-  - **Left:** the maintainer's review and merge; a run against ElastiCache and RDS; the code-quality scan of the
-    branch; RFC-0020's entry, which gains this step when it is merged; the other clouds' sources.
+  - **Left:** a run against ElastiCache and RDS, and a drive through an engine; the code-quality scan, which was
+    not run before the merge; the rulings on the points set without one; RFC-0020's entry, whose step-2 note is
+    mercury-composable #739, open when this was written; the other clouds' sources.
   - **How to apply:** a new cloud is a source function in `TOKEN_SOURCES` and its packages, never a change to the
     stores; a setting of the sign-in is first a case in the shared file, then code in both packs with the same
     message; a token is never written into a file of the repository - its digest is; a retry on a client's

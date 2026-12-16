@@ -19,7 +19,8 @@
  * audit store (RFC-0012) adds llm.transcript.audit (postgres - the pg package),
  * llm.transcript.audit.retention, .grace, .sweep.ms, .single (a call without tools recorded too,
  * RFC-0015) and the llm.transcript.audit.postgres.*
- * connection keys; llm.attachments.root, .max.count and .max.bytes let a single llm.chat call name
+ * connection keys; each store's `auth` key lets it sign in with a short-lived token in place of its
+ * password (aws: an IAM authentication token, RFC-0020); llm.attachments.root, .max.count and .max.bytes let a single llm.chat call name
  * images and PDF pages by reference (RFC-0016, attachments.mjs next to this file). The contract,
  * the keys and the backends are documented in README.md next to
  * this file. The Python twin (mercury-python extensions/llm-helper) speaks the same contract, and
@@ -34,8 +35,9 @@
  *       - route: 'llm.stream'
  *         target: 'http://127.0.0.1:8087/api/event'
  */
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import Anthropic from '@anthropic-ai/sdk';
 import {
@@ -81,6 +83,8 @@ const MISSING_AWS_CREDENTIAL = 'AWS credential missing - configure the AWS crede
   + 'AWS_SECRET_ACCESS_KEY, a profile, or a role) or set AWS_BEARER_TOKEN_BEDROCK';
 const MISSING_AWS_REGION = 'AWS region missing - set llm.aws.region or AWS_REGION in the environment';
 const MISSING_BEDROCK_SDK = 'The Bedrock backend needs @anthropic-ai/bedrock-sdk - npm install @anthropic-ai/bedrock-sdk';
+const MISSING_AWS_AUTH_SDK = 'The token source aws needs @aws-sdk/credential-providers and @smithy/signature-v4 - '
+  + 'npm install @aws-sdk/credential-providers @smithy/signature-v4';
 // the SDK raises a plain error, before sending anything, when no credential resolves
 const CREDENTIAL_ERROR = 'Could not resolve authentication method';
 // the AWS credential chain's own error when it resolves nothing (while the Bedrock SDK signs)
@@ -430,6 +434,271 @@ export function defaultBackend(prop) {
   };
 }
 
+// --- signing in to a store with a token instead of a password -----------------------------------
+//
+// A store's `auth` setting chooses how the helper signs in. `password` (the default) reads the
+// store's password setting, as before. Any other value names a token source: a function that makes
+// a short-lived token from the identity the deployment already gives the process, sent where the
+// password would go. The stores know only this seam - a user, and a token renewed before it
+// expires - so another cloud's source joins TOKEN_SOURCES without a change to them (README.md,
+// "Signing in to the stores with a token"; RFC-0020 in mercury-composable).
+
+export const STORE_AUTH_PASSWORD = 'password';
+/** A cached token is renewed a minute before it expires. */
+export const TOKEN_RENEW_S = 60;
+/** The pause before the one retry of a sign-in a store refused. */
+export const SIGN_IN_RETRY_MS = 1000;
+
+const pauseFor = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+/** An error's type by its class: the Redis client's error classes do not set `name`. */
+const typeOf = (error) => error?.constructor?.name ?? error?.name ?? 'Error';
+
+/** A store's sign-in token, cached and renewed a minute before it expires, so a burst of new
+ * connections signs once: the callers that arrive while a token is being signed share it. A
+ * signing that failed is not kept. A token is never logged. */
+export class StoreToken {
+  #sign;
+
+  #freshMs;
+
+  #clock;
+
+  #token;
+
+  #signedAt = 0;
+
+  #signing;
+
+  constructor(sign, lifetimeS, clock = () => performance.now()) {
+    this.#sign = sign;
+    this.#freshMs = (lifetimeS - TOKEN_RENEW_S) * 1000;
+    this.#clock = clock;
+  }
+
+  /** Drop the cached token, so the next get() signs a new one. */
+  renew() {
+    this.#token = undefined;
+  }
+
+  async get() {
+    if (this.#token !== undefined && this.#clock() - this.#signedAt < this.#freshMs) {
+      return this.#token;
+    }
+    this.#signing ??= this.#fresh().finally(() => { this.#signing = undefined; });
+    return this.#signing;
+  }
+
+  async #fresh() {
+    const signedAt = this.#clock();
+    const token = await this.#sign();
+    this.#token = token;
+    this.#signedAt = signedAt;
+    return token;
+  }
+}
+
+// --- the token source aws: IAM authentication tokens for Amazon ElastiCache and Amazon RDS ---------
+//
+// The AWS credential chain - the role the deployment already gives the process, as for Bedrock -
+// presigns the request `connect` with SigV4, in this process; ElastiCache (Valkey or Redis OSS) and
+// RDS for PostgreSQL accept it in place of a password for 15 minutes.
+
+export const AWS_TOKEN_S = 900;
+// the signature's parameters in the order botocore writes them, behind the request's own: a token
+// is the Python pack's token byte for byte, and the shared vector file holds both packs to it
+const AWS_SIGNED_PARAMS = ['X-Amz-Algorithm', 'X-Amz-Credential', 'X-Amz-Date', 'X-Amz-Expires', 'X-Amz-SignedHeaders',
+  'X-Amz-Security-Token', 'X-Amz-Signature'];
+
+/** SHA-256, and HMAC-SHA-256 with a key, for the AWS signer - on the runtime's own crypto. */
+class Sha256 {
+  #hash;
+
+  constructor(secret) {
+    this.#hash = secret === undefined ? createHash('sha256') : createHmac('sha256', secret);
+  }
+
+  update(data) {
+    this.#hash.update(data);
+  }
+
+  digest() {
+    return Promise.resolve(new Uint8Array(this.#hash.digest()));
+  }
+}
+
+/** A name or a value as RFC 3986 writes it in a query string, the way AWS's signers do. */
+const awsEscape = (text) => encodeURIComponent(text)
+  .replace(/[!'()*]/g, (char) => `%${char.codePointAt(0).toString(16).toUpperCase()}`);
+
+/** The chain's credentials for one signature, asked for each token: a role's credentials renew
+ * themselves before they expire, and a chain that had none when the store was built may have them
+ * now. A chain with none is named, not passed on as the SDK's error. */
+async function awsCredentials(provider) {
+  try {
+    return await provider();
+  } catch (error) {
+    if (isAwsCredentialError(error) || isAwsCredentialError(error?.cause)) {
+      throw new AppException(503, MISSING_AWS_CREDENTIAL);
+    }
+    throw error;
+  }
+}
+
+/** An IAM authentication token: the request `connect` on the host, presigned with SigV4 for the
+ * service by the AWS SDK's signer and written without its scheme - AWS's documented form. */
+function awsSigner({ SignatureV4, service, host, port, query, region, credentials, now = () => new Date() }) {
+  const authority = port === undefined ? host : `${host}:${port}`;
+  return async () => {
+    const signer = new SignatureV4({ service, region, credentials: await awsCredentials(credentials), sha256: Sha256 });
+    const signed = await signer.presign(
+      { method: 'GET', protocol: 'https:', hostname: host, port, path: '/', query, headers: { host: authority } },
+      { expiresIn: AWS_TOKEN_S, signingDate: now() });
+    const names = [...Object.keys(query), ...AWS_SIGNED_PARAMS.filter((name) => name in signed.query)];
+    return `${authority}/?${names.map((name) => `${awsEscape(name)}=${awsEscape(signed.query[name])}`).join('&')}`;
+  };
+}
+
+/** An ElastiCache IAM authentication token for the user on the cache (its replication group id),
+ * for the service `elasticache` (ElastiCache User Guide, "Authenticating with IAM"). `credentials`
+ * is the chain, a function; `options` carries the SDK's SignatureV4 and, in a test, the clock. */
+export const elasticacheSigner = (cache, user, region, credentials, options) => awsSigner({
+  ...options, service: 'elasticache', host: cache, query: { Action: 'connect', User: user }, region, credentials
+});
+
+/** An RDS IAM authentication token for the user on the database host and port, for the service
+ * `rds-db` - the token the SDK's own RDS signer writes. */
+export const rdsSigner = (host, port, user, region, credentials, options) => awsSigner({
+  ...options, service: 'rds-db', host, port, query: { Action: 'connect', DBUser: user }, region, credentials
+});
+
+/** The token source `aws`: ElastiCache's token for Redis, on the replication group
+ * `<prefix>aws.cache`; RDS's for PostgreSQL, on the store's host and port. A token is signed for
+ * the region the store runs in: `<prefix>aws.region` when the store is not in the region of the
+ * Bedrock calls, else llm.aws.region, else AWS_REGION or AWS_DEFAULT_REGION. */
+async function awsTokenSource(endpoint, prop, { importer = (name) => import(name), env = process.env, now, credentials } = {}) {
+  let providers;
+  let signing;
+  try {
+    providers = await importer('@aws-sdk/credential-providers');
+    signing = await importer('@smithy/signature-v4');
+  } catch (error) {
+    if (error?.code === 'ERR_MODULE_NOT_FOUND') {
+      throw new AppException(503, MISSING_AWS_AUTH_SDK);
+    }
+    throw error;
+  }
+  const { prefix } = endpoint;
+  const region = prop(`${prefix}aws.region`) || prop('llm.aws.region') || env.AWS_REGION || env.AWS_DEFAULT_REGION;
+  if (!region) {
+    throw new AppException(503, MISSING_AWS_REGION);
+  }
+  const chain = credentials ?? (providers.fromNodeProviderChain ?? providers.default.fromNodeProviderChain)();
+  const options = { SignatureV4: signing.SignatureV4 ?? signing.default.SignatureV4, now };
+  if (endpoint.kind === STORE_REDIS) {
+    const cache = prop(`${prefix}aws.cache`);
+    if (!cache) {
+      throw new AppException(500, `${prefix}auth aws needs ${prefix}aws.cache - the replication group the token names`);
+    }
+    return new StoreToken(elasticacheSigner(String(cache), endpoint.user, String(region), chain, options), AWS_TOKEN_S);
+  }
+  return new StoreToken(rdsSigner(endpoint.host, endpoint.port, endpoint.user, String(region), chain, options), AWS_TOKEN_S);
+}
+
+/** The token sources by the value of a store's auth setting; another cloud's is added here. A
+ * source is given the store's endpoint - its kind, its settings prefix, its host and port and the
+ * user - with the settings reader, and answers with a StoreToken. */
+export const TOKEN_SOURCES = { aws: awsTokenSource };
+
+/** How a store signs in: its `<prefix>auth` setting, password when none is set. */
+function storeAuth(prop, prefix, sources) {
+  const key = `${prefix}auth`;
+  const auth = String(prop(key, STORE_AUTH_PASSWORD) || STORE_AUTH_PASSWORD).toLowerCase();
+  if (auth !== STORE_AUTH_PASSWORD && !Object.hasOwn(sources, auth)) {
+    throw new AppException(500, `${key} must be one of: ${[STORE_AUTH_PASSWORD, ...Object.keys(sources)].join(', ')}`);
+  }
+  return auth;
+}
+
+/** Undefined when the store signs in with its password; else the user and the token from the
+ * source `<prefix>auth` names, after the checks every source shares: a user to sign in as, no
+ * password beside the token (one way to sign in, never two), and TLS, because the token travels
+ * where a password would. A wrong setting is an AppException that names it. */
+export async function storeToken(prop, { kind, prefix, host, port, ssl }, { sources = TOKEN_SOURCES, ...options } = {}) {
+  const auth = storeAuth(prop, prefix, sources);
+  if (auth === STORE_AUTH_PASSWORD) {
+    return undefined;
+  }
+  const key = `${prefix}auth`;
+  const user = prop(`${prefix}username`);
+  if (!user) {
+    throw new AppException(500, `${key} ${auth} needs ${prefix}username - the user the token signs in`);
+  }
+  if (prop(`${prefix}password`)) {
+    throw new AppException(500, `${key} ${auth} signs in with a token - remove ${prefix}password`);
+  }
+  if (!ssl) {
+    throw new AppException(500, `${key} ${auth} needs ${prefix}ssl true - the token must travel over TLS`);
+  }
+  const endpoint = { kind, prefix, host, port, user: String(user) };
+  return { user: endpoint.user, token: await sources[auth](endpoint, prop, options) };
+}
+
+/** The Redis client's reconnect strategy when the store signs in with a token: a sign-in that the
+ * server refuses is tried once more. The first token sign-in to a store after a quiet period can
+ * be refused while the cloud's identity service answers (ElastiCache: "IAM Authentication service
+ * is not available"), and the next one is accepted. The refusal is the handshake's answer - an
+ * error reply - so no command has run on the connection and the retry repeats nothing. It waits
+ * SIGN_IN_RETRY_MS, takes a new token, and tries once; a second refusal is the store's answer. A
+ * dropped connection keeps the policy it had (`dropped`), with the same token; a refusal of the
+ * token source itself - no credential - is not tried again. `signedIn` is told when the client is
+ * ready, so the next refusal is a first one again. */
+export function signInRetry(dropped, token, isRefusal, log, retryMs = SIGN_IN_RETRY_MS) {
+  let refused = false;
+  const strategy = (retries, cause) => {
+    if (cause instanceof AppException) {
+      return cause;
+    }
+    if (!isRefusal(cause)) {
+      return dropped(retries, cause);
+    }
+    if (refused) {
+      refused = false;
+      return cause;
+    }
+    refused = true;
+    log.warn(`transcript store refused the sign-in - ${typeOf(cause)}: ${cause.message}; `
+      + `signing in again in ${retryMs / 1000}s with a new token`);
+    token.renew();
+    return retryMs;
+  };
+  return { strategy, signedIn: () => { refused = false; } };
+}
+
+/** Whether an error is the server's error reply - to a sign-in, its refusal. Version 5.0 of the
+ * redis package has the class and does not export it, so there it is known by its name, on the
+ * error's own class or one above it. */
+function errorReply(redis) {
+  if (typeof redis.ErrorReply === 'function') {
+    return (cause) => cause instanceof redis.ErrorReply;
+  }
+  return (cause) => {
+    for (let kind = cause?.constructor; typeof kind === 'function'; kind = Object.getPrototypeOf(kind)) {
+      if (kind.name === 'ErrorReply') return true;
+    }
+    return false;
+  };
+}
+
+/** The major version of the redis package the helper would import, or undefined when it cannot
+ * be read. A token needs the client's credentials provider, which version 5 brought. */
+function redisMajor() {
+  try {
+    return Number(String(createRequire(import.meta.url)('redis/package.json').version).split('.')[0]);
+  } catch {
+    return undefined;
+  }
+}
+
 // --- the transcript store (RFC-0011) -------------------------------------------------------
 //
 // Only this app reads or writes a transcript. A record holds the model pinned at the first turn,
@@ -703,7 +972,9 @@ export class RedisStore {
 /** The Redis client from the llm.transcript.redis.* keys - the engines' redis.* connection set
  * under this store's own prefix. A command waits at most timeout.ms, and none is queued while
  * the client is offline, so a store that is gone answers at once. */
-export async function redisStore(prop, { importer = (name) => import(name), log = defaultLog } = {}) {
+export async function redisStore(prop, {
+  importer = (name) => import(name), log = defaultLog, major = redisMajor, retryMs = SIGN_IN_RETRY_MS, ...signInOptions
+} = {}) {
   let redis;
   try {
     redis = await importer('redis');
@@ -713,20 +984,33 @@ export async function redisStore(prop, { importer = (name) => import(name), log 
     }
     throw error;
   }
-  const timeoutMs = wholeNumber('llm.transcript.redis.timeout.ms',
-    prop('llm.transcript.redis.timeout.ms', '5000'), 1, MAX_TIMER_MS);
+  const prefix = 'llm.transcript.redis.';
+  const timeoutMs = wholeNumber(`${prefix}timeout.ms`, prop(`${prefix}timeout.ms`, '5000'), 1, MAX_TIMER_MS);
+  const host = String(prop(`${prefix}host`, '127.0.0.1'));
+  const port = wholeNumber(`${prefix}port`, prop(`${prefix}port`, '6379'), 1, MAX_PORT);
+  const tls = switchOf(prop, `${prefix}ssl`, false);
+  // how it signs in: the password setting, or a token at each connection - the client asks its
+  // credentials provider every time it connects
+  const signIn = await storeToken(prop, { kind: STORE_REDIS, prefix, host, port, ssl: tls }, { importer, ...signInOptions });
+  if (signIn !== undefined && major() < 5) {
+    throw new AppException(503, `${prefix}auth with a token needs redis 5 or later`);
+  }
+  // a dropped connection is retried three times; then the next turn connects afresh
+  const dropped = (retries, cause) => (retries >= 3 ? cause : 100 * (retries + 1));
+  const refusals = signIn === undefined ? undefined
+    : signInRetry(dropped, signIn.token, errorReply(redis), log, retryMs);
   const client = redis.createClient({
-    socket: {
-      host: String(prop('llm.transcript.redis.host', '127.0.0.1')),
-      port: wholeNumber('llm.transcript.redis.port', prop('llm.transcript.redis.port', '6379'), 1, MAX_PORT),
-      tls: switchOf(prop, 'llm.transcript.redis.ssl', false),
-      connectTimeout: timeoutMs,
-      // a dropped connection is retried three times; then the next turn connects afresh
-      reconnectStrategy: (retries, cause) => (retries >= 3 ? cause : 100 * (retries + 1))
-    },
-    username: prop('llm.transcript.redis.username') || undefined,
-    password: prop('llm.transcript.redis.password') || undefined,
-    database: wholeNumber('llm.transcript.redis.database', prop('llm.transcript.redis.database', '0'), 0),
+    socket: { host, port, tls, connectTimeout: timeoutMs, reconnectStrategy: refusals?.strategy ?? dropped },
+    ...(signIn === undefined ? {
+      username: prop(`${prefix}username`) || undefined,
+      password: prop(`${prefix}password`) || undefined
+    } : {
+      credentialsProvider: {
+        type: 'async-credentials-provider',
+        credentials: async () => ({ username: signIn.user, password: await signIn.token.get() })
+      }
+    }),
+    database: wholeNumber(`${prefix}database`, prop(`${prefix}database`, '0'), 0),
     commandOptions: { timeout: timeoutMs },
     disableOfflineQueue: true
   });
@@ -741,7 +1025,10 @@ export async function redisStore(prop, { importer = (name) => import(name), log 
     told.add(line);
     log.warn(line);
   });
-  client.on('ready', () => told.clear());
+  client.on('ready', () => {
+    told.clear();
+    refusals?.signedIn();
+  });
   return new RedisStore(client, { timeoutMs });
 }
 
@@ -890,12 +1177,37 @@ const turnParams = (row) => [row.conversation, row.turn, row.trace_id, row.trace
 export class PostgresAuditStore {
   name = AUDIT_POSTGRES;
 
-  constructor(pool) {
+  #signIn;
+
+  /** `signIn` when the store signs in with a token: the token, the logger and, in a test, the pause. */
+  constructor(pool, signIn) {
     this.pool = pool; // pg.Pool, or a recording fake in the tests
+    this.#signIn = signIn;
+  }
+
+  /** What opens a connection, with one retry when the server refuses a token sign-in. This pool
+   * does not try a failed connection again, so the store does, once: it waits SIGN_IN_RETRY_MS,
+   * takes a new token, and tries again; a second refusal is the store's answer. The refusal is the
+   * answer to the sign-in (SQLSTATE class 28), so no statement has run and the retry repeats
+   * nothing. A password sign-in is not retried. */
+  async #signedIn(work) {
+    try {
+      return await work();
+    } catch (error) {
+      const signIn = this.#signIn;
+      if (signIn === undefined || !refusedSignIn(error)) {
+        throw error;
+      }
+      signIn.log.warn(`transcript audit store refused the sign-in - ${failureType(error)}; `
+        + `signing in again in ${SIGN_IN_RETRY_MS / 1000}s with a new token`);
+      signIn.token.renew();
+      await (signIn.pause ?? pauseFor)(SIGN_IN_RETRY_MS);
+      return work();
+    }
   }
 
   async open() {
-    const client = await this.pool.connect();
+    const client = await this.#signedIn(() => this.pool.connect());
     client.release();
   }
 
@@ -906,17 +1218,17 @@ export class PostgresAuditStore {
   /** One round trip that shows the store answers, on a connection of the pool the audit function
    * uses and so with its sign-in; a store that does not answer throws. The health check's work. */
   async ping() {
-    await this.pool.query('SELECT 1');
+    await this.#signedIn(() => this.pool.query('SELECT 1'));
   }
 
   async turns(conversation) {
-    const { rows } = await this.pool.query(SQL_TURNS, [conversation]);
+    const { rows } = await this.#signedIn(() => this.pool.query(SQL_TURNS, [conversation]));
     return new Set(rows.map((row) => Number(row.turn)));
   }
 
   async write(conversation, turns) {
     const key = String(conversation.conversation);
-    const client = await this.pool.connect();
+    const client = await this.#signedIn(() => this.pool.connect());
     try {
       await client.query('BEGIN');
       await client.query(SQL_UPSERT_CONVERSATION, conversationParams(conversation));
@@ -937,7 +1249,9 @@ export class PostgresAuditStore {
 /** The pool from the llm.transcript.audit.postgres.* keys - the working store's connection set
  * under the audit's own prefix. Nothing connects until open(); the credential comes from the
  * environment, never from a file. */
-export async function postgresAuditStore(prop, { importer = (name) => import(name), log = defaultLog } = {}) {
+export async function postgresAuditStore(prop, {
+  importer = (name) => import(name), log = defaultLog, pause, ...signInOptions
+} = {}) {
   let pg;
   try {
     pg = await importer('pg');
@@ -951,12 +1265,18 @@ export async function postgresAuditStore(prop, { importer = (name) => import(nam
   const prefix = 'llm.transcript.audit.postgres.';
   const timeoutMs = wholeNumber(`${prefix}timeout.ms`, prop(`${prefix}timeout.ms`, '5000'), 1, MAX_TIMER_MS);
   const ssl = switchOf(prop, `${prefix}ssl`, true);
+  const host = String(prop(`${prefix}host`, '127.0.0.1'));
+  const port = wholeNumber(`${prefix}port`, prop(`${prefix}port`, '5432'), 1, MAX_PORT);
+  // how it signs in: the password setting, or a token - the driver calls a password that is a
+  // function for each connection it opens, and a server checks it when the connection opens, so
+  // an open connection outlives its token
+  const signIn = await storeToken(prop, { kind: AUDIT_POSTGRES, prefix, host, port, ssl }, { importer, ...signInOptions });
   const pool = new Pool({
-    host: String(prop(`${prefix}host`, '127.0.0.1')),
-    port: wholeNumber(`${prefix}port`, prop(`${prefix}port`, '5432'), 1, MAX_PORT),
+    host,
+    port,
     database: String(prop(`${prefix}database`, 'mercury')),
-    user: prop(`${prefix}username`) || undefined,
-    password: prop(`${prefix}password`) || undefined,
+    user: signIn === undefined ? prop(`${prefix}username`) || undefined : signIn.user,
+    password: signIn === undefined ? prop(`${prefix}password`) || undefined : () => signIn.token.get(),
     // the twin of libpq's sslmode=require: the connection is encrypted and the server's certificate
     // is not verified, so a managed database's private CA works out of the box; sslmode=disable when false
     ssl: ssl ? { rejectUnauthorized: false } : false,
@@ -970,7 +1290,7 @@ export async function postgresAuditStore(prop, { importer = (name) => import(nam
   });
   // the pool reports an idle client's lost connection as an event; without a listener Node would stop
   pool.on('error', (error) => log.warn(`transcript audit store - ${error.name}: ${error.message}`));
-  return new PostgresAuditStore(pool);
+  return new PostgresAuditStore(pool, signIn === undefined ? undefined : { token: signIn.token, log, pause });
 }
 
 /** The audit store, built on first use: llm.transcript.audit names it. */
@@ -1075,6 +1395,10 @@ export function auditFailure(error) {
   const text = String(error?.message ?? '').trim();
   return quotesNoRow && text ? `${detail}: ${text.split('\n')[0]}` : detail;
 }
+
+/** A database's answer that refuses the sign-in: SQLSTATE class 28, invalid authorization. */
+const refusedSignIn = (error) => typeof error?.code === 'string' && error.code.startsWith('28')
+  && (error.severity !== undefined || typeOf(error) === 'DatabaseError');
 
 // a system error's code, as Node writes one: ECONNREFUSED, ETIMEDOUT, ERR_SOCKET_CLOSED
 const SYSTEM_CODE = /^[A-Z][A-Z0-9_]*$/;

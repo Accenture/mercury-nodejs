@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Added
+
+1. **The LLM helper's stores sign in with a token instead of a password - the twin of the Python pack's
+   (RFC-0020 in mercury-composable).** `llm.transcript.redis.auth` and `llm.transcript.audit.postgres.auth` take
+   `password` (the default, as before) or a token source: each new connection then signs in as the store's user
+   with a short-lived token made from the identity the deployment already gives the process, so nothing is stored
+   or rotated. The stores know only a user and a token, renewed a minute before it expires; a source is a function
+   in `TOKEN_SOURCES`, so another cloud's joins without a change to them. The first source is `aws`: an IAM
+   authentication token presigned in the process from the AWS credential chain, which Amazon ElastiCache and
+   Amazon RDS for PostgreSQL accept for 15 minutes (`llm.transcript.redis.aws.cache` names the replication group;
+   `@aws-sdk/credential-providers` and `@smithy/signature-v4` sign it). A token is signed for the region its store
+   runs in: the store's own `aws.region` key, else `llm.aws.region`, else `AWS_REGION` or `AWS_DEFAULT_REGION`. A
+   missing user, a password beside the token, no TLS, a Redis client older than version 5, or what the source needs
+   stops the start by name. A sign-in that a store refuses is tried once more after a second with a new token: for
+   Redis in the client's reconnect strategy, and for PostgreSQL in the audit store, since the `pg` pool does not
+   try a failed connection again. `test/vectors/llm-store-auth-vectors.json`, the same file in the Python pack,
+   holds what both packs say - how each store signs in for 30 sets of settings, every refusal, and six tokens that
+   both packs sign to the same text - and `test/llm-store-auth.test.mjs` runs the retry over the installed Redis
+   client and PostgreSQL driver against scripted servers.
+
 ### Changed
 
 1. **Tests and one README example write out no database URL with a password; no behaviour change.** A

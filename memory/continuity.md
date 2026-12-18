@@ -144,7 +144,7 @@
   2026-11-03 on branch `feat/llm-chat-loop-contract` (`268dc7b`, PR #115): the same contract and messages, a `MemoryStore` and a
   `RedisStore` on the `redis` package with the Python twin's Lua script (a record one pack writes the other reads), the
   shared 66 cases green on memory, a Redis fake and a live Redis.
-  <!-- id: llm-helper-app | created: 2026-10-01 | last_used: 2026-12-18 | uses: 12 | tier: active | origin: 2026-10-02-001255 -->
+  <!-- id: llm-helper-app | created: 2026-10-01 | last_used: 2026-12-18 | uses: 13 | tier: active | origin: 2026-10-02-001255 -->
 
 - **A traced call into the pack leaves the records a Java or Rust callee leaves, so a span lineage is continuous from an
   engine into the pack (2026-11-14, the twin of mercury-python #53; Eric's criterion: for OpenTelemetry to be certified,
@@ -420,19 +420,22 @@
   promoted; a scan over the keyspace runs on every primary; a change to the store's client is run on a cluster and
   on a primary with a replica in containers, with the client for one server forced onto a cluster node as the
   control, and across a failover in four forms - connections dropped, a role swap with the connection left open,
-  a manual failover of a cluster shard, a cluster master stopped - and is made in both packs the same day. The
+  a manual failover of a cluster shard, a cluster master stopped - and is made in both packs the same day; the
+  `redis` package is at `^6.4.0` since 2026-12-18 and version 6 is the one the helper is developed and run
+  with, after versions 4 and 5 had not been run with the cluster client (the maintainer: update the
+  dependencies and run the drives again). The
   engines' facts are `redis-clients-regular-and-cluster` (mercury-composable) and
   `redis-clients-regular-and-cluster-rust` (mercury), the Python pack's is `redis-store-both-topologies-python`;
   Shipped as #173 (merge `5214dd4`, MERGED 2026-12-18), the Python twin as mercury-python #119 (merge `4662bea`,
   the same minute). Relates [[llm-helper-app]], [[transcript-audit-store-nodejs]].
-  <!-- id: redis-store-both-topologies-nodejs | created: 2026-12-18 | last_used: 2026-12-18 | uses: 1 | tier: working | origin: 2026-12-18-205141 -->
+  <!-- id: redis-store-both-topologies-nodejs | created: 2026-12-18 | last_used: 2026-12-18 | uses: 2 | tier: active | origin: 2026-12-18-205141 -->
 
 ## Conventions
 
 - Engine-mirrored configuration/logging/trace conventions (see the invariant above and
   `instructions.md`); GitHub flow with tests + a CHANGELOG entry per change
   (CONTRIBUTING.md).
-  <!-- id: conv-github-flow-changelog | created: 2026-08-22 | last_used: 2026-12-18 | uses: 20 | tier: active | origin: 2026-08-22-171916 -->
+  <!-- id: conv-github-flow-changelog | created: 2026-08-22 | last_used: 2026-12-18 | uses: 21 | tier: active | origin: 2026-08-22-171916 -->
 - **Each example app lives in a folder of its own, with a README and its own `resources/` (Eric, 2026-10-01; PR #106).**
   `examples/demo-app/` (the minimal polyglot app: `hello.node`, `hello.declarative`, `hello.chain`, `hello.tokens`, the private
   `demo.suffix.helper` and `demo.health`) and `examples/llm-helper/`; run one as

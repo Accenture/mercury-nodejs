@@ -21,6 +21,43 @@
    holds what both packs say - how each store signs in for 30 sets of settings, every refusal, and six tokens that
    both packs sign to the same text - and `test/llm-store-auth.test.mjs` runs the retry over the installed Redis
    client and PostgreSQL driver against scripted servers.
+2. **The LLM helper's transcript store runs on a Redis Cluster, and follows a failover of a regular Redis that
+   swaps the roles - the twin of the Python pack's.** The maintainer's rule for the family: every Redis client
+   supports a regular Redis with replicas for failover and a Redis Cluster for sharding. The store's client was
+   the `redis` package's for one server: pointed at a master of a Redis Cluster, 208 of 322 steps of the store
+   failed with `MOVED` and the audit's sweep saw 14 of 40 records. The store now takes the engines' three cluster
+   keys under its own prefix. `llm.transcript.redis.cluster.detect: auto`, the default, asks the server which one
+   it is at the first command (`INFO cluster`) and uses the package's cluster client for a cluster; any other
+   value asks nothing and leaves the choice to `llm.transcript.redis.cluster.mode`;
+   `llm.transcript.redis.cluster.nodes` names the seeds. Every operation of the store is one command or one
+   script on one key, so the record, its key and the scripts are unchanged and a mixed fleet is unaffected; the
+   audit's sweep scans every primary. The token sign-in and its one retry apply to every node of a cluster. A
+   node of a cluster that cannot be reached keeps being tried, and while it is the client reads the topology
+   again every second: with the reconnect strategy of the client for one server, which gives up after three
+   tries, a stopped master's shard was never found at its promoted replica. **A failover:** where the old
+   primary of a regular Redis stays up as a replica and the connection to it stays open, every write was refused
+   with `READONLY` for as long as the application ran - 36 of 36 writes after the swap, and no conversation
+   could continue. The store now closes its connection on that reply and sends the refused write once more,
+   which the address leads to the new primary; the server refused it before running it, so it is not applied
+   twice. The refusal is read in the two forms a server gives a script: `READONLY` from Redis 7 on, and inside
+   `ERR Error running script` on an older server. Until the address has moved the write is a
+   `503 transcript store unreachable - …`, and the connection is opened again at most once a second. Run on
+   Redis 7.4.12 in containers, a cluster of three masters with a replica each and a primary with a replica
+   behind a relay that plays a managed primary endpoint: the store's 322 steps on the primary and on a cluster
+   node, detected and with seeds; the loop contract's 64 cases on both, where the released test does not finish
+   on the cluster; a role swap with the connection left open (44 of 44 writes accepted, every conversation
+   continued); a manual failover of a cluster shard (no failed write); a cluster master stopped (eleven writes
+   to its shard failed in the 5.6 seconds until its replica was promoted, and every conversation continued,
+   where 19 of 40 did with the node given up); connections dropped at a failover (one write failed while the
+   client was offline, as before: no command is queued). `test/llm-store-topology.test.mjs` pins the choice of
+   the client, its settings, the seeds, the sign-in on a cluster, the node that keeps being tried, the sweep
+   over the primaries and the rule, with stand-ins for the server; five of its tests fail with the refusal not
+   read. Run with version 6.3.1 of the `redis` package; versions 4 and 5 were not run.
+   **Upgrade note - READ:** with the default `cluster.detect: auto` the store sends one `INFO cluster` at its
+   first command. A Redis ACL user that may not run `INFO` gets one WARN line and the client for one server, as
+   before; set `llm.transcript.redis.cluster.detect: off` to ask nothing. An installation whose `host` names a
+   Redis Cluster now gets the cluster client, which is the purpose. A cluster is database 0:
+   `llm.transcript.redis.database` is not applied to it.
 
 ### Changed
 

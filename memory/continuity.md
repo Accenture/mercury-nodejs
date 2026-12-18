@@ -423,8 +423,8 @@
   a manual failover of a cluster shard, a cluster master stopped - and is made in both packs the same day. The
   engines' facts are `redis-clients-regular-and-cluster` (mercury-composable) and
   `redis-clients-regular-and-cluster-rust` (mercury), the Python pack's is `redis-store-both-topologies-python`;
-  the rollout's thread is in mercury-composable's memory. Relates [[llm-helper-app]],
-  [[transcript-audit-store-nodejs]].
+  Shipped as #173 (merge `5214dd4`, MERGED 2026-12-18), the Python twin as mercury-python #119 (merge `4662bea`,
+  the same minute). Relates [[llm-helper-app]], [[transcript-audit-store-nodejs]].
   <!-- id: redis-store-both-topologies-nodejs | created: 2026-12-18 | last_used: 2026-12-18 | uses: 1 | tier: working | origin: 2026-12-18-205141 -->
 
 ## Conventions

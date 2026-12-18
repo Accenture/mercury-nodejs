@@ -26,13 +26,15 @@
     a token's digest and never a token; (7) `package.json` is unchanged - the two AWS packages arrive with the
     Bedrock SDK, a dev dependency, and naming the credential package in `package.json` stops a commit at the
     secret guard, which is why the lock file is exempt.
-  - **Left:** a run against ElastiCache and RDS, and a drive through an engine; the code-quality scan, which was
-    not run before the merge; the rulings on the points set without one; RFC-0020's entry, whose step-2 note is
-    mercury-composable #739, open when this was written; the other clouds' sources.
+  - **Left:** a run against ElastiCache and RDS, and a drive through an engine - and, since the transcript store
+    has a client for a Redis Cluster (#173, 2026-12-18), a token sign-in on a managed cluster: there the sign-in
+    and its one retry are in the cluster client's `defaults` and were not driven; the code-quality scan, which
+    was not run before the merge; the rulings on the points set without one; the other clouds' sources.
+    RFC-0020's entry has its step-2 note since mercury-composable #739, MERGED 2026-12-16 (`bc30cc877`).
   - **How to apply:** a new cloud is a source function in `TOKEN_SOURCES` and its packages, never a change to the
     stores; a setting of the sign-in is first a case in the shared file, then code in both packs with the same
     message; a token is never written into a file of the repository - its digest is; a retry on a client's
     connection is tested over that client and a socket.
   → proposal: RFC-0020 (mercury-composable)
   → serves: vision-mercury-nodejs
-  <!-- id: bp-llm-store-token-sign-in-nodejs | created: 2026-12-16 | last_used: 2026-12-18 | uses: 2 | tier: working | origin: 2026-12-16-011500 -->
+  <!-- id: bp-llm-store-token-sign-in-nodejs | created: 2026-12-16 | last_used: 2026-12-18 | uses: 3 | tier: working | origin: 2026-12-16-011500 -->

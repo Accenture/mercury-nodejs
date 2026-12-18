@@ -31,3 +31,11 @@
 - pack-catch-up-release — Next pack release: catch up to the Java number and carry the LLM helper — CLOSED 2026-10-0… — faded — 2026-Q4.md
 - mcp-binding-function-per-tool — A tool of an MCP server is a composable function of the binding, declared in code (Eric's… — faded — 2026-Q4.md
 - agent-question-react-ui — (blueprint) The React UI - the one front-end of the agent-question app, maintained here fo… — completed thread past archive_window — 2026-Q4.md
+- agent-question-app-node — The agent-question app is the Node twin of the Python pack's first channel of RFC-0014 (st… — faded — 2026-Q4.md
+- platform-on-shutdown-hook-node — `Platform.onShutdown` runs the moment the application starts to stop - before the cleanup… — faded — 2026-Q4.md
+- static-content-resources-public-node — The host serves static web content from `resources/public` next to the application file -… — faded — 2026-Q4.md
+- graph-ingest-label-and-constraint — `graph.ingest` reaches a node through the label `_Ingested` and its uniqueness constraint;… — faded — 2026-Q4.md
+- examples-one-folder-per-app — Each example app lives in a folder of its own, with a README and its own `resources/` (Eri… — faded — 2026-Q4.md
+- historical-releases-tags-and-pages-nodejs — The previous Node.js port's releases v4.2.40 to v4.3.28 live here as tags and GitHub relea… — faded — 2026-Q4.md
+- scan-round-defects-20261129 — Behaviours the code-quality round of 2026-11-29 found and did not change - FIXED (PR #152,… — completed thread past archive_window — 2026-Q4.md
+- agent-question-ui — The React UI is one subproject here, `extensions/agent-question-ui/`, and one bundle commi… — faded — 2026-Q4.md

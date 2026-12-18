@@ -26,18 +26,22 @@
   Node.js member of the Mercury Composable polyglot initiative: a lightweight
   Event-over-HTTP function host + thin client, repurposed August 2026.
 - **last_enabled:** 2026-08-22
-- **last_review:** 2026-12-07 | through 2026-12-07-181612.md (on the maintainer's word, with the cadence counter at
-  11 of 10 and continuity at 604 lines of 600. Archived 1 faded fact, `mcp-binding-function-per-tool` (29; the
-  window's one commit on its paths read the server file by YAML 1.2.2 and relied on nothing the fact states; the
-  Python pack archived its twin on 2026-11-25). Swept 1 completed thread (agent-question-react-ui 22) → 2026-Q4.
-  One stale statement corrected: [[stack-typescript-esm-node22]] named 4.12.30 as the published version. Two open
-  threads brought up to date, and [[bp-agent-tools-nodejs]] has every step shipped and waits for the maintainer's
-  word to close. Invariants DUE (49 of 40) → [[reverify-invariants-20261207]]; stalled none (the longest open
-  thread without a reference was bp-agent-tools-nodejs at 30 of 40); contradictions none. Live facts
-  36 → 35; continuity 604 → 577 lines. Smoke test not run.)
-  Prior: 2026-11-25 | through 2026-11-25-041747.md (on Eric's word: 2 superseded facts archived, 1 declaration
-  gap re-affirmed, 4 threads swept).
+- **last_review:** 2026-12-18 | through 2026-12-18-212724.md (on the maintainer's word: "run memory reviews in both
+  packs", with the cadence counter at 15 of 10 and continuity at 620 lines of 600. Archived 7 faded facts, after
+  the window's commits and logs showed no undeclared use of any: `agent-question-app-node`,
+  `platform-on-shutdown-hook-node`, `static-content-resources-public-node`,
+  `graph-ingest-label-and-constraint`, `examples-one-folder-per-app`,
+  `historical-releases-tags-and-pages-nodejs` and, past the window with the review's own log,
+  `agent-question-ui` - each is in `memory/archive/2026-Q4.md`, found through
+  `memory/archive/INDEX.md`, and comes back when a session declares it. Swept 1 completed thread
+  (scan-round-defects-20261129 22). [[bp-llm-store-token-sign-in-nodejs]] brought up to date. Invariants not due
+  (14 of 40 with the review's log); stalled none; contradictions none. Live facts 40 -> 32; continuity
+  620 -> 484 lines. Smoke test not run.)
+  Prior: 2026-12-07 | through 2026-12-07-181612.md (on the maintainer's word: 1 faded fact archived, 1 completed
+  thread swept, one stale statement corrected, the invariant gate [[reverify-invariants-20261207]] raised and
+  walked the same day; live facts 36 -> 35; continuity 604 -> 577 lines).
   Earlier reviews, each through the named log and summarized in the session log that follows it:
+  2026-11-25-041747 (on Eric's word: 2 superseded facts archived, 1 declaration gap re-affirmed, 4 threads swept),
   2026-11-25-001646, 2026-11-19-075437 (1 faded fact archived), 2026-11-13-030139, 2026-11-03-005949 (the first
   invariant gate raised), 2026-09-23-004556, 2026-09-05-210103.
 - **last_invariant_check:** 2026-12-07 | 2026-12-07-190918.md (COMPLETE - the second re-verify, raised by the review
@@ -242,105 +246,6 @@
   user id and a password in `ask.reply.url` or in an entry stop the start ([[log-lines-by-the-engines-rules]]);
   the vector file is version 6.
   <!-- id: ask-person-main-flow-node | created: 2026-11-19 | last_used: 2026-12-07 | uses: 8 | tier: archive-candidate | origin: 2026-11-19-074617 -->
-- **The agent-question app is the Node twin of the Python pack's first channel of RFC-0014 (step 4; built here 2026-11-19 in
-  lockstep with mercury-python #70).** `extensions/agent-question/agent-question.mjs`, a standalone application on the package:
-  `agent.question.inbox` upserts a wait on `(graph_id, correlation_id, turn)` and appends an advice, in memory or PostgreSQL
-  (`pg`, the audit store's connection keys, `schema/postgres.sql` and `purge.sql` byte-identical with the Python pack, the
-  change sequence `question_inbox_seq` as the replay cursor); the page, the replay `GET /questions?since=<seq>`, the stream
-  `GET /questions/events` with `Last-Event-ID`, the automated click `POST /questions/{id}/decide` to the link's own base under
-  the app's bearer, `seen`; states open, answered, expired, seen; a sweeper for expiry; identity as the main flow's. Pinned by
-  `test/vectors/agent-question-vectors.json` (30 cases, byte-identical, SHA-pinned - the reference inbox replayed on the scripted
-  sequence lands on the same rows, ids and change sequence) and 48 tests. **Driven live 2026-11-19 (RFC-0014 step 5, in the
-  engines' `docs/test-reports/ask-a-person-live-drive.md`):** the Node twins carried a question, a decision, the advices and
-  two devices on one card end to end behind the Java Playground; the first-decision rule found by the drive is in both
-  packs - a decision's write applies when the row is still open or when the engine accepted it, so `answered` always wins
-  and the losing device gets the row as it stands (vectors version 2, 31 cases). **How to apply:** the app never talks to the engine,
-  only to the reply endpoint the link names; a row is never deleted by the app; the runtime's differences - `$n` placeholders,
-  int8 as text, `jose` - stay inside the module, never in the contract.
-  **Round 4 (Eric's sprint of 2026-11-20; PR #140, in lockstep with mercury-python #75, both MERGED 2026-11-20):** the app reads the question
-  record and writes nothing - the backend of the React UI. Its inbox is gone with its schema; the main flow's recorder
-  writes the `question` table and this app reads it and the transcript audit tables under a reader's role
-  (`question.store: postgres`; `memory` for the tests, where nothing writes it at run time). The intake wakes the feed,
-  which polls the record's change sequence (`question.poll`, 1 s) and tells every connected device;
-  `GET /questions?before=<seq>` pages the history newest first for the infinite scroll, `GET /transcripts` and
-  `GET /transcripts/{conversation}` browse the audit store, `GET /questions/config` tells the UI how to sign in; the
-  click answers with the row as the recorder left it; `seen` and the sweeper are gone; identity `none` or `oauth2`.
-  Vectors version 3. **How to apply (amended):** this app never writes the record - a new fact of a row is the
-  recorder's and the schema's; a new read for the UI is an endpoint here, in both packs and in the vectors.
-  **2026-11-20 (PR #141, MERGED 2026-11-20):** the generated page is gone - `GET /questions/app` retired; the React UI's bundle
-  ([[agent-question-ui]]) is served at `/` from `resources/public`, the engines' actuator endpoints beside it for
-  Kubernetes probes (Eric).
-  **The streams end when the application stops** (2026-11-20, [[platform-on-shutdown-hook-node]]).
-  **2026-11-25 (RFC-0018's first adopter, the same shape as the Python pack's #87):** the person's side is REST
-  automation entries of `resources/rest.yaml` - `question.config`, `question.list`, `question.events` (an interceptor
-  behind `stream: true` that opens its head at once with a day's idle allowance and follows the feed off the worker;
-  a device that left is noticed at the next keep-alive, when the edge closes the sink and the writer's `connected`
-  turns false), `question.decide`, `transcript.list`, `transcript.show` - private functions replying with the exact
-  bytes, who is at the UI the authentication function `question.identity`'s finding in the session map; the
-  `question` events carry no `id:` line, the UI keeping its cursor from the row's `seq` ([[agent-question-ui]]).
-  <!-- id: agent-question-app-node | created: 2026-11-19 | last_used: 2026-11-25 | uses: 9 | tier: archive-candidate | origin: 2026-11-19-074617 -->
-
-- **The React UI is one subproject here, `extensions/agent-question-ui/`, and one bundle committed in both packs
-  (RFC-0014 round 4, section 21.4; built and MERGED 2026-11-20, PR #141 merge `344b34f07` / mercury-python #76).** Vite + React 19 + TypeScript on
-  the Playground web app's toolchain; four panels - *Waiting for you*, *History* (infinite scroll over `before` pages),
-  *Transcripts* (the audit store) and *Actuator* (the host's `/info`, `/info/routes`, `/health`, `/env`,
-  `/livenessprobe` as a menu, labels as the Playground's; Eric, 2026-11-20: the endpoints stay at their paths beside
-  the bundle for Kubernetes, and the UI offers them). One rule for a row: held by id, the higher sequence wins whatever
-  path brought it; the stream (fetch + `Last-Event-ID`, since `EventSource` carries no bearer) starts at the first
-  page's highest sequence and reopens from the last seen. `seen` is the device's: `{upTo, ids}` in local storage,
-  the baseline the newest sequence of the first page a device ever loaded, so an older page never floods the waiting
-  panel; a case waits while it has an open card or an unseen advice. Sign-in from `GET /questions/config`: a name
-  field under `none`; under `oauth2` a public client, Authorization Code with PKCE (`oidc-client-ts`), the bearer on
-  every call. `npm run release` builds (no source maps) and deploys into both packs' agent-question
-  `resources/public` (the Python checkout beside this one, or `MERCURY_PYTHON_REPO`); the bundle is committed, so a
-  backend serves the UI at `/` out of the box and the published packages ship no extension. `dev/keycloak.sh` runs a
-  Keycloak development issuer from `dev/realm.json` (public client `agent-question-ui`, audience `agent-question`; no
-  credential in the file). The backends' generated page is retired. **How to apply:** a change to the UI is a build
-  here and a commit of the bundle in both packs, never a second front-end; a new panel over a new backend read is a
-  component here plus the endpoint in both backends and the shared vectors; the actuator paths are never shadowed by
-  a file.
-  **Driven live 2026-11-20** (mercury-composable `docs/test-reports/agent-question-ui-live-drive.md`): both backends in
-  headless Chrome, PKCE against a Keycloak container, the decision recorded under the token's name; fixes from the
-  drive - a case's cards ordered by the time recorded, *Mark all notices as seen*, the Keycloak script's stdin password;
-  the graceful-stop finding became [[platform-on-shutdown-hook-node]].
-  **The bundle carries its license notices (2026-11-30, the maintainer: "Please add"; #154, merge `7978554`; the
-  Python twin is mercury-python #93, merge `9745acb`; both MERGED 2026-12-01):** `build.license` in the UI's
-  `vite.config.ts` writes `assets/THIRD-PARTY-LICENSES.md`, one
-  entry per npm package compiled into the chunk (six: React, `react-dom`, `scheduler`, `jwt-decode`, `oidc-client-ts`,
-  `@mdi/js`), and the release deploys it into both packs. It is generated, never edited; a test in each pack fails
-  when it is missing or lacks a dependency's entry. A new dependency of the UI changes the file with the bundle.
-  <!-- id: agent-question-ui | created: 2026-11-20 | last_used: 2026-11-30 | uses: 4 | tier: archive-candidate | origin: 2026-11-20-094734 -->
-
-- **`Platform.onShutdown` runs the moment the application starts to stop - before the cleanup callbacks and before
-  `server.close()` - and an extension that holds a stream or a socket ends it there (2026-11-20, PR #141 MERGED 2026-11-20; the
-  Python twin `Platform.on_shutdown`, mercury-python #76, merged the same minute).** Found by the React UI's live drive: `server.close()` waits for
-  a connection a server-sent events response never ends, so a device holding the agent-question stream kept a
-  stopping backend alive - in a container, the manager's grace period and a SIGKILL on every rollout; the Python host
-  waits the same way in aiohttp's graceful shutdown (sampled 75 s, still alive). The agent-question app ends every
-  device's stream in the hook (`closeStreams`: the wake-ups close, a stream opened while stopping ends at once) and
-  the devices reconnect to the next instance from their last sequence; `Platform.shutdown()` runs the shutdown
-  callbacks in order, then the cleanup callbacks last registered first. **How to apply:** a stream or a socket ends in
-  `onShutdown`, a store closes in `onCleanup`; never a shorter grace period as the remedy - only the extension knows
-  a response is a stream.
-  <!-- id: platform-on-shutdown-hook-node | created: 2026-11-20 | last_used: 2026-11-25 | uses: 2 | tier: archive-candidate | origin: 2026-11-20-094734 -->
-
-- **The host serves static web content from `resources/public` next to the application file - the engines' `public`
-  folder (Eric, 2026-11-20; PR #138, in lockstep with mercury-python #73).** `static.html.folder` is honoured as the
-  Java engine's key with the Rust engine's location as its default, under the resources rule
-  ([[conv-resources-next-to-the-application-file]]): a GET or HEAD that no host path, extension route or function claims
-  is answered with the file it names, `index.html` for a folder (so a folder's `index.html` replaces the embedded
-  landing page at `/`), the content type from the engines' table by extension, an ETag with 304 on `If-None-Match`,
-  `Cache-Control: no-cache` for HTML; a hidden segment, a link out of the folder or anything that is not a regular file
-  is not found, in the engines' error shape; `file:` prefixes an absolute path, an empty value turns the service off;
-  `AppConfig.appDir` names the application file's folder. Withdraws the 2026-08-24 note that the wrappers serve no
-  static files: a pack application now ships a web front-end beside its functions as the engines' Playground does - the
-  first is the agent-question app's React UI, built here and deployed into both packs' `resources/public`, served by
-  each backend from its own origin, so no CORS ([[agent-question-react-ui]]). Not ported: the Java engine's
-  static-content filter, its `no-cache-pages` list and its `mime.types` section. **How to apply:** a web bundle goes
-  into `resources/public` next to the application file and nothing else is configured; a host path or an extension
-  route always wins over a file of the same name; a relative folder is never the working directory's.
-  <!-- id: static-content-resources-public-node | created: 2026-11-20 | last_used: 2026-11-25 | uses: 4 | tier: archive-candidate | origin: 2026-11-20-075630 -->
-
 - **REST automation in the pack: `rest.yaml` is the router in front of the functions, the engines' grammar and never a
   dialect (RFC-0018 in mercury-composable; the Node twin built 2026-11-25 as build plan step 2, from the Python pack's
   implementation and the shared vector file - the twin of `rest-automation-python`).** `rest.automation: true` (off by
@@ -382,26 +287,6 @@
   request; the vector file changes in both packs or in neither.
   <!-- id: rest-automation-nodejs | created: 2026-11-25 | last_used: 2026-12-06 | uses: 7 | tier: archive-candidate | origin: 2026-11-25-022427 -->
 
-- **`graph.ingest` reaches a node through the label `_Ingested` and its uniqueness constraint; a match on `key`
-  without a label is never written (2026-11-27, PR #150, merge `851896e`, MERGED; the twin of mercury-python #89,
-  the engines' page mercury-composable #684).** A field report: a write slowed with the size of the graph. The ingest
-  matched a relationship's ends, and checked them, by `key` alone; a database index belongs to a label, so the
-  database read every node (the Python twin's measurement of the same statements on Neo4j 5: 180,000 nodes, 150
-  relationships, 9.6 s, at the edge of the default 10 s deadline; 67 ms at 300 nodes). Now every ingested node
-  carries `_Ingested` (`INGEST_LABEL`; a caller's label starts with a letter, so the name is reserved by the grammar)
-  and `mercury_ingested_key` makes `(:_Ingested {key})` unique: 22 to 45 ms here whatever the size; a key names one
-  node (a second label is a 400, where it was a silent second node); a concurrent `MERGE` of one key is safe. The
-  first ingest of a process prepares the graph, each step its own transaction: is the constraint there, else label
-  every node with a `key`, then create it - label first, since a merge through the label would not find an
-  unlabelled node and would write it a second time. A 409 for a key on several nodes, a 503 without the privilege,
-  a 408 for a labelling over the deadline, each naming its repair, each before anything is merged. `graph.schema`
-  leaves the label out; two rows changed with their catalog files, byte-identical across the packs. A database that
-  refuses Neo4j's constraint commands (Memgraph, inside a transaction) is labelled and matched, with one warning;
-  its index is the installation's. **How to apply:** a statement that finds an ingested node names the label; a new
-  graph tool that writes nodes with a `key` adds it; a schema change never shares a transaction with a write; a
-  refusal names its repair; a change to the statements, the messages or the rows is made in both packs the same day.
-  <!-- id: graph-ingest-label-and-constraint | created: 2026-11-27 | last_used: 2026-11-27 | uses: 1 | tier: archive-candidate | origin: 2026-11-27-205900 -->
-
 - **The LLM helper's transcript store runs on a regular Redis with replicas and on a Redis Cluster, and follows a
   failover of either (the maintainer's rule for the family, 2026-12-18: "all redis client in the mercury repos
   (Java, Rust, Python and Node) should support both regular Redis with replicas for failover and Redis cluster for
@@ -436,16 +321,6 @@
   `instructions.md`); GitHub flow with tests + a CHANGELOG entry per change
   (CONTRIBUTING.md).
   <!-- id: conv-github-flow-changelog | created: 2026-08-22 | last_used: 2026-12-18 | uses: 21 | tier: active | origin: 2026-08-22-171916 -->
-- **Each example app lives in a folder of its own, with a README and its own `resources/` (Eric, 2026-10-01; PR #106).**
-  `examples/demo-app/` (the minimal polyglot app: `hello.node`, `hello.declarative`, `hello.chain`, `hello.tokens`, the private
-  `demo.suffix.helper` and `demo.health`) and `examples/llm-helper/`; run one as
-  `node dist/src/cli.js examples/<app>/<file>.mjs` (the sample config is read from the `resources` folder next to the app file).
-  The Python pack mirrors the layout (and keeps a `hello.sync.chain` that JavaScript has no need of). The demo and the helper
-  share the default port 8087, so give one of them another with `-Drest.server.port` to run both. The demo stays provider-free and
-  credential-free: no LLM code goes into it. **2026-11-03 (Eric):** the LLM helper graduates from an example to an extension,
-  `extensions/llm-helper/` (the same folder shape), so `examples/` holds the demo app - lockstep with mercury-python #46.
-  <!-- id: examples-one-folder-per-app | created: 2026-10-01 | last_used: 2026-11-25 | uses: 4 | tier: archive-candidate | origin: 2026-10-02-001255 -->
-
 - **The `resources` folder is resolved next to the application file - the file `mercury-serve` is given, or the script Node ran
   - and the working directory is never searched (Eric's rule, 2026-10-14; PR #113 merge `f4132d4`).** The engines' classpath convention: the
   configuration travels with the application and does not depend on the launch directory. `AppConfig(path, argv, appDir)` resolves
@@ -457,17 +332,6 @@
   Lock-step with the Python pack (`__main__.__file__`, mercury-python #45 merge `a3c5a26`). Upgrade: a layout that kept `resources/` in the
   working directory with the app elsewhere passes `--config` or moves the folder.
   <!-- id: conv-resources-next-to-the-application-file | created: 2026-10-14 | last_used: 2026-12-06 | uses: 5 | tier: archive-candidate | origin: 2026-10-14-015422 -->
-
-- **The previous Node.js port's releases v4.2.40 to v4.3.28 live here as tags and GitHub releases; their branches are gone
-  (Eric, 2026-11-13).** Before the August 2026 repurposing this repository held the previous Node.js port, whose releases
-  were cut as `release/*` branches; tags began at `v4.12.0`. Each branch tip now has an annotated tag `vX.Y.Z`, the tagger
-  date the release commit's, and a GitHub release titled with the tag, its notes the version's CHANGELOG section after a
-  line saying it was published retroactively, not marked latest: 12 tags and releases, 16 of each in all, `v4.12.21`
-  still Latest. The 12 branches and `doc/2025-11-15` (unmerged generated docs, no longer required) were then deleted;
-  GitHub keeps only `main` and `gh-pages`. Twins: mercury-composable `historical-releases-tags-and-pages`, mercury
-  `historical-releases-tags-and-pages-rust`. **How to apply:** find a legacy release by its tag or release page, never a
-  branch; a release published after the fact passes `--latest=false`.
-  <!-- id: historical-releases-tags-and-pages-nodejs | created: 2026-11-13 | last_used: 2026-11-25 | uses: 2 | tier: archive-candidate | origin: 2026-11-13-025101 -->
 
 - **The live interop gate is a release convention (Eric, 2026-11-25; the twin of the Python pack's
   `conv-release-interop-gate`, which closed its Blueprint thread `bp-publish-interop-gate` - this pack's closed at publication

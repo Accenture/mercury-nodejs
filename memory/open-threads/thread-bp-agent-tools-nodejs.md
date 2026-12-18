@@ -8,4 +8,4 @@
   one stood open nineteen days after RFC-0013 became ADR-0036, until a memory review read it. The narrative:
   the logs 2026-11-17-111036 to 2026-11-18-090849, and this file's history holds the plan as it was settled.
   → serves: vision-mercury-nodejs
-  <!-- id: bp-agent-tools-nodejs | created: 2026-11-17 | last_used: 2026-12-07 | uses: 5 | tier: active | origin: 2026-11-17-111036 -->
+  <!-- id: bp-agent-tools-nodejs | created: 2026-11-17 | last_used: 2026-12-07 | uses: 5 | tier: archive-candidate | origin: 2026-11-17-111036 -->

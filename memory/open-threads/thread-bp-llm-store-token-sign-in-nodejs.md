@@ -35,4 +35,4 @@
     connection is tested over that client and a socket.
   → proposal: RFC-0020 (mercury-composable)
   → serves: vision-mercury-nodejs
-  <!-- id: bp-llm-store-token-sign-in-nodejs | created: 2026-12-16 | last_used: 2026-12-16 | uses: 1 | tier: working | origin: 2026-12-16-011500 -->
+  <!-- id: bp-llm-store-token-sign-in-nodejs | created: 2026-12-16 | last_used: 2026-12-18 | uses: 2 | tier: working | origin: 2026-12-16-011500 -->

@@ -52,7 +52,7 @@
    client was offline, as before: no command is queued). `test/llm-store-topology.test.mjs` pins the choice of
    the client, its settings, the seeds, the sign-in on a cluster, the node that keeps being tried, the sweep
    over the primaries and the rule, with stand-ins for the server; five of its tests fail with the refusal not
-   read. Run with version 6.3.1 of the `redis` package; versions 4 and 5 were not run.
+   read. Run with version 6.3.1 of the `redis` package and, after its update (Changed 2), with 6.4.0.
    **Upgrade note - READ:** with the default `cluster.detect: auto` the store sends one `INFO cluster` at its
    first command. A Redis ACL user that may not run `INFO` gets one WARN line and the client for one server, as
    before; set `llm.transcript.redis.cluster.detect: off` to ask nothing. An installation whose `host` names a
@@ -69,6 +69,22 @@
    `extensions/llm-helper/README.md` - takes its password from `POSTGRES_PASSWORD`, as
    `extensions/llm-helper/dev/postgres-up.sh` does. The tests assert what they asserted, and the shared
    vector file `test/vectors/mask-url-vectors.json` is unchanged.
+
+2. **The `redis` package is at 6.4.0, and the transcript store was run again with it (the maintainer,
+   2026-12-18).** `package.json` asks for `^6.4.0`, where it asked for `^6.3.1`, and the helper's README says
+   which version the helper is developed and run with: 6. Versions 4 and 5 of the package were never run with
+   the store's cluster client. Run again with 6.4.0 on Redis 7.4.12 in containers, a cluster of three masters
+   with a replica each and a primary with a replica behind a relay: the store's operations on the pair, on a
+   cluster node and from two seeds (322 steps each, none failed, where the client for one server forced onto
+   a cluster master failed 177, 217 and 249 in three runs); the loop contract's 64 cases on the pair and on a
+   cluster node; a role swap with the connection left open (44 of 44 writes accepted, where the helper before
+   the cluster change had 36 of 36 refused with the same client); connections dropped at a failover (one write
+   failed while the client was offline, as before); a manual failover of a cluster shard (no failed write); a
+   cluster master stopped (nine writes to its shard failed in the 5.3 seconds until its replica was promoted,
+   and every conversation continued). `npm test` passes with it, and `npm audit` reports nothing. No behaviour
+   change.
+   **Upgrade note - READ:** an application that installed version 4 or 5 of the `redis` package beside the
+   helper moves to 6 (`npm install redis@6`), the version the helper is run with.
 
 ## 4.12.33 (2026-12-10)
 

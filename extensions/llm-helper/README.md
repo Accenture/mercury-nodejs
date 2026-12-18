@@ -373,7 +373,7 @@ or whose connection keys are wrong.
 | `llm.transcript.store` | For |
 |---|---|
 | `memory` | One process: development and tests. A turn that reaches another replica answers 404. |
-| `redis` | Any number of replicas. The `redis` package is the client (`npm install redis`). |
+| `redis` | Any number of replicas. The `redis` package is the client (`npm install redis`); the helper is developed and run with version 6. |
 
 Redis keeps one hash per conversation under `transcript:{conversation}`, holding the turn count and the record. A
 Lua script makes the compare-and-set atomic on that one key. A deployment may share one Redis with the graph's

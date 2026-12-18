@@ -865,20 +865,74 @@ end
 return 1
 `;
 
+// a connection that a read-only replica refused right after it was opened is kept: its endpoint
+// has not moved yet, and one reconnect in this time is enough until it has
+export const READ_ONLY_HOLD_MS = 1000;
+// how often a node of a cluster that cannot be reached is tried again, and the topology read again
+const NODE_RETRY_MS = 1000;
+
+/** True when a read-only replica refused a write: the primary has moved in a failover and this
+ * connection is still open on the server that was the primary. A plain write is refused with
+ * READONLY, and so is a script from Redis 7 on; an older server refuses a script at its first
+ * write and wraps the refusal in the script's error (ERR Error running script ... -READONLY ...).
+ * Either way the server wrote nothing. */
+export function refusedReadOnly(error) {
+  const text = String(error?.message ?? '');
+  return text.startsWith('READONLY') || text.includes('-READONLY ');
+}
+
 /** A hash per conversation under transcript:{conversation}: the turn count, the record and the
  * audited mark. The client (the redis package) connects on the first command, and again after it
- * gave up reconnecting; a client that needs no connect (a test double) is used as given. */
+ * gave up reconnecting; a client that needs no connect (a test double) is used as given.
+ *
+ * The client is the package's for a regular Redis or its cluster client, and every operation is
+ * one command or one script on one key, so on a Redis Cluster each goes to the node of its key.
+ * With `topology` the first command asks the server which of the two it is
+ * (llm.transcript.redis.cluster.detect: auto) and the client is the one for it from then on. */
 export class RedisStore {
   name = STORE_REDIS;
 
   #opening;
 
-  constructor(client, { timeoutMs = 5000 } = {}) {
+  #topology;
+
+  #asking;
+
+  #resetAt = -READ_ONLY_HOLD_MS; // when a READONLY refusal last made the client connect again
+
+  #log;
+
+  #now;
+
+  constructor(client, { timeoutMs = 5000, topology, log = defaultLog, now = () => performance.now() } = {}) {
     this.client = client;
     this.timeoutMs = timeoutMs;
+    this.#topology = topology;
+    this.#log = log;
+    this.#now = now;
   }
 
+  /** The client for the server's topology, connected. A server that cannot be asked is asked
+   * again by the next command: the question's failure is the command's. */
   async ready() {
+    await this.#connected();
+    if (this.#topology === undefined) {
+      return;
+    }
+    if (this.#asking === undefined) {
+      const asking = (async () => {
+        const client = await this.#topology(this.client);
+        this.#topology = undefined;
+        this.client = client;
+      })().finally(() => { this.#asking = undefined; });
+      asking.catch(() => {}); // every waiting command sees the failure
+      this.#asking = asking;
+    }
+    await this.#asking;
+    await this.#connected();
+  }
+
+  async #connected() {
     if (this.client.isOpen !== false) {
       return;
     }
@@ -898,6 +952,47 @@ export class RedisStore {
     }
   }
 
+  /** One write, sent once more when a read-only replica refused it. A regular Redis with
+   * replicas fails over by promoting a replica, and the address this store connects to then
+   * leads to it. Where the old primary stays up and a connection to it stays open, every write
+   * on it is refused and nothing drops, so the client would never connect again. The refusal
+   * closes the client's connection, and the write is sent once more on a new one: the server
+   * refused it before running it, so it is not applied twice. A cluster client follows the
+   * failover of a shard by the cluster's own redirects. */
+  async #write(command) {
+    await this.ready();
+    try {
+      return await command(this.client);
+    } catch (error) {
+      if (!refusedReadOnly(error) || !(await this.#followThePrimary())) {
+        throw error;
+      }
+    }
+    await this.ready();
+    return command(this.client);
+  }
+
+  async #followThePrimary() {
+    const client = this.client;
+    if (typeof client.nodeClient === 'function') { // the cluster client keeps its own nodes
+      return false;
+    }
+    const close = client.destroy ?? client.disconnect; // version 4 of the package has disconnect()
+    const now = this.#now();
+    if (typeof close !== 'function' || now - this.#resetAt < READ_ONLY_HOLD_MS) {
+      return false;
+    }
+    this.#resetAt = now;
+    this.#log.warn('transcript store refused a write as a read-only replica - its primary has moved; '
+      + 'connecting again');
+    try {
+      await close.call(client);
+    } catch {
+      // closed already is closed
+    }
+    return true;
+  }
+
   /** One round trip that shows the store answers, through the client a turn uses and so with its
    * sign-in; a store that does not answer throws. The health check's work. */
   async ping() {
@@ -912,11 +1007,10 @@ export class RedisStore {
   }
 
   async save(conversation, expectedTurn, record, ttlS) {
-    await this.ready();
-    const written = await this.client.eval(REDIS_SAVE, {
+    const written = await this.#write((client) => client.eval(REDIS_SAVE, {
       keys: [TRANSCRIPT_PREFIX + conversation],
       arguments: [String(expectedTurn), String(record.turn), recordJson(record), String(ttlS)]
-    });
+    }));
     return Number(written) === 1;
   }
 
@@ -927,34 +1021,36 @@ export class RedisStore {
   }
 
   async markAudited(conversation, turn) {
-    await this.ready();
-    await this.client.eval(REDIS_MARK_AUDITED, { keys: [TRANSCRIPT_PREFIX + conversation], arguments: [String(turn)] });
+    await this.#write((client) => client.eval(REDIS_MARK_AUDITED,
+      { keys: [TRANSCRIPT_PREFIX + conversation], arguments: [String(turn)] }));
   }
 
   async release(conversation, retentionS) {
-    await this.ready();
     const key = TRANSCRIPT_PREFIX + conversation;
-    if (retentionS === 0) {
-      await this.client.del(key);
-    } else {
-      await this.client.expire(key, retentionS);
-    }
+    await this.#write((client) => (retentionS === 0 ? client.del(key) : client.expire(key, retentionS)));
   }
 
   /** Two hash fields per live record and no database query; the sweep's lock and anything else
-   * under the prefix that is not a conversation key are skipped. */
+   * under the prefix that is not a conversation key are skipped. On a Redis Cluster the scan goes
+   * through every primary. */
   async unaudited() {
     await this.ready();
     const lagging = [];
-    for await (const page of this.client.scanIterator({ MATCH: `${TRANSCRIPT_PREFIX}*`, COUNT: 100 })) {
-      for (const key of Array.isArray(page) ? page : [page]) { // the client yields pages since v5
-        const conversation = String(key).slice(TRANSCRIPT_PREFIX.length);
-        if (!CONVERSATION_ID.test(conversation)) {
-          continue;
-        }
-        const [turn, audited] = await this.client.hmGet(key, ['turn', 'audited']); // NOSONAR - sequential: a paced scan
-        if (turn !== null && turn !== undefined && Number(audited ?? 0) < Number(turn)) {
-          lagging.push(conversation);
+    const client = this.client;
+    const scanned = typeof client.nodeClient === 'function'
+      ? await Promise.all(client.masters.map((master) => client.nodeClient(master)))
+      : [client];
+    for (const node of scanned) {
+      for await (const page of node.scanIterator({ MATCH: `${TRANSCRIPT_PREFIX}*`, COUNT: 100 })) { // NOSONAR - sequential: a paced scan
+        for (const key of Array.isArray(page) ? page : [page]) { // the client yields pages since v5
+          const conversation = String(key).slice(TRANSCRIPT_PREFIX.length);
+          if (!CONVERSATION_ID.test(conversation)) {
+            continue;
+          }
+          const [turn, audited] = await client.hmGet(key, ['turn', 'audited']); // NOSONAR - sequential: a paced scan
+          if (turn !== null && turn !== undefined && Number(audited ?? 0) < Number(turn)) {
+            lagging.push(conversation);
+          }
         }
       }
     }
@@ -963,15 +1059,39 @@ export class RedisStore {
 
   /** SET NX PX: one sweep per interval across the replicas; the lock expires with the interval. */
   async sweepLock(intervalMs) {
-    await this.ready();
-    const claimed = await this.client.set(AUDIT_SWEEP_LOCK, randomUUID(), { NX: true, PX: Math.max(1, intervalMs) });
+    const claimed = await this.#write((client) => client.set(AUDIT_SWEEP_LOCK, randomUUID(),
+      { NX: true, PX: Math.max(1, intervalMs) }));
     return claimed === 'OK';
   }
 }
 
+/** The seeds of a Redis Cluster, host:port,host:port - a seed without a port takes the store's,
+ * as in the engines. Unset or empty, the store's own host and port are the one seed. */
+function redisClusterSeeds(name, value, port) {
+  const seeds = [];
+  for (const part of String(value ?? '').split(',').map((item) => item.trim()).filter(Boolean)) {
+    const colon = part.lastIndexOf(':');
+    if (colon < 0) {
+      seeds.push({ host: part, port });
+      continue;
+    }
+    const seedPort = part.slice(colon + 1);
+    if (colon === 0 || !/^\d{1,5}$/.test(seedPort) || Number(seedPort) < 1 || Number(seedPort) > MAX_PORT) {
+      throw new AppException(500, `${name} must be host:port,host:port`);
+    }
+    seeds.push({ host: part.slice(0, colon), port: Number(seedPort) });
+  }
+  return seeds;
+}
+
 /** The Redis client from the llm.transcript.redis.* keys - the engines' redis.* connection set
- * under this store's own prefix. A command waits at most timeout.ms, and none is queued while
- * the client is offline, so a store that is gone answers at once. */
+ * under this store's own prefix, its three cluster keys included. A command waits at most
+ * timeout.ms, and none is queued while the client is offline, so a store that is gone answers at
+ * once.
+ *
+ * The store runs on a regular Redis - one primary, with or without replicas - and on a Redis
+ * Cluster. With cluster.detect: auto, the default, the first command asks the server which one
+ * it is; any other value leaves the choice to cluster.mode, as in the engines. */
 export async function redisStore(prop, {
   importer = (name) => import(name), log = defaultLog, major = redisMajor, retryMs = SIGN_IN_RETRY_MS, ...signInOptions
 } = {}) {
@@ -989,47 +1109,113 @@ export async function redisStore(prop, {
   const host = String(prop(`${prefix}host`, '127.0.0.1'));
   const port = wholeNumber(`${prefix}port`, prop(`${prefix}port`, '6379'), 1, MAX_PORT);
   const tls = switchOf(prop, `${prefix}ssl`, false);
+  const database = wholeNumber(`${prefix}database`, prop(`${prefix}database`, '0'), 0);
+  const detect = String(prop(`${prefix}cluster.detect`, 'auto') || 'auto').trim().toLowerCase() === 'auto';
+  const clusterMode = switchOf(prop, `${prefix}cluster.mode`, false);
+  const seeds = redisClusterSeeds(`${prefix}cluster.nodes`, prop(`${prefix}cluster.nodes`), port);
   // how it signs in: the password setting, or a token at each connection - the client asks its
   // credentials provider every time it connects
   const signIn = await storeToken(prop, { kind: STORE_REDIS, prefix, host, port, ssl: tls }, { importer, ...signInOptions });
   if (signIn !== undefined && major() < 5) {
     throw new AppException(503, `${prefix}auth with a token needs redis 5 or later`);
   }
+  const isErrorReply = errorReply(redis);
   // a dropped connection is retried three times; then the next turn connects afresh
   const dropped = (retries, cause) => (retries >= 3 ? cause : 100 * (retries + 1));
-  const refusals = signIn === undefined ? undefined
-    : signInRetry(dropped, signIn.token, errorReply(redis), log, retryMs);
-  const client = redis.createClient({
-    socket: { host, port, tls, connectTimeout: timeoutMs, reconnectStrategy: refusals?.strategy ?? dropped },
-    ...(signIn === undefined ? {
-      username: prop(`${prefix}username`) || undefined,
-      password: prop(`${prefix}password`) || undefined
-    } : {
-      credentialsProvider: {
-        type: 'async-credentials-provider',
-        credentials: async () => ({ username: signIn.user, password: await signIn.token.get() })
-      }
-    }),
-    database: wholeNumber(`${prefix}database`, prop(`${prefix}database`, '0'), 0),
-    commandOptions: { timeout: timeoutMs },
-    disableOfflineQueue: true
-  });
+  // a node of a cluster that cannot be reached keeps being tried: the cluster client reads the
+  // topology again while one of its nodes is reconnecting, and ends the client of a node that
+  // has left it
+  const droppedNode = (retries) => Math.min(100 * (retries + 1), NODE_RETRY_MS);
+  // with a token, a sign-in that the server refuses is tried once more (signInRetry)
+  const retryOver = (lost) => (signIn === undefined ? { strategy: lost, signedIn: () => {} }
+    : signInRetry(lost, signIn.token, isErrorReply, log, retryMs));
+  const signInOptionsOf = signIn === undefined ? {
+    username: prop(`${prefix}username`) || undefined,
+    password: prop(`${prefix}password`) || undefined
+  } : {
+    credentialsProvider: {
+      type: 'async-credentials-provider',
+      credentials: async () => ({ username: signIn.user, password: await signIn.token.get() })
+    }
+  };
   // the client reports a lost connection as an event; without a listener Node would stop. An
   // offline client reports every attempt to connect, four for one command, and a health check
   // asks every few seconds: the log has a kind of error once, and again after the client was ready
-  const told = new Set();
-  client.on('error', (error) => {
-    const line = `transcript store - ${error.name}: ${error.message}`;
-    if (told.has(line)) return;
-    if (told.size >= TOLD_KINDS) told.delete(told.values().next().value);
-    told.add(line);
-    log.warn(line);
-  });
-  client.on('ready', () => {
-    told.clear();
-    refusals?.signedIn();
-  });
-  return new RedisStore(client, { timeoutMs });
+  const listen = (client, readyEvent, retry) => {
+    const told = new Set();
+    client.on('error', (error) => {
+      const line = `transcript store - ${error.name}: ${error.message}`;
+      if (told.has(line)) return;
+      if (told.size >= TOLD_KINDS) told.delete(told.values().next().value);
+      told.add(line);
+      log.warn(line);
+    });
+    client.on(readyEvent, () => {
+      told.clear();
+      retry.signedIn();
+    });
+    return client;
+  };
+  const regular = () => {
+    const retry = retryOver(dropped);
+    return listen(redis.createClient({
+      socket: { host, port, tls, connectTimeout: timeoutMs, reconnectStrategy: retry.strategy },
+      ...signInOptionsOf,
+      database,
+      commandOptions: { timeout: timeoutMs },
+      disableOfflineQueue: true
+    }), 'ready', retry);
+  };
+  // a cluster is database 0: the database key is a regular Redis's. The seeds only find the
+  // cluster; every node's connection is made from the defaults. While a node cannot be reached
+  // the topology is read again every NODE_RETRY_MS, so a shard whose master is gone is found
+  // at its promoted replica
+  const cluster = () => {
+    const retry = retryOver(droppedNode);
+    return listen(redis.createCluster({
+      rootNodes: (seeds.length > 0 ? seeds : [{ host, port }])
+        .map((seed) => ({ socket: { host: seed.host, port: seed.port, tls, connectTimeout: timeoutMs } })),
+      defaults: {
+        socket: { tls, connectTimeout: timeoutMs, reconnectStrategy: retry.strategy },
+        ...signInOptionsOf,
+        commandOptions: { timeout: timeoutMs },
+        disableOfflineQueue: true
+      },
+      topologyRefreshOnReconnectionAttemptStrategy: NODE_RETRY_MS
+    }), 'node-ready', retry);
+  };
+  if (!detect) {
+    return new RedisStore(clusterMode ? cluster() : regular(), { timeoutMs, log });
+  }
+  // Ask the server which one it is, through the regular client: INFO cluster. An answer that
+  // does not say - INFO is not permitted to this user - leaves it to cluster.mode. A server that
+  // cannot be reached is not an answer: the failure is the command's, and the next command asks
+  // again
+  const topology = async (client) => {
+    let isCluster;
+    try {
+      isCluster = /^cluster_enabled:1\s*$/m.test(String(await client.info('cluster')));
+    } catch (error) {
+      if (!isErrorReply(error)) {
+        throw error;
+      }
+      log.warn(`transcript store did not say whether it is a Redis Cluster - ${typeOf(error)}; `
+        + `${prefix}cluster.mode decides: ${clusterMode}`);
+      isCluster = clusterMode;
+    }
+    if (!isCluster) {
+      return client;
+    }
+    const close = client.destroy ?? client.disconnect; // version 4 of the package has disconnect()
+    try {
+      await close.call(client);
+    } catch {
+      // closed already is closed
+    }
+    log.info('transcript store is a Redis Cluster');
+    return cluster();
+  };
+  return new RedisStore(regular(), { timeoutMs, topology, log });
 }
 
 /** The transcript store, built on first use: llm.transcript.store names it. */

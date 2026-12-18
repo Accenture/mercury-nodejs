@@ -267,23 +267,29 @@ for (const c of LOOP_CASES_ON_REDIS) {
 
 for (const c of LOOP_CASES_ON_REDIS) {
   // the same turns on a real server: the script Redis runs. Only the keys of the vectors' own
-  // conversations are touched
+  // conversations are touched. The server may be a regular Redis or a node of a Redis Cluster: it
+  // is asked which, as the store asks it
   test(`loop contract on a live redis: ${c.name}`, { skip: !LIVE_REDIS && 'set LLM_TRANSCRIPT_REDIS_URL' },
     async () => {
-      const { createClient } = await import('redis');
-      const client = createClient({ url: LIVE_REDIS });
+      const { createClient, createCluster } = await import('redis');
+      let client = createClient({ url: LIVE_REDIS });
       await client.connect();
+      if (/^cluster_enabled:1\s*$/m.test(await client.info('cluster'))) {
+        await client.close();
+        client = createCluster({ rootNodes: [{ url: LIVE_REDIS }] });
+        await client.connect();
+      }
       const named = c.steps.map((step) => (isObject(step.body) ? step.body.conversation : undefined));
       const keys = [...new Set([...c.conversation_ids, ...named].filter(Boolean))]
         .map((id) => TRANSCRIPT_PREFIX + id);
       try {
-        if (keys.length) {
-          await client.del(keys);
+        for (const key of keys) { // one key a command: on a cluster two keys may live on two nodes
+          await client.del(key);
         }
         await runLoopCase(c, 'redis', client);
       } finally {
-        if (keys.length) {
-          await client.del(keys);
+        for (const key of keys) {
+          await client.del(key);
         }
         await client.close();
       }

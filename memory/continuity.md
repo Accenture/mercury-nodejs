@@ -64,7 +64,7 @@
   transcript store), and so are `neo4j-driver` >=6, `mammoth` and `pdfjs-dist` (the agent tools' knowledge-graph tools and
   `file.extract`, 2026-11-17), and `jose` >=6 (the ask-person reply page's and the agent-question app's `oauth2` mode,
   2026-11-19); the published package stays free of any database client and document library.
-  <!-- id: stack-deps-msgpack-yaml | created: 2026-08-22 | last_used: 2026-11-30 | uses: 7 | tier: archive-candidate | origin: 2026-08-22-171916 -->
+  <!-- id: stack-deps-msgpack-yaml | created: 2026-08-22 | last_used: 2026-12-16 | uses: 8 | tier: active | origin: 2026-08-22-171916 -->
 ## Architectural Invariants
 
 > Hard constraints that must never change. These never decay (treated as `core`).
@@ -144,7 +144,7 @@
   2026-11-03 on branch `feat/llm-chat-loop-contract` (`268dc7b`, PR #115): the same contract and messages, a `MemoryStore` and a
   `RedisStore` on the `redis` package with the Python twin's Lua script (a record one pack writes the other reads), the
   shared 66 cases green on memory, a Redis fake and a live Redis.
-  <!-- id: llm-helper-app | created: 2026-10-01 | last_used: 2026-12-10 | uses: 10 | tier: active | origin: 2026-10-02-001255 -->
+  <!-- id: llm-helper-app | created: 2026-10-01 | last_used: 2026-12-18 | uses: 12 | tier: active | origin: 2026-10-02-001255 -->
 
 - **A traced call into the pack leaves the records a Java or Rust callee leaves, so a span lineage is continuous from an
   engine into the pack (2026-11-14, the twin of mercury-python #53; Eric's criterion: for OpenTelemetry to be certified,
@@ -207,7 +207,7 @@
   full run and a resume of a Python-started conversation, the same rows from the same record; #129 added a server-side
   `statement_timeout` beside the client's `query_timeout`, because a paused database stalls a pooled statement where a
   stopped one fails it.
-  <!-- id: transcript-audit-store-nodejs | created: 2026-11-17 | last_used: 2026-12-10 | uses: 9 | tier: active | origin: 2026-11-17-082942 -->
+  <!-- id: transcript-audit-store-nodejs | created: 2026-11-17 | last_used: 2026-12-18 | uses: 11 | tier: active | origin: 2026-11-17-082942 -->
 
 - **Ask a person, the main flow, is the Node twin of the Python pack's (RFC-0014 step 4; built here 2026-11-19 in lockstep
   with mercury-python #68).** `extensions/ask-person/ask-person.mjs` serves `person.ask`: the graph's hold path calls it before
@@ -241,7 +241,7 @@
   **2026-12-07 (the maintainer's ruling):** an entry of `ask.graphs` takes `headers` for an access token, and a
   user id and a password in `ask.reply.url` or in an entry stop the start ([[log-lines-by-the-engines-rules]]);
   the vector file is version 6.
-  <!-- id: ask-person-main-flow-node | created: 2026-11-19 | last_used: 2026-12-07 | uses: 8 | tier: active | origin: 2026-11-19-074617 -->
+  <!-- id: ask-person-main-flow-node | created: 2026-11-19 | last_used: 2026-12-07 | uses: 8 | tier: archive-candidate | origin: 2026-11-19-074617 -->
 - **The agent-question app is the Node twin of the Python pack's first channel of RFC-0014 (step 4; built here 2026-11-19 in
   lockstep with mercury-python #70).** `extensions/agent-question/agent-question.mjs`, a standalone application on the package:
   `agent.question.inbox` upserts a wait on `(graph_id, correlation_id, turn)` and appends an advice, in memory or PostgreSQL
@@ -402,12 +402,37 @@
   refusal names its repair; a change to the statements, the messages or the rows is made in both packs the same day.
   <!-- id: graph-ingest-label-and-constraint | created: 2026-11-27 | last_used: 2026-11-27 | uses: 1 | tier: archive-candidate | origin: 2026-11-27-205900 -->
 
+- **The LLM helper's transcript store runs on a regular Redis with replicas and on a Redis Cluster, and follows a
+  failover of either (the maintainer's rule for the family, 2026-12-18: "all redis client in the mercury repos
+  (Java, Rust, Python and Node) should support both regular Redis with replicas for failover and Redis cluster for
+  sharding").** The store is this pack's one Redis client. It takes the engines' three cluster keys under its
+  prefix, the Python pack's names and messages: `cluster.detect: auto` asks the server at the first command
+  (`INFO cluster`) and uses the `redis` package's cluster client for a cluster; any other value leaves the choice
+  to `cluster.mode`; `cluster.nodes` names the seeds. A write that a read-only replica refuses - a role swap under
+  an open connection - closes the client's connection and is sent once more, at most once a second. **How to
+  apply:** every operation of the store stays one command or one script on one key, and never a command over two
+  keys; a new write goes through `#write`, a read does not; the refusal has two forms for a script, `READONLY`
+  from Redis 7 on and `-READONLY` inside `ERR Error running script` on an older server; a setting that is wrong
+  still stops the start, so the client for one server is built at start and the question is asked at the first
+  command; what every node's client needs - the sign-in, its one retry, the timeouts - goes into the cluster
+  client's `defaults`; a cluster node's client never gives up and the topology is read again while it is tried,
+  since a node's client that closed for good left a stopped master's shard unreachable after its replica was
+  promoted; a scan over the keyspace runs on every primary; a change to the store's client is run on a cluster and
+  on a primary with a replica in containers, with the client for one server forced onto a cluster node as the
+  control, and across a failover in four forms - connections dropped, a role swap with the connection left open,
+  a manual failover of a cluster shard, a cluster master stopped - and is made in both packs the same day. The
+  engines' facts are `redis-clients-regular-and-cluster` (mercury-composable) and
+  `redis-clients-regular-and-cluster-rust` (mercury), the Python pack's is `redis-store-both-topologies-python`;
+  the rollout's thread is in mercury-composable's memory. Relates [[llm-helper-app]],
+  [[transcript-audit-store-nodejs]].
+  <!-- id: redis-store-both-topologies-nodejs | created: 2026-12-18 | last_used: 2026-12-18 | uses: 1 | tier: working | origin: 2026-12-18-205141 -->
+
 ## Conventions
 
 - Engine-mirrored configuration/logging/trace conventions (see the invariant above and
   `instructions.md`); GitHub flow with tests + a CHANGELOG entry per change
   (CONTRIBUTING.md).
-  <!-- id: conv-github-flow-changelog | created: 2026-08-22 | last_used: 2026-12-11 | uses: 17 | tier: active | origin: 2026-08-22-171916 -->
+  <!-- id: conv-github-flow-changelog | created: 2026-08-22 | last_used: 2026-12-18 | uses: 20 | tier: active | origin: 2026-08-22-171916 -->
 - **Each example app lives in a folder of its own, with a README and its own `resources/` (Eric, 2026-10-01; PR #106).**
   `examples/demo-app/` (the minimal polyglot app: `hello.node`, `hello.declarative`, `hello.chain`, `hello.tokens`, the private
   `demo.suffix.helper` and `demo.health`) and `examples/llm-helper/`; run one as
@@ -474,7 +499,7 @@
   #152; the nine of `src/actuator.ts`, `src/bus.ts`, the MCP binding and the demo app, and one more in
   `src/otel/export.ts`, since #153. No marker in the sources is without a reason. The Python pack holds the twin
   of this rule.
-  <!-- id: conv-kept-finding-says-why-and-rescan | created: 2026-11-30 | last_used: 2026-12-06 | uses: 4 | tier: archive-candidate | origin: 2026-11-30-025548 -->
+  <!-- id: conv-kept-finding-says-why-and-rescan | created: 2026-11-30 | last_used: 2026-12-16 | uses: 5 | tier: active | origin: 2026-11-30-025548 -->
 
 - **A value is read by one rule in both packs and a wrong one is refused by name; a text someone else controls never
   decides how long a tool runs (the loose-ends round, 2026-11-30; PR #153, merge `6c4c5a6`; the Python twin is
@@ -511,7 +536,7 @@
   version, compiles the expression. The case is now 40,000 lookaheads, more registers than the runtime has.
   Before trusting a case that is a size, run it with the worker's `resourceLimits.stackSizeMb` at 1 and at 64:
   an outcome that changes is the platform's, not the pack's. A clean local run is one platform.
-  <!-- id: conv-one-rule-and-a-bound | created: 2026-11-30 | last_used: 2026-12-10 | uses: 4 | tier: active | origin: 2026-11-30-083717 -->
+  <!-- id: conv-one-rule-and-a-bound | created: 2026-11-30 | last_used: 2026-12-16 | uses: 5 | tier: active | origin: 2026-11-30-083717 -->
 
 - **Every YAML file is read by YAML 1.2.2 - the core schema - and written to it (the maintainer's rulings of
   2026-11-29; PR #153, merge `6c4c5a6`; the engine's fact is mercury-composable's `conv-yaml-1-2-2`).** The
@@ -536,7 +561,7 @@
   [[conv-one-rule-and-a-bound]]; *Write YAML 1.2.2, and none of the additional syntax of YAML 1.1* in the
   configuration reference is the page to point to. "The Java engine does it" binds this pack where a guide or a
   shipped file states the behaviour, never where it is the leniency of the engine's library.
-  <!-- id: conv-yaml-1-2-2-nodejs | created: 2026-11-30 | last_used: 2026-12-07 | uses: 3 | tier: active | origin: 2026-11-30-083717 -->
+  <!-- id: conv-yaml-1-2-2-nodejs | created: 2026-11-30 | last_used: 2026-12-07 | uses: 3 | tier: archive-candidate | origin: 2026-11-30-083717 -->
 
 - **The pack writes its own log lines by the engines' rules for credentials and personal data, and the masks are
   a best effort (RFC-0019 in mercury-composable, work package 8; the maintainer: "please proceed with WP8 for the
@@ -571,7 +596,7 @@
   and where the peer may need a credential it gets a `headers` map that no line and no health answer writes;
   a rule for such a setting is the same text in both packs, and a request it shapes is a case of the shared
   vector file; a value that goes into a line through a template is a text, or is made one on purpose.
-  <!-- id: log-lines-by-the-engines-rules | created: 2026-12-06 | last_used: 2026-12-10 | uses: 4 | tier: active | origin: 2026-12-06-161509 -->
+  <!-- id: log-lines-by-the-engines-rules | created: 2026-12-06 | last_used: 2026-12-16 | uses: 6 | tier: active | origin: 2026-12-06-161509 -->
 
 ## Open Threads
 

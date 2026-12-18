@@ -421,7 +421,7 @@
   on a primary with a replica in containers, with the client for one server forced onto a cluster node as the
   control, and across a failover in four forms - connections dropped, a role swap with the connection left open,
   a manual failover of a cluster shard, a cluster master stopped - and is made in both packs the same day; the
-  `redis` package is at `^6.4.0` since 2026-12-18 and version 6 is the one the helper is developed and run
+  `redis` package is at `^6.4.0` since 2026-12-18 (#174, merge `06502fe`) and version 6 is the one the helper is developed and run
   with, after versions 4 and 5 had not been run with the cluster client (the maintainer: update the
   dependencies and run the drives again). The
   engines' facts are `redis-clients-regular-and-cluster` (mercury-composable) and

@@ -7,4 +7,4 @@
   published only after the registry shows the version, and a read that finds none is told to the maintainer.
   - origin: 2026-12-11-042508
   → serves: vision-mercury-nodejs
-  <!-- id: release-4-12-33 | created: 2026-12-11 | last_used: 2026-12-11 | uses: 1 | tier: active | origin: 2026-12-11-042508 -->
+  <!-- id: release-4-12-33 | created: 2026-12-11 | last_used: 2026-12-11 | uses: 1 | tier: archive-candidate | origin: 2026-12-11-042508 -->

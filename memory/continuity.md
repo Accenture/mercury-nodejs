@@ -61,14 +61,17 @@
   2026-11-17, Node 20 being end of life, commit `3c9bc20`; CI runs on the current LTS, Node 26), compiled to `dist/` (ESM);
   npm package `mercury-composable` v4.12.31 (2026-12-01; the first publication v4.12.1 was 2026-09-01; the Java release
   number it caught up to; the build copies default-log-context.yaml into dist/src); scripts: `build`, `test`, `prepack`
-  <!-- id: stack-typescript-esm-node22 | created: 2026-11-25 | last_used: 2026-12-11 | uses: 6 | tier: active | origin: 2026-11-25-042047 | supersedes: stack-typescript-esm -->
+  <!-- id: stack-typescript-esm-node22 | created: 2026-11-25 | last_used: 2026-12-11 | uses: 6 | tier: archive-candidate | origin: 2026-11-25-042047 | supersedes: stack-typescript-esm -->
 - Runtime deps: `@msgpack/msgpack` (envelope codec), `yaml` (config) — deliberately minimal; dev dependency
   `@anthropic-ai/sdk` (the LLM helper app's SDK and the tests' error classes; the published package stays free of any
   LLM SDK — 2026-10-01, PR #106) `pg` >=8 is a dev dependency since 2026-11-17 (the transcript audit store, like `redis` for the
   transcript store), and so are `neo4j-driver` >=6, `mammoth` and `pdfjs-dist` (the agent tools' knowledge-graph tools and
   `file.extract`, 2026-11-17), and `jose` >=6 (the ask-person reply page's and the agent-question app's `oauth2` mode,
   2026-11-19); the published package stays free of any database client and document library.
-  <!-- id: stack-deps-msgpack-yaml | created: 2026-08-22 | last_used: 2026-12-16 | uses: 8 | tier: active | origin: 2026-08-22-171916 -->
+  `@platformatic/kafka` >=2.24 is a dev dependency since 2026-12-24 (the Kafka extension's client, written in
+  JavaScript: no native library and no install script; it needs Node 22.22 or later, where the package's floor is
+  22) ([[minimalist-kafka-extension-nodejs]]).
+  <!-- id: stack-deps-msgpack-yaml | created: 2026-08-22 | last_used: 2026-12-24 | uses: 9 | tier: active | origin: 2026-08-22-171916 -->
 ## Architectural Invariants
 
 > Hard constraints that must never change. These never decay (treated as `core`).
@@ -315,12 +318,71 @@
   the same minute). Relates [[llm-helper-app]], [[transcript-audit-store-nodejs]].
   <!-- id: redis-store-both-topologies-nodejs | created: 2026-12-18 | last_used: 2026-12-18 | uses: 2 | tier: active | origin: 2026-12-18-205141 -->
 
+- **Minimalist Kafka: an application on the pack subscribes and publishes as an engine application does, by an
+  opt-in extension on a Kafka client written in JavaScript - the twin of the Python pack's (2026-12-24; RFC-0022
+  in mercury-composable, section 11 of its design spec; built on the maintainer's word "Start the Node.js twin"
+  and rebuilt the same day on his choice, "Pure JavaScript client"; mercury-nodejs #176, merge `abad3b6`, MERGED
+  2026-12-24).**
+  `extensions/minimalist-kafka/minimalist-kafka.mjs` is a library an application copies and imports. Inbound:
+  `yaml.kafka.flow.adapter` names a `kafka-flow-adapter.yaml` in the engines' grammar; a pack runs no flows, so a
+  binding names its function through a rule's `task://<route>` target; the function's body is the engines'
+  dataset `header`, `metadata`, `body`; the offset is committed after the function returns (at least once); a
+  failure is retried and then written to the `dlq-topic`, and without one the record is dropped with a
+  `DATA LOSS` line. Outbound: `simple.kafka.notification`, answered on the broker's acknowledgement. Health:
+  `kafka.health`. The pure half is held by `test/vectors/minimalist-kafka-vectors.json`, the Python pack's file
+  byte for byte, which that pack's `scripts/generate-minimalist-kafka-vectors.py` writes; both packs' tests pin
+  its digest, and its 206 cases passed here on the first run and again after the client was changed.
+  **Why this client:** the first build was on the Node.js package of the librdkafka family, the client family of
+  the Rust engine and of the Python pack. Its installer unpacks a native library with an archive library for
+  which `npm audit` reports findings, and no fixed version of it works with the installer; the maintainer: "find
+  an alternative for tar". The alternatives were measured in scratch installs ([[minimalist-kafka-nodejs]]) and
+  he chose `@platformatic/kafka`: no native part, no install script, no finding. It is not `kafkajs`, whose last
+  release is of 2023 and which has no consumer protocol of KIP-848.
+  **Why these shapes:** the client's options are its own, and it accepts an option that it does not know, so
+  the extension reads every key of a template by its kind (`TemplateReader`), gives the client the keys of the
+  guide's table, and refuses any other by name. A publish first asks for the topic's partitions, since the
+  idempotent producer does not end a send to a cluster that does not answer or to a topic that is not there:
+  status 503 when the cluster did not answer, 500 when the broker refused; every send has `delivery.timeout.ms`
+  as its deadline, which ends the wait and not the record. The partitioner hands over the hash of a key as it
+  is, since the client takes a partition number modulo the topic's partitions, and a `partition` that the topic
+  does not have is refused for the same reason. The publisher waits for the sends on their way before it closes
+  the client, whose close ends them as failures. A binding has a new consumer each time it joins its group,
+  since a consumer used again after its broker came back without its groups fails without an end; it asks for
+  its topic by one request before it joins, since the join of a topic that is not there fails after three
+  seconds, and asks again every second. The client heartbeats beside the function, so `max.poll.interval.ms` is
+  the group's rebalance timeout and no limit on a function's time. The pauses after a failure begin again at
+  one second only after a membership of more than thirty seconds, so a binding that joins and cannot read does
+  not try every second. The client writes no line: every line is the extension's, with the reason read through
+  the errors that the client wraps (`reasonOf`, `codeOf`). A whole number past 2^53 - 1 in a JSON body is a
+  `BigInt`, in and out.
+  **How to apply:** a change to what the pure half does is first a case in the Python pack's generator, then the
+  file in both packs, then both digest pins; what the shared file does not hold and this pack does in its own
+  way has a test here and a row in the guide's *Differences from the Python pack*; a template key that is to be
+  served is a line in `connectionOptions`, `consumerOptions` or `producerOptions`, a row in the guide's table
+  and a case in the test's table of refusals; an engine key that version 1 does not serve is refused by name,
+  and a key the adapter's grammar does not know is ignored as the engines ignore it; no line writes a value of a
+  record, a header of a record or a value of a template; **a change to how the extension uses the client is run
+  against the client with no broker, with a broker, with a broker that starts after the application, with a
+  broker that goes away and comes back without what it knew, and with a broker that lacks the consumer protocol
+  and has no topics yet** - the stand-in for the client passed every test while a send to a cluster that did
+  not answer never ended, while a consumer that was used again after its broker came back failed without an
+  end, and while the client wrote a record for partition 9 of 3 to partition 0. A fact about the client is
+  measured by a short script against a broker before the code relies on it, and the stand-in is then written to
+  behave as the client did, with a comment that says so. The helper jar of mercury-composable's
+  `kafka-standalone` is the broker; a copy of it with `group.coordinator.rebalance.protocols=classic` is a
+  broker without the consumer protocol, each start of either is a cluster without topics, and neither carries
+  the `snappy` or the `lz4` library. The IDE's analyzer does not resolve the type of the client's stream: the
+  `for await` over it keeps its finding, with the reason on the line. Not run: SASL and TLS against a secured
+  cluster, the `snappy` and `lz4` codecs, a record between an engine and the pack. Open:
+  [[minimalist-kafka-nodejs]].
+  <!-- id: minimalist-kafka-extension-nodejs | created: 2026-12-24 | last_used: 2026-12-24 | uses: 1 | tier: working | origin: 2026-12-24-190321 -->
+
 ## Conventions
 
 - Engine-mirrored configuration/logging/trace conventions (see the invariant above and
   `instructions.md`); GitHub flow with tests + a CHANGELOG entry per change
   (CONTRIBUTING.md).
-  <!-- id: conv-github-flow-changelog | created: 2026-08-22 | last_used: 2026-12-18 | uses: 21 | tier: active | origin: 2026-08-22-171916 -->
+  <!-- id: conv-github-flow-changelog | created: 2026-08-22 | last_used: 2026-12-24 | uses: 22 | tier: active | origin: 2026-08-22-171916 -->
 - **The `resources` folder is resolved next to the application file - the file `mercury-serve` is given, or the script Node ran
   - and the working directory is never searched (Eric's rule, 2026-10-14; PR #113 merge `f4132d4`).** The engines' classpath convention: the
   configuration travels with the application and does not depend on the launch directory. `AppConfig(path, argv, appDir)` resolves
@@ -331,7 +393,7 @@
   unconfigured during the Bedrock drive ([[llm-helper-app]]); pinned by subprocess tests that run from a decoy working directory.
   Lock-step with the Python pack (`__main__.__file__`, mercury-python #45 merge `a3c5a26`). Upgrade: a layout that kept `resources/` in the
   working directory with the app elsewhere passes `--config` or moves the folder.
-  <!-- id: conv-resources-next-to-the-application-file | created: 2026-10-14 | last_used: 2026-12-06 | uses: 5 | tier: archive-candidate | origin: 2026-10-14-015422 -->
+  <!-- id: conv-resources-next-to-the-application-file | created: 2026-10-14 | last_used: 2026-12-24 | uses: 6 | tier: active | origin: 2026-10-14-015422 -->
 
 - **The live interop gate is a release convention (Eric, 2026-11-25; the twin of the Python pack's
   `conv-release-interop-gate`, which closed its Blueprint thread `bp-publish-interop-gate` - this pack's closed at publication
@@ -341,7 +403,7 @@
   loop's pack half driven live through both packs). **How to apply:** a release thread names the live drive and the report
   it left before the publication, and a release with no drive is not cut; the cadence and the supply-chain posture stay
   Eric's (design P5/D6).
-  <!-- id: conv-release-interop-gate | created: 2026-11-25 | last_used: 2026-12-11 | uses: 3 | tier: active | origin: 2026-11-25-002457 -->
+  <!-- id: conv-release-interop-gate | created: 2026-11-25 | last_used: 2026-12-11 | uses: 3 | tier: archive-candidate | origin: 2026-11-25-002457 -->
 
 - **A finding kept on purpose says why on its line, and a code-quality round is re-scanned with the IDE's own analyzer
   (the maintainer's ruling in the round of 2026-11-29: "keep the NOSONAR comments with reasons").** The round of
@@ -366,7 +428,7 @@
   #152; the nine of `src/actuator.ts`, `src/bus.ts`, the MCP binding and the demo app, and one more in
   `src/otel/export.ts`, since #153. No marker in the sources is without a reason. The Python pack holds the twin
   of this rule.
-  <!-- id: conv-kept-finding-says-why-and-rescan | created: 2026-11-30 | last_used: 2026-12-16 | uses: 5 | tier: active | origin: 2026-11-30-025548 -->
+  <!-- id: conv-kept-finding-says-why-and-rescan | created: 2026-11-30 | last_used: 2026-12-24 | uses: 6 | tier: active | origin: 2026-11-30-025548 -->
 
 - **A value is read by one rule in both packs and a wrong one is refused by name; a text someone else controls never
   decides how long a tool runs (the loose-ends round, 2026-11-30; PR #153, merge `6c4c5a6`; the Python twin is
@@ -403,7 +465,7 @@
   version, compiles the expression. The case is now 40,000 lookaheads, more registers than the runtime has.
   Before trusting a case that is a size, run it with the worker's `resourceLimits.stackSizeMb` at 1 and at 64:
   an outcome that changes is the platform's, not the pack's. A clean local run is one platform.
-  <!-- id: conv-one-rule-and-a-bound | created: 2026-11-30 | last_used: 2026-12-16 | uses: 5 | tier: active | origin: 2026-11-30-083717 -->
+  <!-- id: conv-one-rule-and-a-bound | created: 2026-11-30 | last_used: 2026-12-24 | uses: 6 | tier: active | origin: 2026-11-30-083717 -->
 
 - **Every YAML file is read by YAML 1.2.2 - the core schema - and written to it (the maintainer's rulings of
   2026-11-29; PR #153, merge `6c4c5a6`; the engine's fact is mercury-composable's `conv-yaml-1-2-2`).** The
@@ -428,7 +490,7 @@
   [[conv-one-rule-and-a-bound]]; *Write YAML 1.2.2, and none of the additional syntax of YAML 1.1* in the
   configuration reference is the page to point to. "The Java engine does it" binds this pack where a guide or a
   shipped file states the behaviour, never where it is the leniency of the engine's library.
-  <!-- id: conv-yaml-1-2-2-nodejs | created: 2026-11-30 | last_used: 2026-12-07 | uses: 3 | tier: archive-candidate | origin: 2026-11-30-083717 -->
+  <!-- id: conv-yaml-1-2-2-nodejs | created: 2026-11-30 | last_used: 2026-12-24 | uses: 4 | tier: active | origin: 2026-11-30-083717 -->
 
 - **The pack writes its own log lines by the engines' rules for credentials and personal data, and the masks are
   a best effort (RFC-0019 in mercury-composable, work package 8; the maintainer: "please proceed with WP8 for the
@@ -463,7 +525,7 @@
   and where the peer may need a credential it gets a `headers` map that no line and no health answer writes;
   a rule for such a setting is the same text in both packs, and a request it shapes is a case of the shared
   vector file; a value that goes into a line through a template is a text, or is made one on purpose.
-  <!-- id: log-lines-by-the-engines-rules | created: 2026-12-06 | last_used: 2026-12-16 | uses: 6 | tier: active | origin: 2026-12-06-161509 -->
+  <!-- id: log-lines-by-the-engines-rules | created: 2026-12-06 | last_used: 2026-12-24 | uses: 7 | tier: active | origin: 2026-12-06-161509 -->
 
 ## Open Threads
 

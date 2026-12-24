@@ -332,7 +332,7 @@
   `kafka.health`. The pure half is held by `test/vectors/minimalist-kafka-vectors.json`, the Python pack's file
   byte for byte, which that pack's `scripts/generate-minimalist-kafka-vectors.py` writes; both packs' tests pin
   its digest, and its 206 cases passed here on the first run and again after the client was changed; a 207th
-  holds the health probe's settings since #177 (the probe takes `enable.ssl.certificate.verification` beside the
+  holds the health probe's settings since #177, merge `e98b078` (the probe takes `enable.ssl.certificate.verification` beside the
   servers, the client's name and the keys that begin with `security.`, `sasl.` and `ssl.`: a setting of how the
   cluster is reached may begin like one that is not).
   **Why this client:** the first build was on the Node.js package of the librdkafka family, the client family of

@@ -40,7 +40,8 @@
   `enable.ssl.certificate.verification` is none of them. A template that switches the verification off gets
   consumers that reach the cluster and a probe that verifies, so health is DOWN. Declared in the guide's limits.
   A fix is a case in the shared vector file and one line in each of the three runtimes. **The maintainer,
-  2026-12-24: "please fix as per your recommendation".** Raised in the Python pack as mercury-python #122 and
-  here as mercury-nodejs #177, with the same file of 207 cases; the Rust engine's pull request follows.
+  2026-12-24: "please fix as per your recommendation".** Done in the packs: mercury-python #122 (merge
+  `e79381e`) and mercury-nodejs #177 (merge `e98b078`), both MERGED 2026-12-24, with the same file of 207 cases
+  on both `main`. The Rust engine's fix is mercury #472, open.
   → serves: vision-mercury-nodejs
   <!-- id: minimalist-kafka-nodejs | created: 2026-12-24 | last_used: 2026-12-24 | uses: 2 | tier: working | origin: 2026-12-24-190321 -->

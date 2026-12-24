@@ -39,6 +39,9 @@ This package is a deliberately **lightweight wrapper of the Event-over-HTTP prot
   React UI (`extensions/agent-question-ui`) - it reads the question record that the main flow keeps, feeds its
   changes to a person's device, browses the transcripts and sends the automated click that answers a wait
   (RFC-0014, step 3).
+- the **Minimalist Kafka** extension (`extensions/minimalist-kafka`): an application subscribes to Kafka topics and
+  publishes to them as an engine application does - a `kafka-flow-adapter.yaml` in the engines' grammar hands the
+  records of a topic to a function, `simple.kafka.notification` publishes, and `kafka.health` is the health check.
 
 Orchestration deliberately stays in the engines. Functions written here are addressed by
 route name through the engines' declarative `yaml.event.over.http` map, so a flow or a
@@ -357,6 +360,11 @@ advised and decided, and by whom - as part of the transcript audit log. The agen
 package.
 The elective log filter in `extensions/log-masking/` applies the rules of a `log-masking.yaml` file to a
 line before it is written; an application copies it next to its file and calls its `install()`.
+The opt-in Kafka extension in `extensions/minimalist-kafka/` lets an application subscribe to topics and
+publish to them as an engine application does: a `kafka-flow-adapter.yaml` in the engines' grammar hands the
+records of a topic to a function, `simple.kafka.notification` publishes, and `kafka.health` is the health
+check. An application copies it next to its file and imports it, and installs the client,
+`@platformatic/kafka`, which is written in JavaScript.
 
 ## License
 

@@ -58,6 +58,74 @@
    before; set `llm.transcript.redis.cluster.detect: off` to ask nothing. An installation whose `host` names a
    Redis Cluster now gets the cluster client, which is the purpose. A cluster is database 0:
    `llm.transcript.redis.database` is not applied to it.
+3. **`extensions/minimalist-kafka`, Kafka for an application on the pack - the twin of the Python pack's.** An
+   application subscribes to topics and publishes to them as an engine application does (RFC-0022 in the
+   mercury-composable repository; the twin of the engines' Minimalist Kafka). It is opt-in:
+   `npm install @platformatic/kafka`, copy `minimalist-kafka.mjs` next to the application file and
+   import it.
+   **Inbound:** `yaml.kafka.flow.adapter` names a `kafka-flow-adapter.yaml` in the engines' grammar. A pack runs no
+   flows, so a binding names its function through the routing rules (`flows: ['default -> task://inbox.intake']`,
+   or rules on a header or on a key of the decoded body, with an exact, a wildcard or a `regex:` matcher). The
+   function receives the dataset an engine's flow receives - `header`, `metadata`, `body` - and the offset is
+   committed after it returns, so delivery is at least once. Version 1 serves `topic`, `group`,
+   `serializer: 'json'`, `ttl`, the rules and `dlq-topic`, with the engines' retry keys
+   (`kafka.flow.max.retries`, `kafka.flow.retry.backoff.ms`, `kafka.dlq.timeout.ms`): a failure is retried, then
+   written to the dead-letter topic with `dlq.origin.topic` and `dlq.error`, and without one the record is dropped
+   with a `DATA LOSS` line. A record's `traceparent` continues its trace and its `cid` is the business
+   correlation id of the call.
+   **Outbound:** `simple.kafka.notification` publishes an event to the topic of its `topic` header - the other
+   headers as Kafka headers, the body as bytes or as JSON - and answers when the broker has acknowledged the
+   record. **Health:** `kafka.health`, one Metadata request.
+   **The client** is `@platformatic/kafka`, which is written in JavaScript: an application that adopts the
+   extension downloads no native library and builds none, and the client needs Node.js 22.22 or later. The client
+   family of the Rust engine and of the Python pack is a native library, and its package for Node.js is unpacked
+   by an installer whose archive library has findings that `npm audit` reports, with no fixed version that the
+   installer works with; this pack therefore takes another client, and with it `npm audit` reports nothing.
+   The templates `kafka-consumer.properties` and `kafka-producer.properties` keep Kafka's property names. This
+   client has options of its own, so the extension gives it the keys that the guide lists, each as the client's
+   option - the servers, TLS with PEM files, SASL with `PLAIN` and the two `SCRAM` mechanisms, the waits, the
+   group protocol and its session, where a group begins, what a fetch reads, `acks`, idempotence, compression,
+   the batches and `delivery.timeout.ms` - and **a key that it does not serve stops the start by its name**, as
+   does a value that cannot be read. The keys that only a Java client has are left out with a line each, and
+   `group.protocol=auto` starts with the consumer protocol of KIP-848 and falls back to `classic` once when the
+   broker refuses it.
+   **Refused by name when the application starts:** a `flow` binding and a `flow://` target, a `topic-pattern`,
+   partition pinning, auto-commit, a poll batch size, the Schema Registry and the header-name keys.
+   `test/vectors/minimalist-kafka-vectors.json` is the Python pack's file, byte for byte, with its digest pinned
+   in both packs' tests: its 206 cases - 67 adapter files with every refusal, the routing rules, the dataset, the
+   publish, the client's settings and the outcome of a delivery - pass here without a change to the file.
+   **Run against a local broker,** as an application process with the extension copied next to its file: a
+   publish through the function, the record back through a binding with its trace and correlation id, a refused
+   record on the dead-letter topic and read from there by a second binding, an application that starts before
+   its broker, a broker that goes away and comes back without what it knew, a broker without the consumer
+   protocol, and a clean stop on SIGTERM. Facts about the client, each read from a run and not from its
+   stand-in, decided the code. The client takes a partition number modulo the topic's partitions, a
+   partitioner's and one that a record names (9 of 3 became 0): the extension hands over the hash of a key as
+   it is, which gave twelve keys the partitions that a Java client's hash gives them, and refuses a `partition`
+   that the topic does not have. An idempotent producer's send to a cluster that does not answer, or to a topic
+   that is not there, does not end: a publish first asks for the topic's partitions - status 503 with the
+   reason when the cluster does not answer, in three seconds when the port refuses - and every send has
+   `delivery.timeout.ms` as its deadline. The deadline ends the wait and not the record, which was written when
+   the broker came back. The client's close ends the sends that are on their way as failures, 200 of 200: the
+   producer's close waits for them first, ten seconds at most. A consumer that was used again after its broker
+   had come back without its groups failed without an end: a binding has a new consumer each time it joins.
+   A topic that is not there fails the join after three seconds, under either group protocol: the binding asks
+   for its topic by one request, says once that it is not there, and asks again every second. The client
+   heartbeats beside the function: a function that took 14 seconds, under a session of 6 seconds and a
+   rebalance timeout of 8, kept its partition and committed. And the client accepts an option that it does not
+   know, which is why the extension reads every key itself.
+   A cluster that cannot be reached is found out with every attempt, so a line of one kind is written once in
+   30 seconds with a count: an application with two bindings wrote four lines about them in 32 seconds
+   without a broker. Forty consumers and forty producers that reached no broker left no open handle behind.
+   **The differences from the Python pack** follow from the client: a template's keys are the ones that are
+   served, a publish asks for the topic's partitions first where the Python pack's client queues the record,
+   `max.poll.interval.ms` is the group's rebalance timeout and no limit on a function's time, every line about
+   the client is the extension's, and a whole number past 2^53 - 1 in a decoded body is a `BigInt`.
+   **Not run:** SASL and TLS against a secured cluster - their keys are tested as the options that the client
+   is given - and the `snappy` and `lz4` codecs, which the local broker does not carry; `gzip` and `zstd` were.
+   **Declared:** `OAUTHBEARER` and `GSSAPI` are not served, and the health probe verifies the server's
+   certificate whatever `enable.ssl.certificate.verification` says.
+   The page is [Minimalist Kafka](docs/guides/minimalist-kafka.md).
 
 ### Changed
 

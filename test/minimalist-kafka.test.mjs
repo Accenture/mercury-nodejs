@@ -29,7 +29,7 @@ import * as kafka from '../extensions/minimalist-kafka/minimalist-kafka.mjs';
 
 const VECTORS_FILE = new URL('./vectors/minimalist-kafka-vectors.json', import.meta.url);
 // the Python twin pins the same digest: change the file in both packs or in neither
-const VECTORS_SHA256 = 'b547d8016dbef6519842a144495c3db8a7794e2afa78c79f74e2c3dac917c777';
+const VECTORS_SHA256 = 'ce6eb3747d2f68c355e7b1de5bf7a09ecb51d1be8250c2ebb01e4f072d0412a4';
 const SAMPLE = fileURLToPath(new URL('../extensions/minimalist-kafka/sample/', import.meta.url));
 const TRACE = '0af7651916cd43dd8448eb211c80319c';
 const SPAN = 'b7ad6b7169203331';
@@ -92,7 +92,7 @@ test('the vector file is the one the Python twin runs', () => {
   assert.equal(VECTORS.version, 1);
   const counts = Object.fromEntries(Object.entries(VECTORS).filter(([, list]) => Array.isArray(list)).map(([name, list]) => [name, list.length]));
   assert.deepStrictEqual(counts, { load_cases: 67, rule_cases: 17, dataset_cases: 20, trace_cases: 11, format_cases: 5,
-    publish_cases: 25, template_cases: 11, plan_cases: 14, producer_cases: 2, probe_cases: 2, protocol_cases: 8,
+    publish_cases: 25, template_cases: 11, plan_cases: 14, producer_cases: 2, probe_cases: 3, protocol_cases: 8,
     pause_cases: 8, delivery_cases: 16 });
 });
 
@@ -1721,7 +1721,8 @@ function eachProbe(prepare) {
 test("the health function speaks the engines' contract", async () => {
   standIn();
   const template = fileOf('consumer.properties',
-    'bootstrap.servers=b1:9092,b2:9092\ngroup.protocol=auto\nsecurity.protocol=SSL\nauto.offset.reset=earliest\n');
+    'bootstrap.servers=b1:9092,b2:9092\ngroup.protocol=auto\nsecurity.protocol=SSL\n' +
+    'enable.ssl.certificate.verification=false\nauto.offset.reset=earliest\n');
   settings({ 'kafka.consumer.properties': `file:${template}`, 'kafka.health.startup.grace': '0s', 'kafka.health.timeout': '2s' });
   let reply = await health('info');
   assert.deepStrictEqual([reply.getStatus(), reply.body], [200, { service: 'kafka', href: 'b1:9092,b2:9092' }]);
@@ -1729,9 +1730,10 @@ test("the health function speaks the engines' contract", async () => {
   assert.deepStrictEqual([reply.getStatus(), reply.body],
     [200, { status: 'Kafka cluster is reachable', topics: 3, href: 'b1:9092,b2:9092' }]);
   // the probe is told how the cluster is reached and nothing else, so it joins no group; its one request is not tried
-  // again, and the time it may take is the health function's
+  // again, and the time it may take is the health function's. A template that switches the verification of the
+  // server's certificate off gets a probe that does not verify either
   assert.deepStrictEqual(built.probes[0].options, { clientId: 'mercury-minimalist-kafka', bootstrapBrokers: ['b1:9092', 'b2:9092'],
-    tls: {}, retries: 0, connectTimeout: 2000, requestTimeout: 2000 });
+    tls: { rejectUnauthorized: false }, retries: 0, connectTimeout: 2000, requestTimeout: 2000 });
   // the topics the principal may see, the cluster's own among them
   assert.deepStrictEqual(built.probes[0].listed, [{ includeInternals: true }]);
   reply = await health('status');

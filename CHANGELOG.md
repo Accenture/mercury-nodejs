@@ -92,8 +92,13 @@
    **Refused by name when the application starts:** a `flow` binding and a `flow://` target, a `topic-pattern`,
    partition pinning, auto-commit, a poll batch size, the Schema Registry and the header-name keys.
    `test/vectors/minimalist-kafka-vectors.json` is the Python pack's file, byte for byte, with its digest pinned
-   in both packs' tests: its 206 cases - 67 adapter files with every refusal, the routing rules, the dataset, the
+   in both packs' tests: its 207 cases - 67 adapter files with every refusal, the routing rules, the dataset, the
    publish, the client's settings and the outcome of a delivery - pass here without a change to the file.
+   The health probe reads how the cluster is reached from the template - the servers, the client's name, the
+   keys that begin with `security.`, `sasl.` and `ssl.`, and `enable.ssl.certificate.verification`. The last
+   was found missing here, in the packs' filter: a template that switched the verification of the server's
+   certificate off would have had consumers that reach the cluster and a health check that reports it as down.
+   The 207th case holds it in both packs.
    **Run against a local broker,** as an application process with the extension copied next to its file: a
    publish through the function, the record back through a binding with its trace and correlation id, a refused
    record on the dead-letter topic and read from there by a second binding, an application that starts before
@@ -123,8 +128,7 @@
    the client is the extension's, and a whole number past 2^53 - 1 in a decoded body is a `BigInt`.
    **Not run:** SASL and TLS against a secured cluster - their keys are tested as the options that the client
    is given - and the `snappy` and `lz4` codecs, which the local broker does not carry; `gzip` and `zstd` were.
-   **Declared:** `OAUTHBEARER` and `GSSAPI` are not served, and the health probe verifies the server's
-   certificate whatever `enable.ssl.certificate.verification` says.
+   **Declared:** `OAUTHBEARER` and `GSSAPI` are not served.
    The page is [Minimalist Kafka](docs/guides/minimalist-kafka.md).
 
 ### Changed

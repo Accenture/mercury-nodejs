@@ -158,6 +158,8 @@ const JSON_INTEGER = /^-?\d+$/;
 export const GROUP_PROTOCOL = 'group.protocol';
 export const BOOTSTRAP_SERVERS = 'bootstrap.servers';
 export const MAX_POLL_INTERVAL_MS = 'max.poll.interval.ms';
+// the one security setting whose name begins with none of the security prefixes
+const CERTIFICATE_VERIFICATION = 'enable.ssl.certificate.verification';
 const KAFKA_DEFAULT_MAX_POLL_INTERVAL_MS = 300000;
 // the property's upper bound in a librdkafka client (24 h), kept so that the two packs plan alike: an absurd
 // envelope stops here
@@ -988,13 +990,15 @@ export function producerConfig(template) {
 
 /**
  * The settings of the health probe: how the cluster is reached and nothing else, so the probe joins no group and is
- * the same whichever template it is taken from.
+ * the same whichever template it is taken from. The switch for the verification of the server's certificate is one
+ * of them, though its name begins like no other security setting: without it the probe of a template that switches
+ * the verification off would verify, and report a cluster as down that the consumers reach.
  */
 export function probeConfig(template) {
   const config = {};
   for (const [key, value] of Object.entries(template)) {
-    if (key === BOOTSTRAP_SERVERS || key === 'client.id' || key.startsWith('security.') || key.startsWith('sasl.') ||
-        key.startsWith('ssl.')) {
+    if (key === BOOTSTRAP_SERVERS || key === 'client.id' || key === CERTIFICATE_VERIFICATION ||
+        key.startsWith('security.') || key.startsWith('sasl.') || key.startsWith('ssl.')) {
       config[key] = value;
     }
   }
@@ -1344,7 +1348,7 @@ function tlsOptions(reader) {
   given(tls, 'cert', reader.file('ssl.certificate.location'));
   given(tls, 'key', reader.file('ssl.key.location'));
   given(tls, 'passphrase', reader.text('ssl.key.password'));
-  if (reader.flag('enable.ssl.certificate.verification') === false) tls.rejectUnauthorized = false;
+  if (reader.flag(CERTIFICATE_VERIFICATION) === false) tls.rejectUnauthorized = false;
   // none: the certificate is verified and the name in it is not compared with the server's
   if (reader.oneOf('ssl.endpoint.identification.algorithm', ['https', 'none'], lower) === 'none') {
     tls.checkServerIdentity = () => undefined;

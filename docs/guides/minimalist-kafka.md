@@ -345,7 +345,9 @@ mandatory.health.dependencies: 'kafka.health'
 
 The probe joins no group and needs no grant on a topic. It reads how the cluster is reached from
 the consumer's template, or from the producer's in an application that only produces:
-`bootstrap.servers`, `client.id` and the keys that begin with `security.`, `sasl.` and `ssl.`.
+`bootstrap.servers`, `client.id`, the keys that begin with `security.`, `sasl.` and `ssl.`, and
+`enable.ssl.certificate.verification`. A template that switches the verification of the server's
+certificate off therefore gets a probe that does not verify either.
 
 ## Settings {#settings}
 
@@ -472,9 +474,6 @@ dependencies hold no installer for one.
   that is down and comes back without what it knew, an application that starts before its broker,
   and a broker without the consumer protocol. The SASL and TLS keys are tested as the options the
   client is given, and no further. `OAUTHBEARER` and `GSSAPI` are not served.
-- **The health probe verifies the server's certificate** whatever
-  `enable.ssl.certificate.verification` says: the probe takes the keys named [above](#health), and
-  that key is none of them.
 - **Of the compression codecs, `gzip` and `zstd` were run against a broker.** `snappy` and `lz4`
   are the client's own and were not: the local broker carries neither library.
 

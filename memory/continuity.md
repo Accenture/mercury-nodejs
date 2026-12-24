@@ -331,7 +331,10 @@
   `DATA LOSS` line. Outbound: `simple.kafka.notification`, answered on the broker's acknowledgement. Health:
   `kafka.health`. The pure half is held by `test/vectors/minimalist-kafka-vectors.json`, the Python pack's file
   byte for byte, which that pack's `scripts/generate-minimalist-kafka-vectors.py` writes; both packs' tests pin
-  its digest, and its 206 cases passed here on the first run and again after the client was changed.
+  its digest, and its 206 cases passed here on the first run and again after the client was changed; a 207th
+  holds the health probe's settings since #177 (the probe takes `enable.ssl.certificate.verification` beside the
+  servers, the client's name and the keys that begin with `security.`, `sasl.` and `ssl.`: a setting of how the
+  cluster is reached may begin like one that is not).
   **Why this client:** the first build was on the Node.js package of the librdkafka family, the client family of
   the Rust engine and of the Python pack. Its installer unpacks a native library with an archive library for
   which `npm audit` reports findings, and no fixed version of it works with the installer; the maintainer: "find
@@ -375,7 +378,7 @@
   `for await` over it keeps its finding, with the reason on the line. Not run: SASL and TLS against a secured
   cluster, the `snappy` and `lz4` codecs, a record between an engine and the pack. Open:
   [[minimalist-kafka-nodejs]].
-  <!-- id: minimalist-kafka-extension-nodejs | created: 2026-12-24 | last_used: 2026-12-24 | uses: 1 | tier: working | origin: 2026-12-24-190321 -->
+  <!-- id: minimalist-kafka-extension-nodejs | created: 2026-12-24 | last_used: 2026-12-24 | uses: 2 | tier: active | origin: 2026-12-24-190321 -->
 
 ## Conventions
 
@@ -428,7 +431,7 @@
   #152; the nine of `src/actuator.ts`, `src/bus.ts`, the MCP binding and the demo app, and one more in
   `src/otel/export.ts`, since #153. No marker in the sources is without a reason. The Python pack holds the twin
   of this rule.
-  <!-- id: conv-kept-finding-says-why-and-rescan | created: 2026-11-30 | last_used: 2026-12-24 | uses: 6 | tier: active | origin: 2026-11-30-025548 -->
+  <!-- id: conv-kept-finding-says-why-and-rescan | created: 2026-11-30 | last_used: 2026-12-24 | uses: 7 | tier: active | origin: 2026-11-30-025548 -->
 
 - **A value is read by one rule in both packs and a wrong one is refused by name; a text someone else controls never
   decides how long a tool runs (the loose-ends round, 2026-11-30; PR #153, merge `6c4c5a6`; the Python twin is

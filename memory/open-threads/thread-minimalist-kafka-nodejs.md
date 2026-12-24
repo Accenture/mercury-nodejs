@@ -33,13 +33,14 @@
   findings of the IDE's analyzer, the complexity of `loadSettings` (17 against 15) and a list of header names
   searched where a set would be. **Ruled by the maintainer, 2026-12-24: "let the old code retire in step 9"** -
   the file is not changed, and the findings go with the extension at the last step of RFC-0022's build.
-  (7) Found at the rebuild, and declared in the guide as #176 was merged: the health probe's settings are the template's
-  `bootstrap.servers`, `client.id` and the keys that begin with `security.`, `sasl.` and `ssl.` - the shared
-  contract's `probeConfig`, the same filter in the Rust engine and in the Python pack - and
+  (7) Found at the rebuild, and declared in the guide as #176 was merged: the health probe's settings are the
+  template's `bootstrap.servers`, `client.id` and the keys that begin with `security.`, `sasl.` and `ssl.` -
+  the shared contract's `probeConfig`, the same filter in the Python pack; the Rust engine applies the list to
+  the template of an application that only produces - and
   `enable.ssl.certificate.verification` is none of them. A template that switches the verification off gets
   consumers that reach the cluster and a probe that verifies, so health is DOWN. Declared in the guide's limits.
   A fix is a case in the shared vector file and one line in each of the three runtimes. **The maintainer,
-  2026-12-24: "please fix as per your recommendation".** Raised in the Python pack as mercury-python #122; this
-  pack's pull request and the Rust engine's follow.
+  2026-12-24: "please fix as per your recommendation".** Raised in the Python pack as mercury-python #122 and
+  here as mercury-nodejs #177, with the same file of 207 cases; the Rust engine's pull request follows.
   → serves: vision-mercury-nodejs
-  <!-- id: minimalist-kafka-nodejs | created: 2026-12-24 | last_used: 2026-12-24 | uses: 1 | tier: working | origin: 2026-12-24-190321 -->
+  <!-- id: minimalist-kafka-nodejs | created: 2026-12-24 | last_used: 2026-12-24 | uses: 2 | tier: working | origin: 2026-12-24-190321 -->

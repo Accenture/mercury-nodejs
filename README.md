@@ -43,8 +43,9 @@ This package is a deliberately **lightweight wrapper of the Event-over-HTTP prot
   publishes to them as an engine application does - a `kafka-flow-adapter.yaml` in the engines' grammar hands the
   records of a topic to a function, `simple.kafka.notification` publishes, and `kafka.health` is the health check.
 - the **Inbox dashboard's backend** (`extensions/inbox-dashboard`): a gateway of the ask-a-person protocol
-  (RFC-0022) - it reads the question topic and the notify topic through the Kafka extension, keeps every question,
-  answer and notification as a record, and sends a signed-in person's answer to the question's resume link.
+  (ADR-0043 in mercury-composable) - it reads the question topic and the notify topic through the Kafka extension,
+  keeps every question, answer, notification and comment as a record, sends a signed-in person's answer to the
+  question's resume link, and publishes the comments that people write in it.
 
 Orchestration deliberately stays in the engines. Functions written here are addressed by
 route name through the engines' declarative `yaml.event.over.http` map, so a flow or a
@@ -370,8 +371,9 @@ check. An application copies it next to its file and imports it, and installs th
 `@platformatic/kafka`, which is written in JavaScript.
 The Inbox dashboard's backend in `extensions/inbox-dashboard/` is a gateway of the ask-a-person protocol: it
 reads the question topic and the notify topic through that extension, keeps every question, answer and
-notification as a record, sends a signed-in person's answer to the question's resume link, and keeps the
-comments people leave - a separate application on the same package, whose page is a later step.
+notification as a record, sends a signed-in person's answer to the question's resume link, publishes the
+comments that people write in it to the notify topic, and keeps the comments of every gateway - a separate
+application on the same package, whose page is a later step.
 
 ## License
 

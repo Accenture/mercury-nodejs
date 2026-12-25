@@ -36,8 +36,8 @@ const TRANSCRIPT_SCHEMA = new URL('../extensions/llm-helper/schema/postgres.sql'
 const VECTORS_FILE = new URL('./vectors/inbox-dashboard-vectors.json', import.meta.url);
 const PROTOCOL_FILE = new URL('./vectors/ask-person-protocol-vectors.json', import.meta.url);
 // the file both packs hold - change it in both or in neither - and the engines' file as the Java repository holds it
-const VECTORS_SHA256 = '942feecca3815f5bc50392ddc9446d8fd7ec4f440f58d1197bca1bafeaeec681';
-const PROTOCOL_SHA256 = '02a936f99e079caaf774a37849e24486ac5ccc268bd694f7786edba3ffce29e3';
+const VECTORS_SHA256 = '210421eed93e0dd6105c33293e162aacdee3e36c0cc9349bbf19677072f1e940';
+const PROTOCOL_SHA256 = 'a82e68dd9408d0a1b50a9ba7d3c02133f479d58091501f94a7bc0a7088331087';
 const VECTORS = JSON.parse(readFileSync(VECTORS_FILE, 'utf8'));
 const PROTOCOL = JSON.parse(readFileSync(PROTOCOL_FILE, 'utf8'));
 const LOGGER = 'inbox-dashboard';
@@ -52,6 +52,8 @@ const THREE = '3'.repeat(32);
 const FOUR = '4'.repeat(32);
 const FIVE = '5'.repeat(32);
 const SIX = '6'.repeat(32);
+const SEVEN = '7'.repeat(32);
+const EIGHT = '8'.repeat(32);
 const NINE = '9'.repeat(32);
 const CONVERSATION_A = 'a'.repeat(32);
 const CONVERSATION_B = 'b'.repeat(32);
@@ -82,6 +84,19 @@ const dataset = (message, topic = 'ask-person') => ({
   header: { type: 'question' }, body: message, metadata: { topic, partition: 0, offset: 7, timestamp: 1 }
 });
 const take = (message, topic = 'ask-person') => ib.intake({}, dataset(message, topic));
+/** A comment as a gateway publishes one: the agent's hand-over of the shared file, on a question of a test. */
+const commentOn = (questionId = ONE, id = SEVEN, fields = {}) => ({
+  ...messageOf('a comment of another gateway'), id, question_id: questionId, ...fields
+});
+const hexId = (number) => number.toString(16).padStart(32, '0');
+
+/** Keep a comment as this dashboard keeps one that a person wrote in it. */
+async function note(questionId, who, written, referTo = null, at = isoUtc(), id = SEVEN) {
+  const message = commentOn(questionId, id, { text: written, time: at, by: { kind: 'human', id: who, via: 'inbox-dashboard' } });
+  if (referTo === null) delete message.refer_to;
+  else message.refer_to = referTo;
+  return ib.store().comment(ib.commentFields(message, at), at);
+}
 
 /** Set keys on the shared configuration, reload the settings, give the module a fresh store, wake-ups and feed. */
 function configure(values) {
@@ -121,15 +136,15 @@ const postJson = async (url, body, headers = {}) => {
 test('the vector file is the one the Python twin runs', () => {
   assert.equal(createHash('sha256').update(readFileSync(VECTORS_FILE)).digest('hex'), VECTORS_SHA256, "update both packs' pins when the shared file changes");
   assert.equal(VECTORS.contract, 'inbox-dashboard');
-  assert.equal(VECTORS.version, 1);
-  for (const section of ['intake_cases', 'state_cases', 'reply_cases', 'answers_cases', 'comment_cases', 'query_cases', 'page_cases',
+  assert.equal(VECTORS.version, 2);
+  for (const section of ['intake_cases', 'state_cases', 'reply_cases', 'comment_message_cases', 'answers_cases', 'comment_cases', 'query_cases', 'page_cases',
     'replay_cases', 'cursor_cases', 'page_size_cases', 'time_cases', 'text_cases', 'id_cases', 'like_cases', 'expired_cases', 'settings_cases']) {
     assert.ok(VECTORS[section].length > 0, section);
   }
 });
 
 test("the protocol file is the engines'", () => {
-  // byte for byte the file of the Java repository (extensions/ask-person, the contract of RFC-0022)
+  // byte for byte the file of the Java repository (extensions/ask-person, the contract of ADR-0043)
   assert.equal(createHash('sha256').update(readFileSync(PROTOCOL_FILE)).digest('hex'), PROTOCOL_SHA256);
   assert.equal(PROTOCOL.spec, ib.SPEC);
 });
@@ -145,6 +160,9 @@ for (const c of VECTORS.intake_cases) {
     const [verdict, reason] = ib.checkMessage(c.message);
     if (c.ignored) {
       assert.equal(verdict, 'ignore');
+    } else if ('comment' in c) {
+      assert.equal(verdict, 'accept');
+      assert.deepEqual(ib.commentFields(c.message, c.now), c.comment);
     } else if ('row' in c) {
       assert.equal(verdict, 'accept');
       const { message, ...fields } = ib.rowFields(c.message, c.topic, c.now);
@@ -154,7 +172,8 @@ for (const c of VECTORS.intake_cases) {
       assert.equal(reason, c.error);
       assert.equal(c.status, 400);
     } else {
-      assert.throws(() => ib.rowFields(c.message, c.topic, c.now), refusedWith(c.status, c.error));
+      const kept = c.message.type === ib.COMMENT ? () => ib.commentFields(c.message, c.now) : () => ib.rowFields(c.message, c.topic, c.now);
+      assert.throws(kept, refusedWith(c.status, c.error));
     }
   });
 }
@@ -168,8 +187,8 @@ async function step(store, s) {
     const row = 'pending' in s ? await store.pending(s.pending, s.who, s.now) : await store.reopen(s.reopen, s.now);
     return row === null ? null : told([row]);
   }
-  const kept = await store.comment(s.comment, s.author, s.text, s.refer_to ?? null, s.now);
-  return kept === null ? null : [['comment', kept[0].id, null], ...told([kept[1]])];
+  const kept = await store.comment(ib.commentFields(s.comment, s.now), s.now);
+  return kept.changes.map((change) => ('type' in change ? ['message', change.id, change.state] : ['comment', change.id, null]));
 }
 
 const standing = (row) => ({
@@ -215,6 +234,17 @@ for (const c of VECTORS.answers_cases) {
   test(`answers: ${c.name}`, () => {
     if ('answers' in c) assert.deepEqual(ib.answersOf(c.body), c.answers);
     else assert.throws(() => ib.answersOf(c.body), refusedWith(c.status, c.error));
+  });
+}
+
+// the comment that a person's text is published as, and what the inbox keeps it as
+for (const c of VECTORS.comment_message_cases) {
+  test(`comment message: ${c.name}`, () => {
+    const asked = { ...ib.rowFields(c.question, 'ask-person', c.now), seq: 1 };
+    const message = ib.commentMessage(asked, c.text, c.refer_to, c.who, c.id, c.now);
+    assert.deepEqual(message, c.message);
+    assert.deepEqual(ib.checkMessage(message), ['accept', null], 'a consumer of the protocol accepts it');
+    assert.deepEqual(ib.commentFields(message, c.now), c.kept);
   });
 }
 
@@ -377,6 +407,7 @@ test('the shipped configuration is read from its file', () => {
   const settings = ib.loadSettings(config);
   assert.deepEqual([settings.store, settings.auth, settings.title], ['memory', 'none', 'Inbox']);
   assert.deepEqual([settings.pollMs, settings.sweepMs, settings.pendingTimeoutMs], [1000, 15_000, 300_000]);
+  assert.equal(settings.commentTopic, 'notify-person', 'the notify topic that the adapter file binds');
   assert.deepEqual(settings.postgres.ssl, { rejectUnauthorized: false });
   assert.deepEqual(settings.connection, { host: '127.0.0.1', port: 5432, database: 'mercury', username: 'mercury', ssl: true, timeout_ms: 5000 });
   assert.equal(config.get(ib.ADAPTER), 'classpath:/kafka-flow-adapter.yaml');
@@ -420,6 +451,18 @@ test('the schema names what the statements use', () => {
   for (const column of [...ib.COLUMNS.split(', '), ...ib.COMMENT_COLUMNS.split(', ')]) assert.ok(schema.includes(`  ${column} `), column);
   assert.ok(schema.includes(`pg_advisory_xact_lock(${ib.WRITE_LOCK})`));
   assert.ok(schema.includes('CREATE SEQUENCE IF NOT EXISTS inbox_seq;'));
+  assert.ok(schema.includes(`INSERT INTO inbox_schema (version) VALUES (${ib.SCHEMA_VERSION}) ON CONFLICT DO NOTHING;`));
+  assert.ok(!schema.includes(`VALUES (${ib.SCHEMA_VERSION + 1})`), 'the statements are written for the newest version');
+  for (const column of ['message_id', 'kind', 'via', 'received_at']) {
+    assert.ok(schema.includes(`ALTER TABLE inbox_comment ADD COLUMN IF NOT EXISTS ${column} `), 'version 1 is brought up');
+  }
+  assert.ok(schema.includes('CREATE UNIQUE INDEX IF NOT EXISTS inbox_comment_message ON inbox_comment (message_id);'));
+  // the dashboard reads the version when it starts, so the writer's role may
+  assert.ok(schema.includes('GRANT SELECT ON inbox_schema TO inbox_writer;'));
+  // a comment may name a question that the inbox does not hold: the purge reaches it
+  const purge = readFileSync(new URL('schema/purge.sql', FOLDER), 'utf8');
+  assert.ok(purge.includes("NOT EXISTS (SELECT 1 FROM inbox q WHERE q.id = c.question_id AND q.type = 'question')"));
+  assert.equal(purge.split('DELETE FROM ').length - 1, 3);
 });
 
 // --- configuration ----------------------------------------------------------------------------------
@@ -465,7 +508,7 @@ test('the intake writes a message and wakes the feed', async () => {
     const again = await office.request(ib.INTAKE_ROUTE, dataset(asked), { timeoutMs: 5000 });
     assert.deepEqual(again.body, { accepted: true, type: 'question', id: ONE, changed: 0 });
     assert.equal(queue.items.length, 0, 'a redelivery changes nothing, and tells no device');
-    const ignored = await office.request(ib.INTAKE_ROUTE, dataset({ ...asked, type: 'comment' }), { timeoutMs: 5000 });
+    const ignored = await office.request(ib.INTAKE_ROUTE, dataset({ ...asked, type: 'reminder' }), { timeoutMs: 5000 });
     assert.deepEqual([ignored.getStatus(), ignored.body], [200, { accepted: false }]);
     const refused = await office.request(ib.INTAKE_ROUTE, dataset({ ...asked, spec: 'ask-person/2' }), { timeoutMs: 5000 });
     assert.deepEqual([refused.getStatus(), refused.body], [400, 'ask-person/2 is not a version this consumer reads']);
@@ -478,6 +521,17 @@ test('the intake writes a message and wakes the feed', async () => {
     const changes = [await ib.Wakeups.next(queue, 2000), await ib.Wakeups.next(queue, 2000)];
     assert.deepEqual(changes.map((change) => [change.type, change.state]), [['answer', null], ['question', 'answered']]);
     assert.ok(!('resume' in changes[1].message), 'the token leaves the row with the wait');
+    // a comment of another gateway: kept with its question, which it assigns, and told to every device
+    const handed = await office.request(ib.INTAKE_ROUTE, dataset(commentOn(), 'notify-person'), { timeoutMs: 5000 });
+    assert.deepEqual(handed.body, { accepted: true, type: 'comment', id: SEVEN, changed: 2 });
+    const [kept, assigned] = [await ib.Wakeups.next(queue, 2000), await ib.Wakeups.next(queue, 2000)];
+    assert.deepEqual([kept.author, kept.kind, kept.via, kept.refer_to], ['autopilot', 'ai', 'simple-inbox', 'human']);
+    assert.deepEqual([assigned.id, assigned.state, assigned.assigned_to], [ONE, 'answered', 'human']);
+    const twice = await office.request(ib.INTAKE_ROUTE, dataset(commentOn(), 'notify-person'), { timeoutMs: 5000 });
+    assert.deepEqual(twice.body, { accepted: true, type: 'comment', id: SEVEN, changed: 0 });
+    assert.equal(queue.items.length, 0, 'a comment that the inbox holds changes nothing');
+    const blank = await office.request(ib.INTAKE_ROUTE, dataset(commentOn(ONE, SEVEN, { text: ' ' }), 'notify-person'), { timeoutMs: 5000 });
+    assert.deepEqual([blank.getStatus(), blank.body], [400, 'text must be a text that is not blank']);
   } finally {
     await ib.feed.stop();
     ib.wakeups.unsubscribe(queue);
@@ -571,7 +625,7 @@ async function sevenMessages(base) {
   await take(answer(ONE, TWO, { time: stamp[2] }), 'notify-person');
   await take({ ...notification(ONE, THREE), time: stamp[3] }, 'notify-person');
   await take({ ...notification(null, SIX), time: stamp[4] }, 'notify-person');
-  await ib.store().comment(FOUR, 'jane.doe', 'Sam, can you take this?', 'sam.lee', stamp[5]);
+  await note(FOUR, 'jane.doe', 'Sam, can you take this?', 'sam.lee', stamp[5]);
 }
 
 const firstOfId = (page) => page.messages.map((row) => row.id[0]);
@@ -626,7 +680,7 @@ test('one message shows its answer, its comments and its notifications', async (
   const clear = configure(BASE);
   try {
     await sevenMessages(DEAD);
-    await ib.store().comment(ONE, 'sam.lee', 'Noted.', null, isoUtc());
+    await note(ONE, 'sam.lee', 'Noted.', null, isoUtc(), EIGHT);
     let [status, shown] = await getJson(`${host}/api/inbox/messages/${ONE}`);
     assert.equal(status, 200);
     assert.equal(shown.message.state, 'answered');
@@ -858,6 +912,9 @@ test('a comment is kept with its question and may ask a person to follow up', as
     let [status, written] = await postJson(`${host}/api/inbox/messages/${ONE}/comments`, { text: 'Legal reviews it on Monday.' }, jane);
     assert.equal(status, 201);
     assert.deepEqual([written.comment.author, written.comment.refer_to, written.message.assigned_to], ['jane.doe', null, null]);
+    assert.deepEqual([written.comment.kind, written.comment.via], ['human', 'inbox-dashboard']);
+    assert.match(written.comment.message_id, /^[0-9a-f]{32}$/, 'the id of the message it is published as');
+    assert.equal(written.comment.received_at, written.comment.created_at);
     [status, written] = await postJson(`${host}/api/inbox/messages/${ONE}/comments`, { text: 'Sam, can you take this?', refer_to: ' sam.lee ' }, jane);
     assert.deepEqual([written.comment.refer_to, written.message.assigned_to], ['sam.lee', 'sam.lee']);
     assert.equal(written.message.state, 'open', 'whoever may answer it may still answer it');
@@ -879,6 +936,75 @@ test('a comment is kept with its question and may ask a person to follow up', as
     [status] = await postJson(`${host}/api/inbox/messages/${ONE}/comments`, { text: '\u{1D7DF}'.repeat(10_000) }, jane);
     assert.equal(status, 201);
   } finally {
+    clear();
+  }
+});
+
+test('a comment is published to the notify topic before it is kept', async () => {
+  // the comment that every gateway reads is the one the dashboard keeps: published first, kept under the message's
+  // id, and unchanged when it comes back from the topic. One that the broker does not take is not kept
+  const clear = configure({ ...BASE, [ib.COMMENT_TOPIC]: ' contracts.notify ' });
+  try {
+    await take(question(DEAD));
+    const sent = [];
+    const publish = async (message, topic) => {
+      const [, comments] = await ib.store().since(0, 100);
+      assert.deepEqual(comments, [], 'published before it is kept');
+      sent.push([{ ...message }, topic]);
+    };
+    ib.publishWith(publish);
+    const jane = { 'x-inbox-user': 'jane.doe' };
+    const url = `${host}/api/inbox/messages/${ONE}/comments`;
+    let [status, written] = await postJson(url, { text: 'Sam, can you take this?', refer_to: 'sam.lee' }, jane);
+    assert.equal(status, 201);
+    assert.equal(sent.length, 1);
+    const [message, topic] = sent[0];
+    assert.equal(topic, 'contracts.notify');
+    assert.deepEqual(message, {
+      spec: 'ask-person/1', type: 'comment', id: written.comment.message_id, time: written.comment.created_at,
+      graph_id: 'contract-review', correlation_id: 'contract101', question_id: ONE, text: 'Sam, can you take this?',
+      by: { kind: 'human', id: 'jane.doe', via: 'inbox-dashboard' }, refer_to: 'sam.lee'
+    });
+    assert.deepEqual(ib.checkMessage(message), ['accept', null]);
+    // the comment comes back from the topic, as every message of the topic does
+    assert.deepEqual(await take(message, 'contracts.notify'), { accepted: true, type: 'comment', id: message.id, changed: 0 });
+    ib.publishWith(async () => { throw new AppException(503, 'the comment could not be published'); });
+    let lost;
+    [status, lost] = await postJson(url, { text: 'not taken' }, jane);
+    assert.deepEqual([status, lost.message], [503, 'the comment could not be published']);
+    const [, shown] = await getJson(`${host}/api/inbox/messages/${ONE}`);
+    assert.deepEqual(shown.comments.map((held) => held.text), ['Sam, can you take this?'], 'nothing more is kept');
+    // a question that is not there is told before anything is published
+    sent.length = 0;
+    ib.publishWith(publish);
+    [status] = await postJson(`${host}/api/inbox/messages/${NINE}/comments`, { text: 'ok' }, jane);
+    assert.deepEqual([status, sent], [404, []]);
+  } finally {
+    clear();
+  }
+});
+
+test('a comment goes to the Kafka extension with the record headers of the protocol', async () => {
+  const clear = configure(BASE);
+  const original = defaultRegistry.get(ib.PUBLISH_ROUTE);
+  const message = commentOn(ONE, SEVEN, { text: 'a private note' });
+  const seen = [];
+  try {
+    defaultRegistry.register(ib.PUBLISH_ROUTE, async (headers, body) => { seen.push([{ ...headers }, body]); return null; }, { isPrivate: true });
+    await ib.publishComment(message, 'notify-person');
+    assert.equal(seen.length, 1);
+    const [headers, body] = seen[0];
+    assert.deepEqual(body, message);
+    assert.deepEqual([headers.topic, headers.type, headers.spec, headers.graph_id], ['notify-person', 'comment', 'ask-person/1', 'contract-review']);
+    // the registry takes a route away from nobody: the stand-in that refuses stays, and nothing calls it unless a
+    // test names a publisher
+    defaultRegistry.register(ib.PUBLISH_ROUTE, async () => { throw new AppException(500, 'Kafka delivery failed - a private note'); }, { isPrivate: true });
+    const lines = await logged(async () => {
+      await assert.rejects(ib.publishComment(message, 'notify-person'), refusedWith(503, 'the comment could not be published'));
+    });
+    assert.deepEqual(lines, ['A comment could not be published - the publisher answered 500']);
+  } finally {
+    if (original !== undefined) defaultRegistry.register(ib.PUBLISH_ROUTE, original.handler, { instances: original.instances, isPrivate: true, interceptor: original.interceptor });
     clear();
   }
 });
@@ -920,7 +1046,7 @@ test('the stream starts at the present and follows the feed', async () => {
     let next = frames(response);
     assert.deepEqual(await next(), ['event: ready', 'data: {"seq":1}'], 'the cursor a device comes back with');
     assert.deepEqual(await next(), [': ping'], 'what the inbox held is not replayed: the list reads it');
-    await ib.store().comment(ONE, 'jane.doe', 'Sam?', 'sam.lee', isoUtc());
+    await note(ONE, 'jane.doe', 'Sam?', 'sam.lee');
     await take(notification(), 'notify-person');
     await ib.feed.pollOnce();
     const live = [await next(), await next(), await next()];
@@ -954,7 +1080,7 @@ test('the feed and a replay continue past a full page', async () => {
   try {
     ib.feed.page = 2;
     await take(question(DEAD));
-    for (let number = 0; number < 4; number += 1) await ib.store().comment(ONE, 'jane.doe', `comment ${number}`, null, isoUtc());
+    for (let number = 0; number < 4; number += 1) await note(ONE, 'jane.doe', `comment ${number}`, null, isoUtc(), hexId(number + 1000));
     await take(notification(), 'notify-person');
     const queue = ib.wakeups.subscribe();
     const told = await ib.feed.pollOnce();
@@ -1213,6 +1339,8 @@ test('the log holds no token, no link and no name', async () => {
       await assert.rejects(take({ ...question(engineUrl), spec: 'ask-person/2\nINFO forged line' }), AppException);
       await assert.rejects(take({ ...question(engineUrl, FOUR), time: 'soon' }), AppException);
       await take({ ...question(engineUrl), type: 'reminder' });
+      await take(commentOn(ONE, SEVEN, { text: "the agent's private note", graph_id: 'contract\nreview' }), 'notify-person');
+      await assert.rejects(take(commentOn(ONE, EIGHT, { refer_to: ' ' }), 'notify-person'), AppException);
       await postJson(`${host}/api/inbox/messages/${ONE}/comments`, { text: 'a private note' }, { 'x-inbox-user': 'jane.doe' });
       await postJson(`${host}/api/inbox/messages/${ONE}/answer`, { answers: [{ id: 'a1', value: '2' }] }, { 'x-inbox-user': 'jane.doe' });
     });
@@ -1221,11 +1349,15 @@ test('the log holds no token, no link and no name', async () => {
       String.raw`Intake refused a message - "ask-person/2\nINFO forged line is not a version this consumer reads"`,
       'Intake refused a question - "time must be an ISO-8601 time"',
       'Intake ignored a message of a type that this version does not read',
+      String.raw`Intake took comment ${SEVEN} of graph "contract\nreview"`,
+      'Intake refused a comment - "refer_to must be a text that is not blank"',
       `Question ${ONE} gained a comment`,
       `Question ${ONE} answer sent - the resume link answered 200, the question is pending`
     ]);
     const written = lines.join('\n');
-    for (const hidden of [TOKEN, engineUrl, 'jane.doe', 'a private note', 'Clause 14']) assert.ok(!written.includes(hidden), hidden);
+    for (const hidden of [TOKEN, engineUrl, 'jane.doe', 'a private note', "the agent's private note", 'autopilot', 'Clause 14']) {
+      assert.ok(!written.includes(hidden), hidden);
+    }
     assert.ok(lines.every((line) => !line.includes('\n')), 'a text that a message supplied stays in its line');
   } finally {
     clear();
@@ -1301,17 +1433,30 @@ function record(overrides = {}) {
   return names.map((name) => values[name]);
 }
 
-const commentRecord = (seq = '13') => ['5', seq, ONE, 'jane.doe', 'Sam?', 'sam.lee', at(60_000)];
+const commentRecord = (seq = '13') => ['5', seq, ONE, 'jane.doe', 'Sam?', 'sam.lee', at(60_000), SEVEN, 'human', 'inbox-dashboard', at(120_000)];
 const WRITE = (...statements) => [ib.SQL_BEGIN, ib.SQL_LOCK, ...statements, ib.SQL_COMMIT];
 
-test('the postgres store takes and returns a connection when it opens', async () => {
+test('the postgres store takes and returns a connection when it opens, and checks the schema', async () => {
   const pool = new FakePool();
   const store = new ib.PostgresInboxStore(pool);
+  pool.queue = [[[ib.SCHEMA_VERSION]]];
   await store.open();
-  assert.deepEqual([pool.connections, pool.released.length, pool.statements()], [1, 1, []]);
+  assert.deepEqual([pool.connections, pool.released.length, pool.statements()], [1, 1, [ib.SQL_SCHEMA]]);
   await store.close();
   assert.ok(pool.ended);
   assert.equal(store.name, 'postgres');
+  // a later version of the schema is one the statements run on; an earlier one stops the boot by name, and the
+  // connection goes back to the pool either way
+  pool.queue = [[[ib.SCHEMA_VERSION + 1]]];
+  await store.open();
+  for (const applied of [[[1]], [[0]], []]) {
+    pool.clear();
+    pool.queue = [applied];
+    const version = applied.length > 0 ? applied[0][0] : 0;
+    await assert.rejects(store.open(), (e) => e instanceof ib.InboxError
+      && e.message === `the inbox's schema is version ${version} and this dashboard needs version 2 - apply schema/postgres.sql, which is safe to repeat`);
+    assert.equal(pool.released.length, 1);
+  }
 });
 
 test('every write is one transaction that begins with the lock', async () => {
@@ -1319,31 +1464,34 @@ test('every write is one transaction that begins with the lock', async () => {
   const store = new ib.PostgresInboxStore(pool);
   const now = '2026-12-22T07:31:00.000Z';
   const fields = ib.rowFields(messageOf('a question'), 'ask-person', now);
-  // a question: its answer is looked for, then it is written
-  pool.queue = [[], [record()]];
+  // a question: its answer and the comment that asks for a follow-up are looked for, then it is written
+  pool.queue = [[], [], [record()]];
   let changed = await store.intake(fields, now);
-  assert.deepEqual(pool.statements(), WRITE(ib.SQL_ANSWER_OF, ib.SQL_INSERT));
+  assert.deepEqual(pool.statements(), WRITE(ib.SQL_ANSWER_OF, ib.SQL_REFERRED, ib.SQL_INSERT));
   assert.deepEqual(pool.log[1][1], [ib.WRITE_LOCK]);
-  assert.deepEqual(pool.log[3][1], ib.insertParameters(fields));
-  assert.equal(pool.log[3][1][9], JSON.stringify(fields.message));
+  assert.deepEqual(pool.log[4][1], ib.insertParameters({ ...fields, assigned_to: null }));
+  assert.equal(pool.log[4][1][9], JSON.stringify(fields.message));
+  assert.equal(pool.log[4][1].length, 19, 'a value for every placeholder');
+  assert.ok(ib.SQL_INSERT.includes('$19') && !ib.SQL_INSERT.includes('$20'));
   assert.deepEqual([changed[0].id, changed[0].seq, changed[0].state], [ONE, 12, 'open']);
   assert.equal(changed[0].sent_at, '2026-12-22T07:30:20.001Z', "a stamp from the driver's Date");
   assert.deepEqual([pool.connections, pool.released], [1, [undefined]], 'one connection, so one transaction, and it goes back to the pool');
-  assert.deepEqual(pool.modes.slice(1, 4), ['array', 'array', 'array'], 'a record is its values in the order of its columns');
+  assert.deepEqual(pool.modes.slice(1, 5), ['array', 'array', 'array', 'array'], 'a record is its values in the order of its columns');
   // a question whose answer is there already is written answered, without its link
   pool.clear();
   const by = { kind: 'human', id: 'jane.doe', via: 'inbox-dashboard' };
-  pool.queue = [[[by, at(30 * 60_000)]], [record({ state: 'answered' })]];
+  pool.queue = [[[by, at(30 * 60_000)]], [['sam.lee']], [record({ state: 'answered' })]];
   await store.intake(fields, now);
-  let written = pool.log[3][1];
+  let written = pool.log[4][1];
   assert.equal(written[12], 'answered');
   assert.ok(!('resume' in JSON.parse(written[9])));
   assert.deepEqual([JSON.parse(written[16]), written[17]], [by, '2026-12-22T08:00:20.001Z']);
+  assert.equal(written[18], 'sam.lee', 'whoever the comment that came before it asks to follow up');
   // a redelivery: the insert returns nothing, and nothing else runs
   pool.clear();
-  pool.queue = [[], []];
+  pool.queue = [[], [], []];
   assert.deepEqual(await store.intake(fields, now), []);
-  assert.deepEqual(pool.statements(), WRITE(ib.SQL_ANSWER_OF, ib.SQL_INSERT));
+  assert.deepEqual(pool.statements(), WRITE(ib.SQL_ANSWER_OF, ib.SQL_REFERRED, ib.SQL_INSERT));
   // an answer: written, then its question is marked by the earliest answer that names it
   pool.clear();
   const answered = ib.rowFields(messageOf('an answer'), 'notify-person', now);
@@ -1374,22 +1522,44 @@ test('every write is one transaction that begins with the lock', async () => {
   assert.deepEqual(pool.statements(), WRITE(ib.SQL_SWEEP_PENDING, ib.SQL_SWEEP_EXPIRED));
   assert.deepEqual([pool.log[2][1], pool.log[3][1]], [[now, '2026-12-22T07:26:00.000Z'], [now, now]]);
   assert.deepEqual(swept.map((row) => row.seq), [20, 21]);
+  // a comment: its question and the comment itself are looked for, it is written, and the question is assigned to
+  // whoever the latest comment that asks for a follow-up names
+  const noted = ib.commentFields(commentOn(ONE, SEVEN, { text: 'Sam?', refer_to: 'sam.lee' }), now);
   pool.clear();
-  pool.queue = [[record()], [commentRecord()], [record({ assigned_to: 'sam.lee', seq: '14' })]];
-  let [comment, row] = await store.comment(ONE, 'jane.doe', 'Sam?', 'sam.lee', now);
-  assert.deepEqual(pool.statements(), WRITE(ib.SQL_QUESTION, ib.SQL_COMMENT, ib.SQL_ASSIGN));
-  assert.deepEqual(pool.log[3][1], [ONE, 'jane.doe', 'Sam?', 'sam.lee', now]);
-  assert.deepEqual([ib.publicComment(comment), row.assigned_to], [
-    { id: 5, seq: 13, question_id: ONE, author: 'jane.doe', text: 'Sam?', refer_to: 'sam.lee', created_at: '2026-12-22T07:31:20.001Z' }, 'sam.lee']);
+  pool.queue = [[record()], [], [commentRecord()], [['sam.lee']], [record({ assigned_to: 'sam.lee', seq: '14' })]];
+  let taken = await store.comment(noted, now);
+  assert.deepEqual(pool.statements(), WRITE(ib.SQL_QUESTION, ib.SQL_COMMENT_HELD, ib.SQL_COMMENT, ib.SQL_REFERRED, ib.SQL_ASSIGN));
+  assert.deepEqual(pool.log[3][1], [SEVEN]);
+  assert.deepEqual(pool.log[4][1], [ONE, 'autopilot', 'Sam?', 'sam.lee', '2026-12-22T07:41:00.000Z', SEVEN, 'ai', 'simple-inbox', now]);
+  assert.ok(ib.SQL_COMMENT.includes('$9') && !ib.SQL_COMMENT.includes('$10'), 'a value for every placeholder');
+  assert.deepEqual(pool.log[6][1], ['sam.lee', now, ONE]);
+  assert.deepEqual([ib.publicComment(taken.comment), taken.question.assigned_to], [
+    { id: 5, seq: 13, question_id: ONE, author: 'jane.doe', text: 'Sam?', refer_to: 'sam.lee', created_at: '2026-12-22T07:31:20.001Z',
+      message_id: SEVEN, kind: 'human', via: 'inbox-dashboard', received_at: '2026-12-22T07:32:20.001Z' }, 'sam.lee']);
+  assert.deepEqual(taken.changes.map((change) => 'type' in change), [false, true]);
+  // the latest such comment names whom the question is assigned to already: the row stays
+  pool.clear();
+  pool.queue = [[record({ assigned_to: 'sam.lee' })], [], [commentRecord()], [['sam.lee']]];
+  taken = await store.comment(noted, now);
+  assert.deepEqual(pool.statements(), WRITE(ib.SQL_QUESTION, ib.SQL_COMMENT_HELD, ib.SQL_COMMENT, ib.SQL_REFERRED));
+  assert.equal(taken.changes.length, 1);
+  // no comment asks for a follow-up: the row stays
+  pool.clear();
+  pool.queue = [[record()], [], [commentRecord()], []];
+  taken = await store.comment(noted, now);
+  assert.deepEqual([pool.statements().at(-2), taken.question.assigned_to], [ib.SQL_REFERRED, null]);
+  // a comment that the inbox holds: nothing is written
   pool.clear();
   pool.queue = [[record()], [commentRecord()]];
-  [comment, row] = await store.comment(ONE, 'jane.doe', 'Noted.', null, now);
-  assert.deepEqual(pool.statements(), WRITE(ib.SQL_QUESTION, ib.SQL_COMMENT), 'nobody is asked: the row stays');
-  assert.deepEqual([comment.id, row.assigned_to], [5, null]);
+  taken = await store.comment(noted, now);
+  assert.deepEqual(pool.statements(), WRITE(ib.SQL_QUESTION, ib.SQL_COMMENT_HELD));
+  assert.deepEqual([taken.comment.id, taken.question.id, taken.changes], [5, ONE, []]);
+  // a comment whose question has not arrived is kept, and nobody is looked for
   pool.clear();
-  pool.queue = [[]];
-  assert.equal(await store.comment(NINE, 'jane.doe', 'Why?', null, now), null);
-  assert.deepEqual(pool.statements(), WRITE(ib.SQL_QUESTION));
+  pool.queue = [[], [], [commentRecord()]];
+  taken = await store.comment(noted, now);
+  assert.deepEqual(pool.statements(), WRITE(ib.SQL_QUESTION, ib.SQL_COMMENT_HELD, ib.SQL_COMMENT));
+  assert.deepEqual([taken.question, taken.changes.length], [null, 1]);
   written = pool.statements().filter((sql) => sql.includes('$'));
   assert.ok(written.every((sql) => !sql.includes('%s')));
 });
@@ -1508,8 +1678,10 @@ test('the boot opens the store and starts the feed and the sweep', async () => {
     assert.equal(ib.store().name, 'memory');
     assert.ok(ib.feedRunning() && ib.sweepRunning());
     assert.ok(lines[0].startsWith('The inbox is in memory'), lines[0]);
-    assert.equal(lines[1], 'yaml.kafka.flow.adapter names no adapter file - nothing reaches inbox.intake');
-    assert.equal(lines[2], 'inbox-dashboard ready - store memory (feed from 0), stream /api/inbox/events, poll 1000 ms, sweep 15000 ms, auth none');
+    assert.equal(lines[1], 'yaml.kafka.flow.adapter names no adapter file - nothing reaches inbox.intake, and a comment that is written here '
+      + 'is not published');
+    assert.equal(lines[2], 'inbox-dashboard ready - store memory (feed from 0), stream /api/inbox/events, poll 1000 ms, sweep 15000 ms, auth none, '
+      + 'comments kept here');
   } finally {
     await ib.closeStreams();
     await ib.shutdown();
@@ -1594,14 +1766,19 @@ test('the states and the pages hold on a live postgres', { skip: !LIVE && 'set I
   const Pool = pg.Pool ?? pg.default?.Pool;
   const pool = new Pool({ connectionString: LIVE, max: 8 });
   const store = new ib.PostgresInboxStore(pool);
+  // the schema first: the store does not open on a database that holds an earlier version, or none
+  await pool.query(readFileSync(SCHEMA, 'utf8'));
+  await pool.query(readFileSync(TRANSCRIPT_SCHEMA, 'utf8'));
   await store.open();
   const empty = async () => {
     await pool.query('TRUNCATE inbox, inbox_comment RESTART IDENTITY');
     await pool.query('ALTER SEQUENCE inbox_seq RESTART');
   };
   try {
+    // applied again, the schema changes nothing
     await pool.query(readFileSync(SCHEMA, 'utf8'));
-    await pool.query(readFileSync(TRANSCRIPT_SCHEMA, 'utf8'));
+    const { rows: versions } = await pool.query('SELECT version FROM inbox_schema ORDER BY version');
+    assert.deepEqual(versions.map((held) => held.version), [1, 2]);
     for (const c of VECTORS.state_cases) {
       await empty();
       await runStateCase(store, c);
@@ -1611,7 +1788,6 @@ test('the states and the pages hold on a live postgres', { skip: !LIVE && 'set I
       for (const held of c.rows) {
         const row = pageRow(held);
         await pool.query(ib.SQL_INSERT, ib.insertParameters(row));
-        await pool.query('UPDATE inbox SET assigned_to = $1 WHERE id = $2', [row.assigned_to, row.id]);
       }
       for (const query of c.queries) {
         const asked = ib.messagesQuery(query.query);
@@ -1638,6 +1814,21 @@ test('the states and the pages hold on a live postgres', { skip: !LIVE && 'set I
       'every question is answered and holds no link');
     assert.deepEqual(rows.map((row) => row.seq), [...rows.map((row) => row.seq)].sort((a, b) => a - b), 'the oldest change first');
     assert.deepEqual(await store.conversations(null, 1, 'no-such-case', null), []);
+    // a comment that two instances write at once - the one that published it and the one that read it back from the
+    // topic - is kept once; and a comment and its question that arrive together leave the question assigned,
+    // whichever commits first
+    await empty();
+    const pairs = [];
+    for (let pair = 1; pair < 25; pair += 1) {
+      const asked = { ...messageOf('a question'), id: hex(pair) };
+      const said = ib.commentFields(commentOn(asked.id, hex(pair + 2000)), now);
+      pairs.push(store.comment(said, now), store.intake(ib.rowFields(asked, 'ask-person', now), now), store.comment(said, now));
+    }
+    await Promise.all(pairs);
+    const [assignedRows, keptComments] = await store.since(0, 1000);
+    assert.equal(keptComments.length, 24, 'each comment once');
+    assert.deepEqual(keptComments.map((held) => held.message_id).sort(), Array.from({ length: 24 }, (_unused, index) => hex(index + 2001)));
+    assert.deepEqual(assignedRows.filter((row) => row.assigned_to !== 'human').map((row) => row.id), [], 'every question is assigned');
     // the rows and the comments after a cursor are read on one snapshot. Between the two statements another instance
     // writes a notification and then a comment: read each on its own, the comment would be told without the row
     // before it, and a reader that continues from the comment's sequence would never be told the row
@@ -1646,7 +1837,7 @@ test('the states and the pages hold on a live postgres', { skip: !LIVE && 'set I
     const cursor = await store.latest();
     const between = async () => {
       await store.intake(ib.rowFields({ ...messageOf('a notification that follows a question'), id: hex(2), question_id: hex(1) }, 'notify-person', now), now);
-      await store.comment(hex(1), 'jane.doe', 'Noted.', null, now);
+      await store.comment(ib.commentFields(commentOn(hex(1), SEVEN, { text: 'Noted.', refer_to: null }), now), now);
     };
     const interleaved = {
       connect: async () => {

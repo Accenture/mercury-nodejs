@@ -1,15 +1,21 @@
 /**
- * The Inbox dashboard - a gateway of the ask-a-person protocol (RFC-0022 in mercury-composable,
+ * The Inbox dashboard - a gateway of the ask-a-person protocol (ADR-0043 in mercury-composable,
  * draft-design-specs/ask-a-person-protocol.md, sections 10 and 12) and the backend of the Inbox dashboard UI
  * (RFC-0024). It keeps the record of every question, answer and notification that an engine publishes, sends a
- * signed-in person's answer to a question's resume link, and keeps the comments people leave on a question. The
- * Node.js twin of mercury-python's extensions/inbox-dashboard.
+ * signed-in person's answer to a question's resume link, and keeps the comments on a question: the ones people write
+ * here, which it publishes, and the ones of every other gateway. The Node.js twin of mercury-python's
+ * extensions/inbox-dashboard.
  *
  * - Intake. The Kafka flow adapter of extensions/minimalist-kafka binds the question topic and the notify topic to
  *   inbox.intake, under this application's consumer group. The function checks a message by the protocol's rule for
  *   a consumer - accept it, ignore a type it does not know, refuse another version - writes it to the inbox and wakes
  *   the feed. Messages have no order and may repeat, so a message whose id is known changes nothing and an answer may
  *   arrive before its question.
+ * - Comments. A comment is the protocol's fourth message type, which a gateway publishes to the notify topic. One
+ *   that a person writes here is published to inbox.comment.topic first and kept then, under its message id; one
+ *   that another gateway published arrives at the intake and is kept the same way, so a comment that comes back from
+ *   the topic changes nothing. A comment that names whom it asks to follow up assigns its question: the latest such
+ *   comment decides, by the comment's time, whichever arrives first.
  * - States. A question is open until a person submits an answer here (pending) or its answer message arrives
  *   (answered), whichever gateway collected the answer; it is expired once expires_at has passed while it was open. A
  *   reply that the engine does not accept returns the question to open.
@@ -31,9 +37,10 @@
  * Run:  node dist/src/cli.js extensions/inbox-dashboard/inbox-dashboard.mjs -Dinbox.store=postgres
  *
  * The pure half - what the intake writes for a message, how a question's state moves, the request an answer sends,
- * what the list is asked for and the page it returns - is held by test/vectors/inbox-dashboard-vectors.json, byte for
- * byte the file of the Python pack.
+ * the comment a person's text is published as, what the list is asked for and the page it returns - is held by
+ * test/vectors/inbox-dashboard-vectors.json, byte for byte the file of the Python pack.
  */
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -54,6 +61,8 @@ export const SPEC = 'ask-person/1';
 export const QUESTION = 'question';
 export const ANSWER = 'answer';
 export const NOTIFICATION = 'notification';
+// the fourth type: a gateway's, kept with its question and not as a row of the inbox
+export const COMMENT = 'comment';
 export const TYPES = [QUESTION, ANSWER, NOTIFICATION];
 export const OPEN = 'open';
 export const PENDING = 'pending';
@@ -63,6 +72,10 @@ export const STATES = [OPEN, PENDING, ANSWERED, EXPIRED];
 // what this gateway states as answered_by.via, and the kind of everyone who answers through it
 export const VIA = 'inbox-dashboard';
 export const HUMAN = 'human';
+// what a comment says of its writer when its by leaves a part out
+export const UNKNOWN = 'unknown';
+// the version of schema/postgres.sql that the statements below are written for
+export const SCHEMA_VERSION = 2;
 
 export const INTAKE_ROUTE = 'inbox.intake';
 export const HEALTH_ROUTE = 'inbox.health';
@@ -76,6 +89,9 @@ export const COMMENT_ROUTE = 'inbox.comment';
 export const TRANSCRIPTS_ROUTE = 'inbox.transcripts';
 export const TRANSCRIPT_ROUTE = 'inbox.transcript';
 export const EVENTS_PATH = '/api/inbox/events';
+// the pack's Kafka extension publishes a comment, and answers when the broker has taken the record
+export const PUBLISH_ROUTE = 'simple.kafka.notification';
+export const PUBLISH_TIMEOUT_MS = 10_000;
 
 // what the identity function answers with, and the header a page names its user by in development
 export const SESSION_WHO = 'who';
@@ -129,6 +145,8 @@ export const OAUTH2_JWKS_URL = 'inbox.oauth2.jwks-url';
 export const OAUTH2_CLIENT_ID = 'inbox.oauth2.client-id';
 export const OAUTH2_SCOPES = 'inbox.oauth2.scopes';
 export const REPLY_TIMEOUT = 'inbox.reply.timeout';
+export const COMMENT_TOPIC = 'inbox.comment.topic';
+export const DEFAULT_COMMENT_TOPIC = 'notify-person';
 export const TITLE = 'inbox.title';
 export const ADAPTER = 'yaml.kafka.flow.adapter';
 // the host's key of the keep-alive interval of a Server-Sent Events reply, which is also how often a quiet stream of
@@ -142,6 +160,7 @@ export const MISSING_KAFKA = `${ADAPTER} names an adapter file but minimalist-ka
   + 'nor in extensions/minimalist-kafka beside its folder';
 // what a caller is told when the store cannot be read or written: a 503 by type, never the store's own message
 const INBOX_UNAVAILABLE = 'the inbox is not available';
+const NOT_PUBLISHED = 'the comment could not be published';
 const TRANSCRIPTS_UNAVAILABLE = 'the transcript audit store is not available';
 
 // how a number is read, the same in both packs and in every extension. The white space ignored around a number and a
@@ -451,6 +470,8 @@ export function loadSettings(config) {
     oauth2ClientId: clientId,
     oauth2Scopes: text(config, OAUTH2_SCOPES, 'openid profile email'),
     replyTimeoutMs: timeout(config, REPLY_TIMEOUT, '10s'),
+    // the notify topic that a comment written here is published to
+    commentTopic: text(config, COMMENT_TOPIC) || DEFAULT_COMMENT_TOPIC,
     title: text(config, TITLE, 'Inbox')
   };
 }
@@ -468,9 +489,11 @@ export function currentSettings() {
 
 // --- the rows ---------------------------------------------------------------------------------
 //
-// A row of the inbox is a message as it was received and, for a question, its state; a comment is a person's note
-// on a question, with the person asked to follow up when it names one. Both are plain maps under the names of the
-// schema's columns, and a row is told from a comment by its type.
+// A row of the inbox is a message as it was received and, for a question, its state; a comment is a note on a
+// question, of this dashboard or of another gateway: who wrote it, of which kind and through which gateway, its time
+// as that gateway wrote it, whoever it asks to follow up when it names one, and the id of the message it travelled
+// as - a comment that schema version 1 wrote has none, since it was never published. Both are plain maps under the
+// names of the schema's columns, and a row is told from a comment by its type.
 
 const isRow = (change) => Object.hasOwn(change, 'type');
 
@@ -507,7 +530,8 @@ export function publicRow(row) {
 export function publicComment(comment) {
   return {
     id: comment.id, seq: comment.seq, question_id: comment.question_id, author: comment.author, text: comment.text,
-    refer_to: comment.refer_to, created_at: comment.created_at
+    refer_to: comment.refer_to, created_at: comment.created_at, message_id: comment.message_id ?? null,
+    kind: comment.kind ?? null, via: comment.via ?? null, received_at: comment.received_at ?? null
   };
 }
 
@@ -529,7 +553,8 @@ const COMMON = ['id', 'time', 'graph_id', 'correlation_id'];
 const NEEDS = new Map([
   [QUESTION, ['description', 'summary', 'items', 'screening', 'expires_at', 'resume']],
   [ANSWER, ['question_id', 'answers', 'answered_by']],
-  [NOTIFICATION, ['summary']]
+  [NOTIFICATION, ['summary']],
+  [COMMENT, ['question_id', 'text', 'by']]
 ]);
 
 /**
@@ -615,17 +640,66 @@ function questionOf(message, kind) {
 }
 
 /**
- * The row an accepted message is written as - every field of a row but its change sequence - or an
- * AppException(400) naming what the inbox cannot keep. A question starts open; what its state is when it is written
- * is the store's to settle.
+ * What every message the inbox keeps is known by: its id, and its time as a stamp, which is returned - or an
+ * AppException(400). Its graph and its case are texts that say something.
  */
-export function rowFields(message, topic, now) {
+function identityOf(message) {
   if (!isMessageId(message.id)) throw bad('id must be 32 hexadecimal characters');
   const sentAt = stampOf(message.time);
   if (sentAt === null) throw bad('time must be an ISO-8601 time');
   for (const name of ['graph_id', 'correlation_id']) {
     if (!said(message[name])) throw bad(`${name} must be a text that is not blank`);
   }
+  return sentAt;
+}
+
+/**
+ * A part of a comment's by - who, of which kind, through which gateway - without the white space around it, or
+ * unknown when the comment leaves it out.
+ */
+const partOf = (by, name) => (said(own(by, name)) ? trimmed(by[name]) : UNKNOWN);
+
+/**
+ * The comment an accepted comment message is written as - every field of a comment but its number and its change
+ * sequence - or an AppException(400) naming what the inbox cannot keep. The text is kept as written; a name is kept
+ * without the white space around it.
+ */
+export function commentFields(message, now) {
+  const sentAt = identityOf(message);
+  if (!isMessageId(message.question_id)) throw bad('question_id must be 32 hexadecimal characters');
+  if (!said(message.text)) throw bad('text must be a text that is not blank');
+  const by = message.by;
+  if (!isMap(by)) throw bad('by must be a map');
+  const referTo = message.refer_to;
+  if (!missing(referTo) && !said(referTo)) throw bad('refer_to must be a text that is not blank');
+  return {
+    question_id: message.question_id, author: partOf(by, 'id'), text: message.text,
+    refer_to: missing(referTo) ? null : trimmed(referTo), created_at: sentAt, message_id: message.id,
+    kind: partOf(by, 'kind'), via: partOf(by, 'via'), received_at: now
+  };
+}
+
+/**
+ * The comment a person's text is published as: the protocol's comment message for the question, by that person
+ * through this gateway, with whoever it asks to follow up when it names one.
+ */
+export function commentMessage(question, written, referTo, who, messageId, now) {
+  const message = {
+    spec: SPEC, type: COMMENT, id: messageId, time: now, graph_id: question.graph_id,
+    correlation_id: question.correlation_id, question_id: question.id, text: written,
+    by: { kind: HUMAN, id: who, via: VIA }
+  };
+  if (referTo !== null) message.refer_to = referTo;
+  return message;
+}
+
+/**
+ * The row an accepted message is written as - every field of a row but its change sequence - or an
+ * AppException(400) naming what the inbox cannot keep. A question starts open; what its state is when it is written
+ * is the store's to settle.
+ */
+export function rowFields(message, topic, now) {
+  const sentAt = identityOf(message);
   const node = message.node ?? null;
   if (node !== null && !isText(node)) throw bad('node must be text');
   const turn = turnOf(message);
@@ -649,18 +723,21 @@ export const expired = (expiresAt, now) => !missing(expiresAt) && expiresAt < no
 /**
  * A question's row as it is first written. Its answer - who answered and when, as the answer message says - may have
  * arrived before it, and then the question is answered at once; and it may arrive past its expiry. In both cases the
- * wait is over and the resume link is not kept.
+ * wait is over and the resume link is not kept. A comment may have arrived before it too: the question is assigned
+ * to whoever the latest comment that asks for a follow-up names.
  */
-export function settleQuestion(fields, answer, now) {
+export function settleQuestion(fields, answer, now, assignedTo = null) {
   if (answer !== null) {
     const [answeredBy, answeredAt] = answer;
     return {
       ...fields, state: ANSWERED, message: withoutResume(fields.message),
-      answered_by: isMap(answeredBy) ? { ...answeredBy } : null, answered_at: answeredAt
+      answered_by: isMap(answeredBy) ? { ...answeredBy } : null, answered_at: answeredAt, assigned_to: assignedTo
     };
   }
-  if (expired(fields.expires_at, now)) return { ...fields, state: EXPIRED, message: withoutResume(fields.message) };
-  return { ...fields };
+  if (expired(fields.expires_at, now)) {
+    return { ...fields, state: EXPIRED, message: withoutResume(fields.message), assigned_to: assignedTo };
+  }
+  return { ...fields, assigned_to: assignedTo };
 }
 
 /**
@@ -726,6 +803,18 @@ function bySeq(a, b) {
 /** Messages by their time and then their id, oldest first. */
 function bySent(a, b) {
   if (a.sent_at !== b.sent_at) return a.sent_at < b.sent_at ? -1 : 1;
+  if (a.id === b.id) return 0;
+  return a.id < b.id ? -1 : 1;
+}
+
+/**
+ * Comments by their time, then their message id - a comment of schema version 1 has none and comes first - then
+ * their number, oldest first.
+ */
+function byWritten(a, b) {
+  if (a.created_at !== b.created_at) return a.created_at < b.created_at ? -1 : 1;
+  const [left, right] = [a.message_id ?? '', b.message_id ?? ''];
+  if (left !== right) return left < right ? -1 : 1;
   if (a.id === b.id) return 0;
   return a.id < b.id ? -1 : 1;
 }
@@ -912,16 +1001,21 @@ export function replayOf(rows, comments, since, limit) {
 //   open(), close()
 //   intake(fields, now)       write an accepted message and return the rows it changed: none for a message whose id
 //                             the inbox holds; the row, and for an answer its question's row when that row changes. A
-//                             question is written by settleQuestion. A question's answer is the earliest answer
-//                             message that names it, by the message's time and then its id, whichever arrives first
+//                             question is written by settleQuestion, assigned to whoever the latest comment that
+//                             asks for a follow-up names. A question's answer is the earliest answer message that
+//                             names it, by the message's time and then its id, whichever arrives first
 //   pending(id, who, now)     mark an open question that has not expired as pending, by the person who submitted;
 //                             null when the question is not open any more
 //   reopen(id, now)           return a pending question to open; null when it is not pending
 //   sweep(now, pendingBefore) return to open every question that has been pending since before the instant, then
 //                             mark every open question whose expiry has passed as expired, without its resume link
-//   comment(id, author, text, referTo, now)
-//                             add a comment to a question and, when it names a person, assign the question to that
-//                             person - the comment and the row; null when the inbox holds no such question
+//   comment(fields, now)      write a comment - one written here or one read from the notify topic - under its
+//                             message id: a comment whose message id the inbox holds changes nothing. Its question
+//                             may not have arrived. A question that is there is assigned to whoever the latest
+//                             comment that asks for a follow-up names - by the comment's time, then its message id -
+//                             when that is not who it is assigned to. Answers with { comment, question, changes }:
+//                             the comment as the inbox holds it, its question's row as it stands - null while the
+//                             question has not arrived - and what the write changed, in order
 //   get(id), detail(id), page(query)
 //   since(seq, limit)         the rows and the comments whose sequence passed the cursor, each oldest change first,
 //                             both as of one instant: a change of one kind is never told before an earlier change of
@@ -990,6 +1084,20 @@ export class MemoryInboxStore {
     return earliest;
   }
 
+  /**
+   * Whoever the latest comment that asks for a follow-up names: by the comment's time, then its message id, then the
+   * order it was written in; null when no comment asks.
+   */
+  referred(questionId) {
+    let latest = null;
+    for (const comment of this.comments) {
+      if (comment.question_id === questionId && comment.refer_to !== null && (latest === null || byWritten(comment, latest) > 0)) {
+        latest = comment;
+      }
+    }
+    return latest === null ? null : latest.refer_to;
+  }
+
   putConversation(conversation, turns) {
     const key = String(conversation.conversation);
     this.conversationRows.set(key, { ...conversation });
@@ -1001,7 +1109,8 @@ export class MemoryInboxStore {
     let written = { ...fields };
     if (fields.type === QUESTION) {
       const answer = this.answerOf(fields.id);
-      written = settleQuestion(fields, answer === null ? null : [answer.message.answered_by, answer.sent_at], now);
+      const found = answer === null ? null : [answer.message.answered_by, answer.sent_at];
+      written = settleQuestion(fields, found, now, this.referred(fields.id));
     }
     const row = this.keep(newRow(this.bump(), written));
     const changed = [row];
@@ -1042,16 +1151,20 @@ export class MemoryInboxStore {
     return changed;
   }
 
-  async comment(questionId, author, written, referTo, now) {
-    let row = this.rows.get(questionId);
-    if (row === undefined || row.type !== QUESTION) return null;
-    const comment = {
-      id: this.comments.length + 1, seq: this.bump(), question_id: questionId, author, text: written, refer_to: referTo,
-      created_at: now
-    };
+  async comment(fields, now) {
+    const found = this.rows.get(fields.question_id);
+    let question = found !== undefined && found.type === QUESTION ? found : null;
+    const held = this.comments.find((comment) => comment.message_id === fields.message_id);
+    if (held !== undefined) return { comment: held, question, changes: [] };
+    const comment = { id: this.comments.length + 1, seq: this.bump(), ...fields };
     this.comments.push(comment);
-    if (referTo !== null) row = this.keep({ ...row, seq: this.bump(), assigned_to: referTo, updated_at: now });
-    return [comment, row];
+    const changes = [comment];
+    const asked = this.referred(comment.question_id);
+    if (question !== null && asked !== null && asked !== question.assigned_to) {
+      question = this.keep({ ...question, seq: this.bump(), assigned_to: asked, updated_at: now });
+      changes.push(question);
+    }
+    return { comment, question, changes };
   }
 
   async get(messageId) {
@@ -1062,7 +1175,7 @@ export class MemoryInboxStore {
     const row = this.rows.get(messageId);
     if (row === undefined) return null;
     if (row.type !== QUESTION) return { message: row, answer: null, comments: [], notifications: [] };
-    const comments = this.comments.filter((comment) => comment.question_id === messageId);
+    const comments = this.comments.filter((comment) => comment.question_id === messageId).sort(byWritten);
     const notifications = [...this.rows.values()]
       .filter((other) => other.type === NOTIFICATION && other.question_id === messageId).sort(bySent);
     return {
@@ -1124,7 +1237,9 @@ export class MemoryInboxStore {
 export const COLUMNS = 'id, seq, type, question_id, graph_id, correlation_id, node, turn, topic, summary, message, '
   + 'sent_at, received_at, state, screening, expires_at, updated_at, assigned_to, pending_by, '
   + 'pending_at, answered_by, answered_at';
-export const COMMENT_COLUMNS = 'id, seq, question_id, author, text, refer_to, created_at';
+export const COMMENT_COLUMNS = 'id, seq, question_id, author, text, refer_to, created_at, message_id, kind, via, received_at';
+// the newest version of the schema that was applied: the store opens on SCHEMA_VERSION or later
+export const SQL_SCHEMA = 'SELECT COALESCE(max(version), 0) FROM inbox_schema';
 export const SQL_BEGIN = 'BEGIN';
 export const SQL_COMMIT = 'COMMIT';
 export const SQL_ROLLBACK = 'ROLLBACK';
@@ -1135,10 +1250,10 @@ export const SQL_ANSWER_OF = "SELECT message -> 'answered_by', sent_at FROM inbo
   + "WHERE type = 'answer' AND question_id = $1 ORDER BY sent_at, id LIMIT 1";
 export const SQL_INSERT = 'INSERT INTO inbox (id, seq, type, question_id, graph_id, correlation_id, node, turn, topic, '
   + 'summary, message, sent_at, received_at, state, screening, expires_at, updated_at, '
-  + 'answered_by, answered_at) '
+  + 'answered_by, answered_at, assigned_to) '
   + "VALUES ($1, nextval('inbox_seq'), $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, "
   + '$11::timestamptz, $12::timestamptz, $13, $14, $15::timestamptz, $16::timestamptz, $17::jsonb, '
-  + `$18::timestamptz) ON CONFLICT (id) DO NOTHING RETURNING ${COLUMNS}`;
+  + `$18::timestamptz, $19) ON CONFLICT (id) DO NOTHING RETURNING ${COLUMNS}`;
 export const SQL_MARK_ANSWERED = "UPDATE inbox SET seq = nextval('inbox_seq'), state = 'answered', answered_by = $1::jsonb, "
   + "answered_at = $2::timestamptz, message = message - 'resume', updated_at = $3::timestamptz "
   + "WHERE id = $4 AND type = 'question' AND (state <> 'answered' "
@@ -1159,8 +1274,16 @@ export const SQL_SWEEP_EXPIRED = "UPDATE inbox SET seq = nextval('inbox_seq'), s
   + "WHERE type = 'question' AND state = 'open' AND expires_at < $2::timestamptz "
   + `RETURNING ${COLUMNS}`;
 export const SQL_QUESTION = `SELECT ${COLUMNS} FROM inbox WHERE id = $1 AND type = 'question'`;
-export const SQL_COMMENT = 'INSERT INTO inbox_comment (seq, question_id, author, text, refer_to, created_at) '
-  + `VALUES (nextval('inbox_seq'), $1, $2, $3, $4, $5::timestamptz) RETURNING ${COMMENT_COLUMNS}`;
+// a comment is kept once, under its message id: the write looks for it first, inside the lock
+export const SQL_COMMENT_HELD = `SELECT ${COMMENT_COLUMNS} FROM inbox_comment WHERE message_id = $1`;
+export const SQL_COMMENT = 'INSERT INTO inbox_comment (seq, question_id, author, text, refer_to, created_at, message_id, '
+  + 'kind, via, received_at) '
+  + "VALUES (nextval('inbox_seq'), $1, $2, $3, $4, $5::timestamptz, $6, $7, $8, $9::timestamptz) "
+  + `RETURNING ${COMMENT_COLUMNS}`;
+// whoever the latest comment that asks for a follow-up names: by the comment's time, then its message id - a comment
+// of schema version 1 has none and comes first - then its number
+export const SQL_REFERRED = 'SELECT refer_to FROM inbox_comment WHERE question_id = $1 AND refer_to IS NOT NULL '
+  + 'ORDER BY created_at DESC, message_id DESC NULLS LAST, id DESC LIMIT 1';
 export const SQL_ASSIGN = "UPDATE inbox SET seq = nextval('inbox_seq'), assigned_to = $1, updated_at = $2::timestamptz "
   + `WHERE id = $3 AND type = 'question' RETURNING ${COLUMNS}`;
 export const SQL_GET = `SELECT ${COLUMNS} FROM inbox WHERE id = $1`;
@@ -1235,10 +1358,11 @@ export function rowFromRecord(record) {
 }
 
 export function commentFromRecord(record) {
-  const [id, seq, questionId, author, written, referTo, createdAt] = record;
+  const [id, seq, questionId, author, written, referTo, createdAt, messageId, kind, via, receivedAt] = record;
   return {
     id: exact(id), seq: exact(seq), question_id: String(questionId), author: String(author), text: String(written),
-    refer_to: referTo ?? null, created_at: stamp(createdAt) ?? ''
+    refer_to: referTo ?? null, created_at: stamp(createdAt) ?? '', message_id: messageId ?? null, kind: kind ?? null,
+    via: via ?? null, received_at: stamp(receivedAt)
   };
 }
 
@@ -1275,7 +1399,15 @@ export function insertParameters(fields) {
   return [
     fields.id, fields.type, fields.question_id, fields.graph_id, fields.correlation_id, fields.node, fields.turn, fields.topic,
     fields.summary, compact(fields.message), fields.sent_at, fields.received_at, fields.state, fields.screening, fields.expires_at,
-    fields.updated_at, compact(fields.answered_by), fields.answered_at ?? null
+    fields.updated_at, compact(fields.answered_by), fields.answered_at ?? null, fields.assigned_to ?? null
+  ];
+}
+
+/** The values of SQL_COMMENT for a comment's fields, in the statement's order. */
+export function commentParameters(fields) {
+  return [
+    fields.question_id, fields.author, fields.text, fields.refer_to, fields.created_at, fields.message_id, fields.kind,
+    fields.via, fields.received_at
   ];
 }
 
@@ -1305,10 +1437,24 @@ export class PostgresInboxStore {
     this.pool = pool; // pg.Pool, or a recording fake in the tests
   }
 
+  /**
+   * A connection taken and returned: a database that does not answer stops the boot by name. The schema that was
+   * applied is the version the statements are written for, or a later one: an earlier one stops the boot by name
+   * too, since its first comment would fail on a column.
+   */
   async open() {
-    // a connection taken and returned: a database that does not answer stops the boot by name
     const client = await this.pool.connect();
-    client.release();
+    let found;
+    try {
+      found = await records(client, SQL_SCHEMA);
+    } finally {
+      client.release();
+    }
+    const version = Number(found[0]?.[0] ?? 0);
+    if (version < SCHEMA_VERSION) {
+      throw new InboxError(`the inbox's schema is version ${version} and this dashboard needs version ${SCHEMA_VERSION} - `
+        + 'apply schema/postgres.sql, which is safe to repeat');
+    }
   }
 
   async close() {
@@ -1359,7 +1505,9 @@ export class PostgresInboxStore {
       let written = { ...fields };
       if (fields.type === QUESTION) {
         const found = await records(client, SQL_ANSWER_OF, [fields.id]);
-        written = settleQuestion(fields, found.length > 0 ? [json(found[0][0]), stamp(found[0][1]) ?? ''] : null, now);
+        const answer = found.length > 0 ? [json(found[0][0]), stamp(found[0][1]) ?? ''] : null;
+        const asked = await records(client, SQL_REFERRED, [fields.id]);
+        written = settleQuestion(fields, answer, now, asked.length > 0 ? asked[0][0] : null);
       }
       const inserted = await records(client, SQL_INSERT, insertParameters(written));
       if (inserted.length === 0) return [];
@@ -1394,13 +1542,25 @@ export class PostgresInboxStore {
     });
   }
 
-  async comment(questionId, author, written, referTo, now) {
+  async comment(fields, now) {
     return this.write(async (client) => {
-      let question = await records(client, SQL_QUESTION, [questionId]);
-      if (question.length === 0) return null;
-      const comment = await records(client, SQL_COMMENT, [questionId, author, written, referTo, now]);
-      if (referTo !== null) question = await records(client, SQL_ASSIGN, [referTo, now, questionId]);
-      return [commentFromRecord(comment[0]), rowFromRecord(question[0])];
+      const found = await records(client, SQL_QUESTION, [fields.question_id]);
+      let question = found.length > 0 ? rowFromRecord(found[0]) : null;
+      const held = await records(client, SQL_COMMENT_HELD, [fields.message_id]);
+      if (held.length > 0) return { comment: commentFromRecord(held[0]), question, changes: [] };
+      const written = await records(client, SQL_COMMENT, commentParameters(fields));
+      const comment = commentFromRecord(written[0]);
+      const changes = [comment];
+      if (question !== null) {
+        const asked = await records(client, SQL_REFERRED, [question.id]);
+        const named = asked.length > 0 ? asked[0][0] : null;
+        if (named !== null && named !== question.assigned_to) {
+          const marked = await records(client, SQL_ASSIGN, [named, now, question.id]);
+          question = rowFromRecord(marked[0]);
+          changes.push(question);
+        }
+      }
+      return { comment, question, changes };
     });
   }
 
@@ -1666,19 +1826,28 @@ let sweeper = new Timed();
 // the registry the functions are registered on, which is where each of them asks the identity function
 let registry = defaultRegistry;
 let postOffice = null;
+// what publishes a comment that was written here: publishComment once the Kafka extension is adopted, and nothing in
+// an application that reads no topic - its comments stay in it
+let publisher = null;
 
 export function store() {
   theStore ??= new MemoryInboxStore();
   return theStore;
 }
 
-/** A test hook: a fresh store, fresh wake-ups, a fresh feed and no verifier. */
+/** A test hook: a fresh store, fresh wake-ups, a fresh feed, no verifier and no publisher of comments. */
 export function reset(freshStore = new MemoryInboxStore()) {
   theStore = freshStore;
   wakeups = new Wakeups();
   feed = new Feed();
   sweeper = new Timed();
   verifier = undefined;
+  publisher = null;
+}
+
+/** What publishes a comment that was written here, or null for none: set when the Kafka extension is adopted. */
+export function publishWith(publish) {
+  publisher = publish;
 }
 
 /**
@@ -1711,9 +1880,10 @@ const inALine = (reason) => JSON.stringify(firstCharacters(reason, 200));
 
 /**
  * Take a record of the question topic or the notify topic from the Kafka flow adapter: the dataset an engine's flow
- * receives, whose body is the message and whose metadata names the topic. An accepted message is written and the
- * feed is woken; a type this version does not read is ignored; a message that is refused answers 400 with the
- * reason, which the adapter's retries end in the binding's dead-letter topic.
+ * receives, whose body is the message and whose metadata names the topic. An accepted message is written - a
+ * question, an answer or a notification as a row, a comment with its question - and the feed is woken; a type this
+ * version does not read is ignored; a message that is refused answers 400 with the reason, which the adapter's
+ * retries end in the binding's dead-letter topic.
  */
 export async function intake(_headers, body) {
   const dataset = isMap(body) ? body : {};
@@ -1728,17 +1898,18 @@ export async function intake(_headers, body) {
     log.warn(`Intake refused a message - ${inALine(reason)}`);
     throw bad(reason);
   }
+  const kind = String(message.type);
   const now = isoUtc();
   let fields;
   try {
-    fields = rowFields(message, isText(topic) ? topic : '', now);
+    fields = kind === COMMENT ? commentFields(message, now) : rowFields(message, isText(topic) ? topic : '', now);
   } catch (error) {
-    if (error instanceof AppException) log.warn(`Intake refused a ${message.type} - ${inALine(error.message)}`);
+    if (error instanceof AppException) log.warn(`Intake refused a ${kind} - ${inALine(error.message)}`);
     throw error;
   }
   let changed;
   try {
-    changed = await store().intake(fields, now);
+    changed = kind === COMMENT ? (await store().comment(fields, now)).changes : await store().intake(fields, now);
   } catch (error) {
     // the adapter retries, and its dead-letter topic keeps what the retries do not write
     log.warn(`Intake could not write the inbox - ${failure(error)}`);
@@ -1746,9 +1917,9 @@ export async function intake(_headers, body) {
   }
   if (changed.length > 0) {
     feed.kick();
-    log.info(`Intake took ${fields.type} ${fields.id} of graph ${inALine(fields.graph_id)}`);
+    log.info(`Intake took ${kind} ${message.id} of graph ${inALine(message.graph_id)}`);
   }
-  return { accepted: true, type: fields.type, id: fields.id, changed: changed.length };
+  return { accepted: true, type: kind, id: message.id, changed: changed.length };
 }
 
 export async function inboxHealth(headers) {
@@ -2161,25 +2332,60 @@ export async function inboxAnswer(_headers, body) {
 }
 
 /**
- * POST /api/inbox/messages/{id}/comments with {text, refer_to}: a comment on a question by the signed-in person. A
- * refer_to asks that person to follow up: the question is assigned to them, and whoever may answer it may still
- * answer it.
+ * Hand a comment to the pack's Kafka extension for the notify topic, with the record headers of the protocol - the
+ * type, the version and the graph. The extension answers when the broker has taken the record; an
+ * AppException(503) when it has not, logged by the status or the type of the failure and never by the comment.
+ */
+export async function publishComment(message, topic) {
+  const headers = { topic, type: COMMENT, spec: SPEC, graph_id: String(message.graph_id) };
+  postOffice ??= new PostOffice(undefined, {}, registry);
+  let taken;
+  try {
+    taken = await postOffice.request(PUBLISH_ROUTE, { ...message }, { headers, timeoutMs: PUBLISH_TIMEOUT_MS });
+  } catch (error) {
+    // the publisher could not be asked: nothing was published as far as this call knows
+    log.warn(`A comment could not be published - ${failure(error)}`);
+    throw new AppException(503, NOT_PUBLISHED);
+  }
+  if (taken.hasError()) {
+    log.warn(`A comment could not be published - the publisher answered ${taken.getStatus()}`);
+    throw new AppException(503, NOT_PUBLISHED);
+  }
+}
+
+/**
+ * POST /api/inbox/messages/{id}/comments with {text, refer_to}: a comment on a question by the signed-in person. It
+ * is published to the notify topic as the protocol's comment message, so that every gateway shows it, and kept here
+ * under the message's id once the broker has taken it: the comment that comes back from the topic changes nothing.
+ * A refer_to asks that one to follow up: the question is assigned to them, and whoever may answer it may still
+ * answer it. A 503 says that the comment was not kept here; when the broker took it, it arrives from the topic.
  */
 export async function inboxComment(_headers, body) {
+  const config = currentSettings();
   const request = new AsyncHttpRequest(body);
   const identity = await person(request);
   const [written, referTo] = commentOf(request.body);
   const messageId = messageIdOf(request.pathParameter('id'));
+  let question;
+  try {
+    question = await store().get(messageId);
+  } catch (error) {
+    throw unavailable('The inbox could not be read', error);
+  }
+  if (question === null || question.type !== QUESTION) throw new AppException(404, `question ${messageId} is not in the inbox`);
+  const now = isoUtc();
+  const message = commentMessage(question, written, referTo, identity.who, randomUUID().replaceAll('-', ''), now);
+  if (publisher !== null) await publisher(message, config.commentTopic);
   let kept;
   try {
-    kept = await store().comment(messageId, identity.who, written, referTo, isoUtc());
+    kept = await store().comment(commentFields(message, now), now);
   } catch (error) {
+    // a store that cannot be written is a 503 by type; the intake keeps what was published
     throw unavailable('The inbox could not be written', error);
   }
-  if (kept === null) throw new AppException(404, `question ${messageId} is not in the inbox`);
   feed.kick();
   log.info(`Question ${messageId} gained a comment`);
-  return jsonReply({ comment: publicComment(kept[0]), message: publicRow(kept[1]) }, 201);
+  return jsonReply({ comment: publicComment(kept.comment), message: publicRow(kept.question ?? question) }, 201);
 }
 
 /**
@@ -2301,9 +2507,12 @@ export async function boot({ storeOf = postgresStore, joseOf = requireJose } = {
   }
   feed.start(config.pollMs);
   sweeper.begin(config.sweepMs, () => sweepOnce(config));
-  if (!text(appConfig(), ADAPTER)) log.warn(`${ADAPTER} names no adapter file - nothing reaches ${INTAKE_ROUTE}`);
+  if (!text(appConfig(), ADAPTER)) {
+    log.warn(`${ADAPTER} names no adapter file - nothing reaches ${INTAKE_ROUTE}, and a comment that is written here is not published`);
+  }
+  const comments = publisher === null ? 'kept here' : `published to ${config.commentTopic}`;
   log.info(`inbox-dashboard ready - store ${theStore.name} (feed from ${feed.cursor}), stream ${EVENTS_PATH}, poll ${config.pollMs} ms, `
-    + `sweep ${config.sweepMs} ms, auth ${config.auth}`);
+    + `sweep ${config.sweepMs} ms, auth ${config.auth}, comments ${comments}`);
 }
 
 /**
@@ -2339,7 +2548,9 @@ export function attach(target = platform) {
  */
 export async function start(target = platform, config = appConfig(), importer = undefined) {
   attach(target);
-  return adoptKafka(config, importer);
+  const adopted = await adoptKafka(config, importer);
+  if (adopted) publisher = publishComment;
+  return adopted;
 }
 
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;

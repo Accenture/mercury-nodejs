@@ -44,4 +44,4 @@
   `e79381e`) and mercury-nodejs #177 (merge `e98b078`), both MERGED 2026-12-24, with the same file of 207 cases
   on both `main`. The Rust engine's fix is mercury #472, open.
   → serves: vision-mercury-nodejs
-  <!-- id: minimalist-kafka-nodejs | created: 2026-12-24 | last_used: 2026-12-24 | uses: 2 | tier: working | origin: 2026-12-24-190321 -->
+  <!-- id: minimalist-kafka-nodejs | created: 2026-12-24 | last_used: 2026-12-25 | uses: 3 | tier: working | origin: 2026-12-24-190321 -->

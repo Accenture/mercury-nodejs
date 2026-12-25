@@ -22,12 +22,14 @@
   steps of the build.
   (7) Seen in passing, not changed: `extensions/agent-question/README.md` names
   `extensions/llm-helper/dev/schema-apply.sh`, which is not in that folder.
-  (8) Step 8 of the build, the dashboard's half of the protocol's `comment` type (ADR-0043 in
+  (8) Done: step 8 of the build, the dashboard's half of the protocol's `comment` type (ADR-0043 in
   mercury-composable since 2026-12-25), on the maintainer's word "Start the packs": ported on the branch
   `feat/inbox-dashboard-comments` from the Python pack's half, with schema version 2 - the dashboard publishes
   the comments that are written in it and keeps those of every gateway - run on a live PostgreSQL and beside
   the Java engine's Simple inbox. Raised on the maintainer's word ("Please open the 4 PR") as #179; the
   Python half is mercury-python #125, the Java repository's pages are mercury-composable #775 and the Rust
-  repository's texts are mercury #477. Its record is 2026-12-25-220150.
+  repository's texts are mercury #477. All four were merged on 2026-12-25 (#179, merge `0dc234d`;
+  mercury-python #125, merge `b0a6a17`), the tests passed in CI, and the two packs' `main` hold the same two
+  vector files and the same two SQL files. Its record is 2026-12-25-220150.
   → serves: vision-mercury-nodejs
   <!-- id: inbox-dashboard-nodejs | created: 2026-12-25 | last_used: 2026-12-25 | uses: 2 | tier: working | origin: 2026-12-25-001645 -->

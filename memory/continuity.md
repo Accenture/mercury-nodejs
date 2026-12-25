@@ -416,16 +416,16 @@
   arrives while the store does not answer for longer than the adapter's retries, is a dead letter, and
   publishing it again is safe; here a waiting write is given up after `inbox.postgres.timeout.ms`. Not run:
   the `oauth2` mode against an identity provider, TLS to the database, a call relayed by an engine.
-  **Since schema version 2 (2026-12-25, step 8 of the build of ADR-0043 in mercury-composable; raised as #179,
-  not merged yet):** a comment is the protocol's fourth message. One that a person writes here is published to the
-  notify topic (`inbox.comment.topic`) and kept then, under the message's id; one of another gateway arrives
-  from the topic and is kept once; a question is assigned to whoever its latest comment with a `refer_to`
-  names, in every order of arrival; the store reads `inbox_schema` when it opens and refuses an earlier version
-  by name. **How to apply, added:** a comment's write looks for its message id and inserts under the write's
-  lock; a right that the application newly needs at its start goes into the schema file's role comments; a
-  table that gains rows of a new kind is a reason to read every statement that deletes from it; the four
-  shared files - the two vector files and the two SQL files - are the Python pack's byte for byte, and a
-  change is made there first. Open: [[inbox-dashboard-nodejs]].
+  **Since schema version 2 (2026-12-25, step 8 of the build of ADR-0043 in mercury-composable; #179, merge
+  `0dc234d`, MERGED the same day):** a comment is the protocol's fourth message. One that a person writes here is
+  published to the notify topic (`inbox.comment.topic`) and kept then, under the message's id; one of another
+  gateway arrives from the topic and is kept once; a question is assigned to whoever its latest comment with a
+  `refer_to` names, in every order of arrival; the store reads `inbox_schema` when it opens and refuses an earlier
+  version by name. **How to apply, added:** a comment's write looks for its message id and inserts under the
+  write's lock; a right that the application newly needs at its start goes into the schema file's role comments; a
+  table that gains rows of a new kind is a reason to read every statement that deletes from it; the four shared
+  files - the two vector files and the two SQL files - are the Python pack's byte for byte, and a change is made
+  there first. Open: [[inbox-dashboard-nodejs]].
   <!-- id: inbox-dashboard-backend-nodejs | created: 2026-12-25 | last_used: 2026-12-25 | uses: 2 | tier: active | origin: 2026-12-25-001645 -->
 
 ## Conventions

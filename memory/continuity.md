@@ -71,7 +71,7 @@
   `@platformatic/kafka` >=2.24 is a dev dependency since 2026-12-24 (the Kafka extension's client, written in
   JavaScript: no native library and no install script; it needs Node 22.22 or later, where the package's floor is
   22) ([[minimalist-kafka-extension-nodejs]]).
-  <!-- id: stack-deps-msgpack-yaml | created: 2026-08-22 | last_used: 2026-12-24 | uses: 9 | tier: active | origin: 2026-08-22-171916 -->
+  <!-- id: stack-deps-msgpack-yaml | created: 2026-08-22 | last_used: 2026-12-25 | uses: 10 | tier: active | origin: 2026-08-22-171916 -->
 ## Architectural Invariants
 
 > Hard constraints that must never change. These never decay (treated as `core`).
@@ -378,7 +378,46 @@
   `for await` over it keeps its finding, with the reason on the line. Not run: SASL and TLS against a secured
   cluster, the `snappy` and `lz4` codecs, a record between an engine and the pack. Open:
   [[minimalist-kafka-nodejs]].
-  <!-- id: minimalist-kafka-extension-nodejs | created: 2026-12-24 | last_used: 2026-12-24 | uses: 2 | tier: active | origin: 2026-12-24-190321 -->
+  <!-- id: minimalist-kafka-extension-nodejs | created: 2026-12-24 | last_used: 2026-12-25 | uses: 3 | tier: active | origin: 2026-12-24-190321 -->
+
+- **The Inbox dashboard's backend: the Node.js twin of the Python pack's gateway of the ask-a-person protocol,
+  from the same vector file, schema and statements (2026-12-25; RFC-0022 in mercury-composable, section 12 of
+  its design spec; built on the maintainer's word "PR 123 merged. Please start the twin."; #178, open, with the
+  Python fix mercury-python #124).**
+  `extensions/inbox-dashboard/inbox-dashboard.mjs` is a standalone application. The Kafka extension binds the
+  question topic and the notify topic to `inbox.intake`; every message is a row, a message whose id the inbox
+  holds changes nothing, and an answer may arrive before its question. A question is `open`, `pending` once a
+  person submitted an answer here, `answered` only by an answer message from the topic, or `expired`. The
+  `resume` object stays in the row while the question waits, and no call of the API returns it. The API is
+  `/api/inbox/` in `resources/rest.yaml`; `inbox.identity` decides who is at the page, as the entries'
+  authentication function and when each function asks it for itself. The reference store is PostgreSQL: every
+  write takes one advisory lock for its transaction, and the feed reads the rows and the comments after a
+  cursor in one transaction that begins with a repeatable-read snapshot. The pure half is held by
+  `test/vectors/inbox-dashboard-vectors.json`, the Python pack's file byte for byte, as are `rest.yaml`,
+  `kafka-flow-adapter.yaml` and the two SQL files: instances of both packs share one database and one consumer
+  group, which a run of one of each showed.
+  **Why these shapes:** the application attaches - its functions and its start-up hook - before it imports the
+  Kafka extension, since the platform runs the hooks in the order they were registered and a consumer that
+  started first could hand a record to the intake before the store was open; the reply goes out by `node:http`
+  and `node:https`, since Node's `fetch` refuses the ports of the Fetch standard's blocked list whatever
+  listens there, and the core client follows no redirect; the two statements of the feed's read share a
+  snapshot, since on two snapshots a comment could be told before a row written earlier, and a reader that
+  went on from the comment would never be told the row; a failure is named by its class with its SQLSTATE or
+  system code and, for the driver's own fixed texts, the text, since the driver's failures are a plain `Error`.
+  **How to apply:** a change to what the pure half does is first a case in the Python pack's generator, then
+  the file in both packs, then both digest pins; a statement is changed in both packs, with `$n` in the order
+  of the same parameter list; a port of a module is also a review of it - this one found three defects in the
+  merged Python backend (the start-up order, settings cases in the driver's names, the read on two snapshots),
+  each shown by a control before its fix; a read of more than one statement that must agree is one transaction
+  with a snapshot, and its test places a write between the statements on a live database; an HTTP call to an
+  address that someone else names is not made with `fetch`; a text of the driver that the log may show is a
+  line in `DRIVER_SAYS`, and no other message of an error is written; no line writes a token, a link, a
+  person's name or a text that a person wrote. Declared, not engineered: a refused message, and a message that
+  arrives while the store does not answer for longer than the adapter's retries, is a dead letter, and
+  publishing it again is safe; here a waiting write is given up after `inbox.postgres.timeout.ms`. Not run:
+  the `oauth2` mode against an identity provider, TLS to the database, a call relayed by an engine. Open:
+  [[inbox-dashboard-nodejs]].
+  <!-- id: inbox-dashboard-backend-nodejs | created: 2026-12-25 | last_used: 2026-12-25 | uses: 1 | tier: working | origin: 2026-12-25-001645 -->
 
 ## Conventions
 
@@ -396,7 +435,7 @@
   unconfigured during the Bedrock drive ([[llm-helper-app]]); pinned by subprocess tests that run from a decoy working directory.
   Lock-step with the Python pack (`__main__.__file__`, mercury-python #45 merge `a3c5a26`). Upgrade: a layout that kept `resources/` in the
   working directory with the app elsewhere passes `--config` or moves the folder.
-  <!-- id: conv-resources-next-to-the-application-file | created: 2026-10-14 | last_used: 2026-12-24 | uses: 6 | tier: active | origin: 2026-10-14-015422 -->
+  <!-- id: conv-resources-next-to-the-application-file | created: 2026-10-14 | last_used: 2026-12-25 | uses: 7 | tier: active | origin: 2026-10-14-015422 -->
 
 - **The live interop gate is a release convention (Eric, 2026-11-25; the twin of the Python pack's
   `conv-release-interop-gate`, which closed its Blueprint thread `bp-publish-interop-gate` - this pack's closed at publication
@@ -431,7 +470,7 @@
   #152; the nine of `src/actuator.ts`, `src/bus.ts`, the MCP binding and the demo app, and one more in
   `src/otel/export.ts`, since #153. No marker in the sources is without a reason. The Python pack holds the twin
   of this rule.
-  <!-- id: conv-kept-finding-says-why-and-rescan | created: 2026-11-30 | last_used: 2026-12-24 | uses: 7 | tier: active | origin: 2026-11-30-025548 -->
+  <!-- id: conv-kept-finding-says-why-and-rescan | created: 2026-11-30 | last_used: 2026-12-25 | uses: 8 | tier: active | origin: 2026-11-30-025548 -->
 
 - **A value is read by one rule in both packs and a wrong one is refused by name; a text someone else controls never
   decides how long a tool runs (the loose-ends round, 2026-11-30; PR #153, merge `6c4c5a6`; the Python twin is
@@ -468,7 +507,7 @@
   version, compiles the expression. The case is now 40,000 lookaheads, more registers than the runtime has.
   Before trusting a case that is a size, run it with the worker's `resourceLimits.stackSizeMb` at 1 and at 64:
   an outcome that changes is the platform's, not the pack's. A clean local run is one platform.
-  <!-- id: conv-one-rule-and-a-bound | created: 2026-11-30 | last_used: 2026-12-24 | uses: 6 | tier: active | origin: 2026-11-30-083717 -->
+  <!-- id: conv-one-rule-and-a-bound | created: 2026-11-30 | last_used: 2026-12-25 | uses: 7 | tier: active | origin: 2026-11-30-083717 -->
 
 - **Every YAML file is read by YAML 1.2.2 - the core schema - and written to it (the maintainer's rulings of
   2026-11-29; PR #153, merge `6c4c5a6`; the engine's fact is mercury-composable's `conv-yaml-1-2-2`).** The
@@ -528,7 +567,7 @@
   and where the peer may need a credential it gets a `headers` map that no line and no health answer writes;
   a rule for such a setting is the same text in both packs, and a request it shapes is a case of the shared
   vector file; a value that goes into a line through a template is a text, or is made one on purpose.
-  <!-- id: log-lines-by-the-engines-rules | created: 2026-12-06 | last_used: 2026-12-24 | uses: 7 | tier: active | origin: 2026-12-06-161509 -->
+  <!-- id: log-lines-by-the-engines-rules | created: 2026-12-06 | last_used: 2026-12-25 | uses: 8 | tier: active | origin: 2026-12-06-161509 -->
 
 ## Open Threads
 

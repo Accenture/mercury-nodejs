@@ -130,6 +130,65 @@
    is given - and the `snappy` and `lz4` codecs, which the local broker does not carry; `gzip` and `zstd` were.
    **Declared:** `OAUTHBEARER` and `GSSAPI` are not served.
    The page is [Minimalist Kafka](docs/guides/minimalist-kafka.md).
+4. **`extensions/inbox-dashboard`, the Inbox dashboard's backend - the twin of the Python pack's.** A gateway of the
+   ask-a-person protocol (RFC-0022 in the mercury-composable repository, sections 10 and 12): a standalone
+   application that keeps the record of every question, answer and notification an engine publishes, sends a
+   signed-in person's answer to the question's resume link, and keeps the comments people leave on a question.
+   The routes, the schema and the statements are the Python pack's, so instances of both packs share one database
+   and one consumer group. It is built beside `extensions/agent-question`, which stays until the protocol's
+   retirement step, and it is the backend alone: the page that calls it is a later step.
+   **Intake:** the Kafka flow adapter binds the question topic and the notify topic to `inbox.intake` under the
+   consumer group `inbox-dashboard`. A message is read by the protocol's rule for a consumer, with the engines'
+   reasons word for word: the 14 `consume` cases of the engines' contract file, copied byte for byte as
+   `test/vectors/ask-person-protocol-vectors.json`, pass. Every message is a row: a message whose id the inbox
+   holds changes nothing, an answer may arrive before its question, and of two answers the earlier one stands
+   whichever arrives first.
+   **States:** a question is `open`, then `pending` once a person submits an answer here, and `answered` only
+   when its answer message arrives from the notify topic; `expired` once its expiry has passed while it was open.
+   A reply that the engine does not accept returns the question to `open` with the engine's reason, and a
+   question that stays pending past `inbox.pending.timeout` is open again.
+   **The token:** a question's `resume` object stays in the row while the question is open or pending and leaves
+   it when the wait is over. No call of the API returns it, and no log line holds the token, the link, a
+   person's name or a comment's text. A reply follows no redirect. It is sent with the runtime's own HTTP client
+   and not with `fetch`, which refuses a port of the Fetch standard's blocked list whatever listens there: an
+   engine may listen on one.
+   **The API** is `resources/rest.yaml` under `/api/inbox/`: the page's configuration, a page of messages with
+   filters and a text search, the replay of every change after a cursor, one message with its answer, comments
+   and notifications, the stream of changes, the answer, a comment that may ask another person to follow up,
+   and the transcripts of a case. The stream's first event is `ready` with its cursor, and without a cursor it
+   starts at the present: the inbox is a record that keeps growing, so the list reads what it holds.
+   **Who is at the page** is decided by one function, `inbox.identity`, as the authentication function of the
+   entries and when each function asks it for itself - an engine that relays a call does not pass this
+   application's `rest.yaml`, so no function reads the request's session map. A field installation registers its
+   own function under that route. The sample is `inbox.auth`: `none` for development, or `oauth2`, an access
+   token validated against the issuer's published keys (`npm install jose`).
+   **The store** is PostgreSQL (`schema/postgres.sql`, the Python pack's file byte for byte, in the database of
+   the transcript audit tables; `npm install pg`) or memory. Every write takes one advisory lock for its
+   transaction, so the change sequence is in the order of the commits. The rows and the comments after a cursor
+   are read as of one instant, in one transaction that begins with a repeatable-read snapshot: read on two
+   snapshots, a comment written between the two statements could be told while the row written before it was
+   not, and a reader that went on from the comment's sequence would never be told that row. The dashboard deletes
+   nothing; `schema/purge.sql` is the purge an installation schedules. `inbox.health` reads the store, so
+   `/health` answers DOWN when the database cannot be read. The store is open before the Kafka extension starts
+   its consumers: the application registers its own start-up hook before it imports the extension.
+   **Shared with the Python pack:** `test/vectors/inbox-dashboard-vectors.json`, the same file byte for byte,
+   holds the pure half in 498 cases, and `test/inbox-dashboard.test.mjs` runs each as a test of its own.
+   **Run** on PostgreSQL 17 in a container and the Java repository's Kafka helper: the store's 18 state cases
+   and its page case, 24 questions with their answers written at the same moment, and a comment written between
+   the two statements of a read; the application as a process through the Python twin's drive, unchanged - a
+   question, a comment that assigns it, an answer accepted, refused and unanswered, the expiry, a redelivery, an
+   answer before its question, the replay, the search, three dead letters and the stream; an instance of each
+   pack on one database in one consumer group, where a change written through one was told on the other's
+   stream after about a second, the poll; and a database that stops answering. 26 changes of one line of the
+   module each fail a test, the four that only a database shows among them.
+   **What differs from the Python twin:** the data of a stream's event is JSON without white space; a failure of
+   the store is named by the error's class with its SQLSTATE or its system code, and with the driver's fixed
+   text for the driver's own failures, which are a plain `Error`; and a write that waits longer than
+   `inbox.postgres.timeout.ms` is given up, so a question that arrived while the database did not answer was a
+   dead letter after about 26 seconds and was not in the inbox afterwards, where the Python twin's waiting
+   write completed. Publishing a dead letter to its topic again is safe in both.
+   **Not run:** the `oauth2` mode against an identity provider - its tests sign their own tokens and serve their
+   own keys - and TLS to the database.
 
 ### Changed
 

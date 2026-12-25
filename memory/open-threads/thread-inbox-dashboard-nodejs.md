@@ -1,15 +1,15 @@
 - [ ] **(blueprint) The Inbox dashboard's backend (RFC-0022 in mercury-composable, step 5 of its build): the
-  Node.js twin is raised as #178 (open), run on a live PostgreSQL and as a process beside the Python twin; what
-  is left.**
+  Node.js twin is on `main` (#178, merge `4b97c88`, MERGED 2026-12-25), run on a live PostgreSQL and as a
+  process beside the Python twin; what is left.**
   The record of the maintainer's direction: "Please proceed with the build of RFC-0022" and "PR 123 merged.
   Please start the twin.", both in the Java repository's session. The contract is
   [[inbox-dashboard-backend-nodejs]]; the Python half is on its `main` (mercury-python #123).
-  (1) The pull request for this half: mercury-nodejs #178, opened on the maintainer's word "Open both PRs";
-  open.
-  (2) **The two packs' pins move together.** This pack's test pins the vector file as mercury-python #124
-  writes it; the Python pack's `main` holds the file of #123 until #124 is merged. #124 is the Python fix - the
-  start-up order, the settings cases by the names of the configuration, the feed's read on one snapshot -
-  opened the same minute; open.
+  (1) Done: the pull request for this half, mercury-nodejs #178, opened on the maintainer's word "Open both
+  PRs" and merged the same day; its tests passed on Linux in CI.
+  (2) Done: **the two packs' pins moved together.** This pack's test pins the vector file as mercury-python
+  #124 writes it. #124 is the Python fix - the start-up order, the settings cases by the names of the
+  configuration, the feed's read on one snapshot - opened and merged in the same minutes as #178 (merge
+  `268dc5c`, MERGED 2026-12-25), so the two packs' `main` hold the same vector file.
   (3) In the Java repository: the published pages of the store contract and of the API, and the build notes of
   the design spec. The store contract says that the rows and the comments after a cursor are read as of one
   instant.

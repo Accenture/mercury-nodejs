@@ -382,8 +382,8 @@
 
 - **The Inbox dashboard's backend: the Node.js twin of the Python pack's gateway of the ask-a-person protocol,
   from the same vector file, schema and statements (2026-12-25; RFC-0022 in mercury-composable, section 12 of
-  its design spec; built on the maintainer's word "PR 123 merged. Please start the twin."; #178, open, with the
-  Python fix mercury-python #124).**
+  its design spec; built on the maintainer's word "PR 123 merged. Please start the twin."; #178, merge
+  `4b97c88`, MERGED 2026-12-25, with the Python fix mercury-python #124, merge `268dc5c`, the same day).**
   `extensions/inbox-dashboard/inbox-dashboard.mjs` is a standalone application. The Kafka extension binds the
   question topic and the notify topic to `inbox.intake`; every message is a row, a message whose id the inbox
   holds changes nothing, and an answer may arrive before its question. A question is `open`, `pending` once a

@@ -1485,6 +1485,94 @@ test('the static-content filter is given query values that are decoded once', as
   }
 });
 
+const CORS_ERRORS_YAML = `rest:
+  - service: "cors.slow"
+    methods: ['GET']
+    url: "/api/slow"
+    timeout: 1s
+    cors: cors_1
+  - service: "cors.slow"
+    methods: ['GET']
+    url: "/api/refused"
+    timeout: 1s
+    cors: cors_1
+    authentication: "cors.refuse"
+  - service: "cors.unrenderable"
+    methods: ['GET']
+    url: "/api/unrenderable"
+    timeout: 1s
+    cors: cors_1
+  - service: "cors.slow"
+    methods: ['POST']
+    url: "/api/upload"
+    timeout: 1s
+    cors: cors_1
+    upload: true
+  - service: "info.actuator.service"
+    methods: ['GET']
+    url: "/info"
+    timeout: 1s
+    cors: cors_1
+    authentication: "cors.refuse"
+  - service: "info.actuator.service"
+    methods: ['POST']
+    url: "/info"
+    timeout: 1s
+    cors: cors_1
+    upload: true
+  - service: "event.api.service"
+    methods: ['POST']
+    url: "/api/event"
+    timeout: 1s
+    cors: cors_1
+  - service: "cors.slow"
+    methods: ['GET']
+    url: "/api/private"
+    authentication: "cors.refuse"
+cors:
+  - id: cors_1
+    headers:
+      - "Access-Control-Allow-Origin: https://app.example"
+`;
+
+test('the CORS headers ride the errors of the edge', async () => {
+  configured(CORS_ERRORS_YAML);
+  const registry = new FunctionRegistry();
+  registry.register('cors.slow', async () => {
+    await sleep(2500);
+  });
+  registry.register('cors.refuse', async () => false);
+  registry.register('cors.unrenderable', async () => ({ value: 10n }));
+  const served = await start(registry);
+  try {
+    const malformed = { 'Content-Type': 'multipart/form-data; boundary=b' };
+    // an envelope for the slow function: the built-in Event API answers its own timeout
+    const octets = { 'Content-Type': 'application/octet-stream' };
+    const slowEvent = Buffer.from(new EventEnvelope('cors.slow').toBytes());
+    const cases: Array<[string, string, Record<string, string>, Buffer | string | undefined, number]> = [
+      ['GET', '/api/slow', {}, undefined, 408],
+      ['GET', '/api/refused', {}, undefined, 401],
+      ['GET', '/api/unrenderable', {}, undefined, 500],
+      ['POST', '/api/upload', malformed, 'x', 400],
+      ['GET', '/info', {}, undefined, 401],
+      ['POST', '/info', malformed, 'x', 400],
+      ['POST', '/api/event', octets, slowEvent, 408]
+    ];
+    for (const [method, path, headers, data, expected] of cases) {
+      const { status, lines } = await exchange(`${served.base}${path}`, method, headers, data);
+      assert.equal(status, expected, path);
+      assert.equal(header(lines, 'access-control-allow-origin'), 'https://app.example', path);
+    }
+    // no CORS block, no CORS headers
+    const priv = await exchange(`${served.base}/api/private`);
+    assert.equal(priv.status, 401);
+    assert.equal(header(priv.lines, 'access-control-allow-origin'), undefined);
+  } finally {
+    await served.stop();
+    loadConfig();
+  }
+});
+
 test('cors lines resolve configuration references', () => {
   process.env.REST_TEST_ORIGIN = 'https://app.example';
   try {

@@ -619,6 +619,19 @@ function writeResponse(res: http.ServerResponse, info: RouteInfo, prepared: Prep
   return mapped.status;
 }
 
+/**
+ * An error the edge answers for an entry, with the entry's CORS headers: without them a browser
+ * withholds the status and the message from the page that sent the request.
+ */
+function entryError(res: http.ServerResponse, info: RouteInfo, status: number, message: string): void {
+  if (info.cors !== undefined) {
+    for (const [name, value] of info.cors.headers) {
+      res.setHeader(name, value);
+    }
+  }
+  restError(res, status, message);
+}
+
 /** The entry's CORS headers and added response headers, for a response the host's own handler writes. */
 function setEntryHeaders(res: http.ServerResponse, info: RouteInfo): void {
   if (info.cors !== undefined) {
@@ -988,7 +1001,7 @@ export class RestAutomation {
       prepared = await this.prepare(req, url, assigned);
     } catch (e) {
       if (e instanceof AppException) {
-        restError(res, e.status, e.message);
+        entryError(res, info, e.status, e.message);
         return;
       }
       throw e;
@@ -1019,7 +1032,7 @@ export class RestAutomation {
     } catch (e) {
       if (e instanceof AppException) {
         edge?.record(e.status, e.message);
-        restError(res, e.status, e.message);
+        entryError(res, info, e.status, e.message);
         return;
       }
       throw e;
@@ -1117,7 +1130,7 @@ export class RestAutomation {
       }
     } catch (e) {
       if (e instanceof AppException) {
-        restError(res, e.status, e.message);
+        entryError(res, info, e.status, e.message);
         return;
       }
       throw e;

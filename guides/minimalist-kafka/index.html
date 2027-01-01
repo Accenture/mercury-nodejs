@@ -2039,8 +2039,7 @@ each as the client's option, and refuses any other key by name when the applicat
 <div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a>Kafka flow adapter binding: topic 'ask-person' -&gt; second-level routing (1 rules + default) (consumer group 'inbox-dashboard', serializer 'json', task ttl 30s, dlq-topic 'ask-person-dlq')
 </code></pre></div>
 <p>An adapter file, a setting or a template that cannot be used stops the start, and the line names
-what is wrong (<code>Minimalist Kafka cannot start - consumer[1] (topic 'b') references unknown task
-route 'inbox.other'</code>). The whole file is validated before a client is opened.</p>
+what is wrong (<code>Minimalist Kafka cannot start - consumer[1] (topic 'b') references unknown task route 'inbox.other'</code>). The whole file is validated before a client is opened.</p>
 <p><strong>The application starts whether or not the cluster answers.</strong> Each binding's consumer reaches the
 cluster when it is there, and tries again after a pause until then - one second, doubling, thirty
 seconds at most (<a href="#log">what the log holds</a>). The producer reaches the cluster when a record is
@@ -2245,14 +2244,10 @@ function's headers), a new one when the record has none.</p>
   client holds the answer for <code>metadata.max.age.ms</code>, five seconds by default, so this is seldom a
   request. It settles at once what a send would otherwise wait for:<ul>
 <li>A cluster that does not answer is status 503 with the reason, after four tries - three
-  seconds when the port refuses the connection: <code>Kafka producer cannot reach the cluster -
-  metadata failed 4 times. - Connection to 127.0.0.1:9092 failed. - connect ECONNREFUSED
-  127.0.0.1:9092</code>.</li>
-<li>A topic that the broker does not have and does not create is status 500, <code>Kafka delivery
-  failed - &lt;the client's reason&gt;</code>. A broker that creates topics on demand creates it here, as
+  seconds when the port refuses the connection: <code>Kafka producer cannot reach the cluster - metadata failed 4 times. - Connection to 127.0.0.1:9092 failed. - connect ECONNREFUSED 127.0.0.1:9092</code>.</li>
+<li>A topic that the broker does not have and does not create is status 500, <code>Kafka delivery failed - &lt;the client's reason&gt;</code>. A broker that creates topics on demand creates it here, as
   for a Java producer.</li>
-<li>A <code>partition</code> that the topic does not have is status 500: <code>Kafka delivery failed - partition
-  7 is not one of the 3 of topic ask-person</code>.</li>
+<li>A <code>partition</code> that the topic does not have is status 500: <code>Kafka delivery failed - partition 7 is not one of the 3 of topic ask-person</code>.</li>
 </ul>
 </li>
 <li><strong>A record that is handed to the client while the broker is away</strong> waits for the broker until
@@ -2284,8 +2279,7 @@ leads to no file stops the start.</p>
 <p><strong>The keys are Kafka's property names</strong>, the ones that the engines' templates and the Python
 pack's hold. The extension gives the client the keys of this table, each as the client's option.
 <strong>A key that is not in the table stops the start by its name</strong>, since the client would not be given
-it: <code>Kafka client template key 'ssl.truststore.location' is not served by this pack's Kafka client
-for a consumer</code>. A value that cannot be read is refused the same way, by its key's name and never
+it: <code>Kafka client template key 'ssl.truststore.location' is not served by this pack's Kafka client for a consumer</code>. A value that cannot be read is refused the same way, by its key's name and never
 by its text.</p>
 <table>
 <thead>
@@ -2460,8 +2454,7 @@ the three is refused by name.</p>
 <li>A cluster that answers is up: <code>{"status": "Kafka cluster is reachable", "topics": 3, ...}</code>.</li>
 <li>A cluster that does not answer within <code>kafka.health.timeout</code> is down, status 503:
   <code>Kafka cluster is not reachable - &lt;the client's reason&gt;</code>. The probe is one request that is not
-  tried again. So is a configuration that no client can be built from: <code>Kafka client
-  configuration is unusable - ...</code>.</li>
+  tried again. So is a configuration that no client can be built from: <code>Kafka client configuration is unusable - ...</code>.</li>
 <li>Until the cluster has answered once, and for <code>kafka.health.startup.grace</code> after the start at
   most, the function answers at once with <code>Kafka client is starting up</code> and asks the cluster
   aside, so the first health check does not wait for a connection.</li>

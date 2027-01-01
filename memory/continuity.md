@@ -288,6 +288,9 @@
   never a mounted route; a behaviour of the edge is first a vector case, then code, in both packs; the grammar's
   messages are the engines' and a pack never grows a dialect; what the engines defer stays deferred until a field
   request; the vector file changes in both packs or in neither.
+  **2027-01-01:** the edge gives the parser the query text of the request target as sent (`rawQueryString(req.url)`);
+  it had rebuilt the decoded text that the Python pack's framework hands over, so a value was decoded twice
+  (mercury-python #127; #180). **A port follows what the engines do, never what the twin's framework hands it.**
   <!-- id: rest-automation-nodejs | created: 2026-11-25 | last_used: 2026-12-06 | uses: 7 | tier: archive-candidate | origin: 2026-11-25-022427 -->
 
 - **The LLM helper's transcript store runs on a regular Redis with replicas and on a Redis Cluster, and follows a

@@ -125,9 +125,6 @@ export const NO_CACHE_HEADERS: ReadonlyArray<[string, string]> = [
 ];
 const TRACEPARENT_RE = /^00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$/;
 const HEX = /^[0-9A-Fa-f]{2}$/;
-// the percent-escapes a decoded query string keeps, so its structure survives a second parse - the
-// Python pack's edge receives its query string this way (yarl's decoding)
-const STRUCTURAL = new Set(['26', '3D', '2B']);
 
 /**
  * `rest.automation` is on: the boolean, or the text `true` or `false` in any letter case; no value
@@ -210,14 +207,14 @@ export function parseTraceparent(value: string | undefined): [string, string] | 
   return match ? [match[1], match[2]] : undefined;
 }
 
-/** A percent-encoded text decoded to UTF-8, with the escapes named kept as written. */
-function percentDecode(value: string, keep: ReadonlySet<string>): string {
+/** The request path as the Python edge sees it: percent-escapes decoded to UTF-8. */
+export function decodePath(pathname: string): string {
   const bytes: number[] = [];
   const encoder = new TextEncoder();
-  for (let i = 0; i < value.length; i++) {
-    const char = value[i];
-    const hex = value.slice(i + 1, i + 3);
-    if (char === '%' && HEX.test(hex) && !keep.has(hex.toUpperCase())) {
+  for (let i = 0; i < pathname.length; i++) {
+    const char = pathname[i];
+    const hex = pathname.slice(i + 1, i + 3);
+    if (char === '%' && HEX.test(hex)) {
       bytes.push(Number.parseInt(hex, 16));
       i += 2;
     } else {
@@ -227,17 +224,17 @@ function percentDecode(value: string, keep: ReadonlySet<string>): string {
   return Buffer.from(bytes).toString('utf-8');
 }
 
-/** The request path as the Python edge sees it: percent-escapes decoded. */
-export function decodePath(pathname: string): string {
-  return percentDecode(pathname, new Set());
-}
-
 /**
- * The query string as the Python edge receives it: `+` a space and the escapes decoded, except the
- * ones that would change the structure (`&`, `=`, `+`) - every pair still parses the same way.
+ * The query string as it was sent: the text of the request target after its first `?`, without a
+ * fragment. It is read from the target and not from the host's `URL`, which writes `'`, `"`, `<`
+ * and `>` as escapes; `parseQuery` decodes each name and value of it, once.
  */
-export function decodeQueryString(search: string): string {
-  return percentDecode(search.replaceAll('+', ' '), STRUCTURAL);
+export function rawQueryString(target: string | undefined): string {
+  const text = target ?? '';
+  const hash = text.indexOf('#');
+  const sent = hash < 0 ? text : text.slice(0, hash);
+  const mark = sent.indexOf('?');
+  return mark < 0 ? '' : sent.slice(mark + 1);
 }
 
 /** The engines' error shape on the wire, with the header as they send it - a bare `application/json`. */
@@ -766,7 +763,7 @@ export class RestAutomation {
     }
     put(headers, cidHeader, cid);
     headers[X_TTL] ??= String(info.timeoutSeconds * 1000);
-    const queryText = decodeQueryString(url.search.startsWith('?') ? url.search.slice(1) : url.search);
+    const queryText = rawQueryString(req.url);
     const query = parseQuery(queryText);
     const cookies = parseCookies(headers.cookie);
     delete headers.cookie;
@@ -1162,7 +1159,7 @@ export class RestAutomation {
     const extra: Record<string, string> = {};
     const filter = config.filter;
     if (filter !== undefined && matchedElement(filter.pathList, path) && !matchedElement(filter.exclusionList, path)
-        && await this.filterStatic(req, res, url, path, filter, extra)) {
+        && await this.filterStatic(req, res, path, filter, extra)) {
       return true;
     }
     if (matchedElement(config.noCachePages, path)) {
@@ -1178,7 +1175,7 @@ export class RestAutomation {
    * response; true when its status was not 200 and its reply passed through as the response. A
    * filter that is missing, fails or times out is logged and the file is served.
    */
-  private async filterStatic(req: http.IncomingMessage, res: http.ServerResponse, url: URL, path: string,
+  private async filterStatic(req: http.IncomingMessage, res: http.ServerResponse, path: string,
                              filter: SimpleHttpFilter, extra: Record<string, string>): Promise<boolean> {
     const service = this.registry.get(filter.service);
     if (service === undefined) {
@@ -1186,7 +1183,7 @@ export class RestAutomation {
       return false;
     }
     try {
-      const filtered = await this.runFilter(req, url, service, path);
+      const filtered = await this.runFilter(req, service, path);
       Object.assign(extra, filtered.headers);
       if (filtered.getStatus() !== 200) {
         let kind: string | undefined;
@@ -1222,7 +1219,7 @@ export class RestAutomation {
   }
 
   /** The filter receives an `AsyncHttpRequest`-shaped event without a body. */
-  private runFilter(req: http.IncomingMessage, url: URL, service: ServiceDef, path: string): Promise<EventEnvelope> {
+  private runFilter(req: http.IncomingMessage, service: ServiceDef, path: string): Promise<EventEnvelope> {
     const headers = requestHeaders(req);
     const httpRequest = new AsyncHttpRequest().setMethod('GET').setUrl(path)
       .setRemoteIp(req.socket?.remoteAddress ?? 'unknown').setSecure(false)
@@ -1230,8 +1227,7 @@ export class RestAutomation {
     for (const [name, value] of Object.entries(headers)) {
       httpRequest.setHeader(name, value);
     }
-    const queryText = decodeQueryString(url.search.startsWith('?') ? url.search.slice(1) : url.search);
-    for (const [name, value] of Object.entries(parseQuery(queryText))) {
+    for (const [name, value] of Object.entries(parseQuery(rawQueryString(req.url)))) {
       httpRequest.setQueryParameter(name, value);
     }
     const event = new EventEnvelope(service.route, httpRequest.toMap());

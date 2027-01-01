@@ -267,6 +267,19 @@
    **Upgrade note - READ:** an application that installed version 4 or 5 of the `redis` package beside the
    helper moves to 6 (`npm install redis@6`), the version the helper is run with.
 
+### Fixed
+
+1. **A query value with an encoded `%` arrives as it was sent - the twin of the Python pack's fix
+   (mercury-python #127).** The REST edge decoded the query string twice: it first decoded the text as the
+   Python pack's web framework had handed it to that pack, and the parser then decoded each name and value
+   again. So `?next=https%3A%2F%2Fshop.example%2Fs%3Fq%3Dred%2520shoes` reached the function as
+   `...?q=red shoes` instead of `...?q=red%20shoes`. Each name and value is now decoded once, as in the Java
+   engine, for a function and for the static content filter. `AsyncHttpRequest.queryString` is now the raw
+   query string the guide describes, the text of the request target as it was sent; it was the decoded one,
+   so a function that parses it itself has to decode it. The shared vector file is unchanged: the parser is
+   the same.
+   **Upgrade note - ACTION:** a caller that encodes a value twice to get round this now encodes it once.
+
 ## 4.12.33 (2026-12-10)
 
 The pack's half of the engines' 4.12.33, in lockstep with the Python pack. The pack had nothing to catch up at the

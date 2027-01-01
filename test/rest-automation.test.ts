@@ -1403,6 +1403,88 @@ test('the static-content filter and the no-cache pages', async () => {
   }
 });
 
+/** A GET whose request target is sent as written: `exchange` writes it through `URL`, which escapes a `'`. */
+function getAsWritten(base: string, target: string): Promise<{ status: number; headers: http.IncomingHttpHeaders }> {
+  return new Promise((resolve, reject) => {
+    const { hostname, port } = new URL(base);
+    const request = http.request({ host: hostname, port, path: target, method: 'GET' }, (response) => {
+      response.resume();
+      response.on('end', () => resolve({ status: response.statusCode ?? 0, headers: response.headers }));
+    });
+    request.on('error', reject);
+    request.end();
+  });
+}
+
+type QueryCase = [string, Record<string, string | string[]>];
+
+const QUERY_YAML = `rest:
+  - service: "query.keep"
+    methods: ['GET']
+    url: "/api/query"
+`;
+
+test('the query string is raw and its values are decoded once', async () => {
+  configured(QUERY_YAML);
+  const received: AsyncHttpRequest[] = [];
+  const registry = new FunctionRegistry();
+  registry.register('query.keep', async (_headers, body) => {
+    received.push(new AsyncHttpRequest(body));
+    return 'ok';
+  });
+  const cases: QueryCase[] = [
+    ['next=https%3A%2F%2Fshop.example%2Fs%3Fq%3Dred%2520shoes%2526hats',
+      { next: 'https://shop.example/s?q=red%20shoes%26hats' }],
+    ['q=50%2541', { q: '50%41' }],
+    ['q=5%25ab', { q: '5%ab' }],
+    ['q=100%25', { q: '100%' }],
+    ['q=a%2Bb&q=c+d%20e&x=1%262%3D3', { q: ['a+b', 'c d e'], x: '1&2=3' }],
+    // the host's URL would hand this one over as q=%27a%27
+    ["q='a'", { q: "'a'" }]
+  ];
+  const served = await start(registry);
+  try {
+    for (const [sent, expected] of cases) {
+      const { status } = await getAsWritten(served.base, `/api/query?${sent}`);
+      assert.equal(status, 200, sent);
+      const request = received.at(-1)!;
+      assert.deepEqual(request.queryParametersMap, expected, sent);
+      assert.equal(request.queryString, sent);
+    }
+  } finally {
+    await served.stop();
+    loadConfig();
+  }
+});
+
+test('the static-content filter is given query values that are decoded once', async () => {
+  configured(STATIC_YAML, {}, { 'about.html': '<h1>about</h1>' });
+  const seen: AsyncHttpRequest[] = [];
+  const registry = buildRegistry(new Probe());
+  registry.register('http.request.filter', async (_headers, body) => {
+    seen.push(new AsyncHttpRequest(body));
+    return new EventEnvelope().setHeader('x-filter', 'demo');
+  });
+  const cases: QueryCase[] = [
+    ['next=https%3A%2F%2Fshop.example%2Fs%3Fq%3Dred%2520shoes%2526hats',
+      { next: 'https://shop.example/s?q=red%20shoes%26hats' }],
+    ['q=50%2541', { q: '50%41' }],
+    ['a%2520b=1&q=a%2Bb&q=c+d%20e', { 'a%20b': '1', q: ['a+b', 'c d e'] }]
+  ];
+  const served = await start(registry);
+  try {
+    for (const [sent, expected] of cases) {
+      const { status, headers } = await getAsWritten(served.base, `/about.html?${sent}`);
+      assert.equal(status, 200, sent);
+      assert.equal(headers['x-filter'], 'demo');
+      assert.deepEqual(seen.at(-1)!.queryParametersMap, expected, sent);
+    }
+  } finally {
+    await served.stop();
+    loadConfig();
+  }
+});
+
 test('cors lines resolve configuration references', () => {
   process.env.REST_TEST_ORIGIN = 'https://app.example';
   try {

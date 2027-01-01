@@ -288,9 +288,9 @@
   never a mounted route; a behaviour of the edge is first a vector case, then code, in both packs; the grammar's
   messages are the engines' and a pack never grows a dialect; what the engines defer stays deferred until a field
   request; the vector file changes in both packs or in neither.
-  **2027-01-01:** the edge gives the parser the query text of the request target as sent (`rawQueryString(req.url)`);
-  it had rebuilt the decoded text that the Python pack's framework hands over, so a value was decoded twice (#180,
-  merge `bfaaa45`; mercury-python #127). **A port follows the engines, never what the twin's framework hands it.**
+  **2027-01-01:** the edge gives the parser the query text of the request target as sent (`rawQueryString(req.url)`;
+  #180, merge `bfaaa45`), where it had rebuilt what the Python pack's framework hands over; and an error the edge
+  answers for an entry carries its CORS headers and no other, as the Java engine's does (#181). **A port follows the engines.**
   <!-- id: rest-automation-nodejs | created: 2026-11-25 | last_used: 2026-12-06 | uses: 7 | tier: archive-candidate | origin: 2026-11-25-022427 -->
 
 - **The LLM helper's transcript store runs on a regular Redis with replicas and on a Redis Cluster, and follows a
